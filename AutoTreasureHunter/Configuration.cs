@@ -7,7 +7,7 @@ namespace AutoTreasureHunter;
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 2;
+    public int Version { get; set; } = 3;
 
     public MapTier SelectedMapTier { get; set; } = MapTier.G14;
 
@@ -17,13 +17,15 @@ public sealed class Configuration : IPluginConfiguration
 
     public bool EnableSaddlebagRestock { get; set; } = true;
 
+    public EmptyMapRestockMode EmptyMapRestockMode { get; set; } = EmptyMapRestockMode.MailThenMarket;
+
     public bool EnableMailRestock { get; set; } = true;
 
     public TreasureRestockDestination MailRestockDestination { get; set; } = TreasureRestockDestination.LimsaLominsa;
 
     public uint MailAetheryteId { get; set; } = TreasureMapData.LimsaLominsaAetheryteId;
 
-    public bool EnableMarketBoardRestock { get; set; } = false;
+    public bool EnableMarketBoardRestock { get; set; } = true;
 
     public TreasureRestockDestination MarketRestockDestination { get; set; } = TreasureRestockDestination.LimsaLominsa;
 
@@ -61,6 +63,34 @@ public sealed class Configuration : IPluginConfiguration
 
     public string DiscordWebhookUrl { get; set; } = string.Empty;
 
+    public void SyncRestockFlagsFromMode()
+    {
+        switch (EmptyMapRestockMode)
+        {
+            case EmptyMapRestockMode.MailThenMarket:
+                EnableMailRestock = true;
+                EnableMarketBoardRestock = true;
+                break;
+            case EmptyMapRestockMode.MarketDirect:
+                EnableMailRestock = false;
+                EnableMarketBoardRestock = true;
+                break;
+            case EmptyMapRestockMode.MailOnly:
+                EnableMailRestock = true;
+                EnableMarketBoardRestock = false;
+                break;
+            case EmptyMapRestockMode.StopWhenEmpty:
+                EnableMailRestock = false;
+                EnableMarketBoardRestock = false;
+                break;
+            default:
+                EmptyMapRestockMode = EmptyMapRestockMode.MailThenMarket;
+                EnableMailRestock = true;
+                EnableMarketBoardRestock = true;
+                break;
+        }
+    }
+
     public static Configuration Load(IDalamudPluginInterface pluginInterface)
     {
         ArgumentNullException.ThrowIfNull(pluginInterface);
@@ -83,6 +113,45 @@ public sealed class Configuration : IPluginConfiguration
             };
             config.Version = 2;
             needsSave = true;
+        }
+
+        if (config.Version < 3)
+        {
+            // Migrate Version 2 boolean flags to EmptyMapRestockMode, defaulting existing mail-enabled
+            // configs to MailThenMarket so empty mailboxes automatically fall back to the Market Board.
+            if (!config.EnableMailRestock && config.EnableMarketBoardRestock)
+            {
+                config.EmptyMapRestockMode = EmptyMapRestockMode.MarketDirect;
+            }
+            else if (!config.EnableMailRestock && !config.EnableMarketBoardRestock)
+            {
+                config.EmptyMapRestockMode = EmptyMapRestockMode.StopWhenEmpty;
+            }
+            else
+            {
+                config.EmptyMapRestockMode = EmptyMapRestockMode.MailThenMarket;
+            }
+
+            config.SyncRestockFlagsFromMode();
+            config.Version = 3;
+            needsSave = true;
+        }
+
+        if (!Enum.IsDefined(config.EmptyMapRestockMode))
+        {
+            config.EmptyMapRestockMode = EmptyMapRestockMode.MailThenMarket;
+            config.SyncRestockFlagsFromMode();
+            needsSave = true;
+        }
+        else
+        {
+            var prevMail = config.EnableMailRestock;
+            var prevMarket = config.EnableMarketBoardRestock;
+            config.SyncRestockFlagsFromMode();
+            if (prevMail != config.EnableMailRestock || prevMarket != config.EnableMarketBoardRestock)
+            {
+                needsSave = true;
+            }
         }
 
         if (!Enum.IsDefined(config.SelectedMapTier))

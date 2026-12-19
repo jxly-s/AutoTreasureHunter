@@ -23,6 +23,14 @@ public sealed class MainWindow : Window
 
     private static readonly MapTier[] AllMapTiers = Enum.GetValues<MapTier>();
 
+    private static readonly EmptyMapRestockMode[] AllEmptyMapRestockModes =
+    [
+        EmptyMapRestockMode.MailThenMarket,
+        EmptyMapRestockMode.MarketDirect,
+        EmptyMapRestockMode.MailOnly,
+        EmptyMapRestockMode.StopWhenEmpty,
+    ];
+
     private static readonly TreasureRestockDestination[] AllRestockDestinations =
     [
         TreasureRestockDestination.PersonalHouse,
@@ -499,71 +507,79 @@ public sealed class MainWindow : Window
             SaveConfig();
         }
 
-        var mailRestock = _config.EnableMailRestock;
-        if (ImGui.Checkbox("启用莫古力邮箱自动取藏宝图满载打包（鞍囊1 + 原地解读1 + 主背包1）", ref mailRestock))
+        ImGui.Spacing();
+
+        ImGui.SetNextItemWidth(340f);
+        if (ImGui.BeginCombo("背包与鞍囊无图时策略", _config.EmptyMapRestockMode.GetDisplayName()))
         {
-            _config.EnableMailRestock = mailRestock;
-            SaveConfig();
+            foreach (var mode in AllEmptyMapRestockModes)
+            {
+                if (ImGui.Selectable(mode.GetDisplayName(), _config.EmptyMapRestockMode == mode))
+                {
+                    _config.EmptyMapRestockMode = mode;
+                    _config.SyncRestockFlagsFromMode();
+                    SaveConfig();
+                }
+            }
+
+            ImGui.EndCombo();
         }
 
-        ImGui.BeginDisabled(!_config.EnableMailRestock);
-        ImGui.SetNextItemWidth(280f);
-        if (ImGui.BeginCombo("取宝图目标大水晶", _config.MailRestockDestination.GetDisplayName()))
+        var showMailSettings = _config.EmptyMapRestockMode is EmptyMapRestockMode.MailThenMarket or EmptyMapRestockMode.MailOnly;
+        var showMarketSettings = _config.EmptyMapRestockMode is EmptyMapRestockMode.MailThenMarket or EmptyMapRestockMode.MarketDirect;
+
+        if (showMailSettings)
         {
-            foreach (var dest in AllRestockDestinations)
+            ImGui.Spacing();
+            ImGui.SetNextItemWidth(280f);
+            if (ImGui.BeginCombo("取宝图目标大水晶", _config.MailRestockDestination.GetDisplayName()))
             {
-                if (ImGui.Selectable(dest.GetDisplayName(), _config.MailRestockDestination == dest))
+                foreach (var dest in AllRestockDestinations)
                 {
-                    _config.MailRestockDestination = dest;
-                    if (dest.TryGetAetheryteId(out var syncedAetheryteId))
+                    if (ImGui.Selectable(dest.GetDisplayName(), _config.MailRestockDestination == dest))
                     {
-                        _config.MailAetheryteId = syncedAetheryteId;
+                        _config.MailRestockDestination = dest;
+                        if (dest.TryGetAetheryteId(out var syncedAetheryteId))
+                        {
+                            _config.MailAetheryteId = syncedAetheryteId;
+                        }
+
+                        SaveConfig();
                     }
-
-                    SaveConfig();
                 }
+
+                ImGui.EndCombo();
             }
-
-            ImGui.EndCombo();
         }
 
-        ImGui.EndDisabled();
-
-        ImGui.Separator();
-
-        var marketRestock = _config.EnableMarketBoardRestock;
-        if (ImGui.Checkbox("启用市场布告板自动买图满载打包（买1入鞍囊 + 买1原地解读 + 买1入主背包）", ref marketRestock))
+        if (showMarketSettings)
         {
-            _config.EnableMarketBoardRestock = marketRestock;
-            SaveConfig();
-        }
-
-        ImGui.BeginDisabled(!_config.EnableMarketBoardRestock);
-        ImGui.SetNextItemWidth(280f);
-        if (ImGui.BeginCombo("市场买图目的地", _config.MarketRestockDestination.GetDisplayName()))
-        {
-            foreach (var dest in AllRestockDestinations)
+            ImGui.Spacing();
+            ImGui.SetNextItemWidth(280f);
+            if (ImGui.BeginCombo("市场板购买目的地", _config.MarketRestockDestination.GetDisplayName()))
             {
-                if (ImGui.Selectable(dest.GetDisplayName(), _config.MarketRestockDestination == dest))
+                foreach (var dest in AllRestockDestinations)
                 {
-                    _config.MarketRestockDestination = dest;
-                    SaveConfig();
+                    if (ImGui.Selectable(dest.GetDisplayName(), _config.MarketRestockDestination == dest))
+                    {
+                        _config.MarketRestockDestination = dest;
+                        SaveConfig();
+                    }
                 }
+
+                ImGui.EndCombo();
             }
 
-            ImGui.EndCombo();
-        }
+            var maxUnitPrice = _config.MaxMarketUnitPrice;
+            ImGui.SetNextItemWidth(240f);
+            if (ImGui.InputInt("市场板单张最高限价 (金币)", ref maxUnitPrice, 5000, 20000))
+            {
+                _config.MaxMarketUnitPrice = Math.Clamp(maxUnitPrice, 0, 99_999_999);
+                SaveConfig();
+            }
 
-        var maxUnitPrice = _config.MaxMarketUnitPrice;
-        ImGui.SetNextItemWidth(240f);
-        if (ImGui.InputInt("单张宝图最高限价 (金币，0=不限)", ref maxUnitPrice, 5000, 20000))
-        {
-            _config.MaxMarketUnitPrice = Math.Clamp(maxUnitPrice, 0, 99_999_999);
-            SaveConfig();
+            DrawColoredText(ColorGray, "提示：0=不限价；推荐选利姆萨·罗敏萨大水晶或带市场布告板的住宅区，超过限价将自动暂停");
         }
-
-        DrawColoredText(ColorGray, "提示：市场买图推荐选利姆萨·罗敏萨大水晶或带市场布告板的住宅区；超过限价将自动暂停");
-        ImGui.EndDisabled();
     }
 
     private void DrawCombatSection()

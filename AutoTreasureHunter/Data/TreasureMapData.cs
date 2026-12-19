@@ -64,6 +64,26 @@ public enum TreasureRestockDestination
     Uldah,
 }
 
+public enum EmptyMapRestockMode
+{
+    MailThenMarket,
+    MarketDirect,
+    MailOnly,
+    StopWhenEmpty,
+}
+
+public static class EmptyMapRestockModeExtensions
+{
+    public static string GetDisplayName(this EmptyMapRestockMode mode) => mode switch
+    {
+        EmptyMapRestockMode.MailThenMarket => "优先查邮箱，邮箱无图则去市场板购买",
+        EmptyMapRestockMode.MarketDirect => "跳过邮箱，直接去市场板购买",
+        EmptyMapRestockMode.MailOnly => "仅查莫古力邮箱（无图停机）",
+        EmptyMapRestockMode.StopWhenEmpty => "不补货（无图直接停机）",
+        _ => "优先查邮箱，邮箱无图则去市场板购买",
+    };
+}
+
 public static class TreasureRestockDestinationExtensions
 {
     public static string GetDisplayName(this TreasureRestockDestination destination) => destination switch

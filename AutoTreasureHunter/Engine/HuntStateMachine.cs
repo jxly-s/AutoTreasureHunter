@@ -1095,29 +1095,32 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        // Tier 3: Delivery Moogle Mail Full-Load Packing
-        if (_config.EnableMailRestock)
+        // Tier 3/4: Empty Bag & Saddlebag Restock Mode Routing
+        switch (_config.EmptyMapRestockMode)
         {
-            _mailTeleportIssued = false;
-            _mailTeleportIssuedUtc = DateTime.MinValue;
-            _mailTeleportOriginTerritoryId = _clientState.TerritoryType;
-            _mailDiagLogged = false;
-            _mailPackStage = MailPackStage.ClaimForSaddlebag;
-            _stats.AddLog($"主背包与鞍囊均无 [{tierInfo.DisplayName}]，前往 [{_config.MailRestockDestination.GetDisplayName()}] 找莫古力邮箱取藏宝图。");
-            TransitionTo(HuntState.RestockMailTeleport);
-            return;
-        }
+            case EmptyMapRestockMode.MailThenMarket:
+            case EmptyMapRestockMode.MailOnly:
+                _mailTeleportIssued = false;
+                _mailTeleportIssuedUtc = DateTime.MinValue;
+                _mailTeleportOriginTerritoryId = _clientState.TerritoryType;
+                _mailDiagLogged = false;
+                _mailPackStage = MailPackStage.ClaimForSaddlebag;
+                _stats.AddLog($"主背包与鞍囊均无 [{tierInfo.DisplayName}]，前往 [{_config.MailRestockDestination.GetDisplayName()}] 找莫古力邮箱取藏宝图。");
+                TransitionTo(HuntState.RestockMailTeleport);
+                return;
 
-        // Tier 4: Market Board Auto-Buy Full-Load Packing
-        if (_config.EnableMarketBoardRestock)
-        {
-            BeginMarketBoardRestock(tierInfo);
-            return;
-        }
+            case EmptyMapRestockMode.MarketDirect:
+                _stats.AddLog($"主背包与鞍囊均无 [{tierInfo.DisplayName}]，按配置跳过邮箱，直接前往市场布告板购买。");
+                BeginMarketBoardRestock(tierInfo);
+                return;
 
-        StopAndAlert(
-            "宝图库存耗尽",
-            $"所有已启用的补货渠道均已无 [{tierInfo.DisplayName}]，自动挖宝已完成全部任务并停机。");
+            case EmptyMapRestockMode.StopWhenEmpty:
+            default:
+                StopAndAlert(
+                    "宝图库存耗尽",
+                    $"所有已启用的补货渠道均已无 [{tierInfo.DisplayName}]，自动挖宝已完成全部任务并停机。");
+                return;
+        }
     }
 
     private void BeginMarketBoardRestock(MapTierInfo tierInfo)
@@ -1127,6 +1130,16 @@ public sealed class HuntStateMachine : IDisposable
         _marketTeleportOriginTerritoryId = _clientState.TerritoryType;
         _marketDiagLogged = false;
         _marketPackStage = MarketPackStage.BuyForSaddlebag;
+
+        var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(_config.MarketRestockDestination);
+        var nearbyBoard = _interaction.FindMarketBoard();
+        if (nearbyBoard != null || (targetTerritoryId != 0 && _clientState.TerritoryType == targetTerritoryId))
+        {
+            _stats.AddLog($"当前区域已可直达市场布告板，直接前往购买 [{tierInfo.DisplayName}]（买1入鞍囊 → 买1原地解读 → 买1入主背包）。");
+            TransitionTo(HuntState.RestockMarketNavToBoard);
+            return;
+        }
+
         _stats.AddLog($"前往 [{_config.MarketRestockDestination.GetDisplayName()}] 市场布告板购买 [{tierInfo.DisplayName}]（买1入鞍囊 → 买1原地解读 → 买1入主背包）。");
         TransitionTo(HuntState.RestockMarketTeleport);
     }
@@ -1355,7 +1368,7 @@ public sealed class HuntStateMachine : IDisposable
                 if (mailMatch == null)
                 {
                     _interaction.CloseMailAddons();
-                    if (_config.EnableMarketBoardRestock)
+                    if (_config.EmptyMapRestockMode == EmptyMapRestockMode.MailThenMarket)
                     {
                         _stats.AddLog($"莫古力邮箱内未找到 [{tierInfo.DisplayName}]，自动转至市场布告板购买！");
                         BeginMarketBoardRestock(tierInfo);
@@ -1428,17 +1441,17 @@ public sealed class HuntStateMachine : IDisposable
                 if (mailMatch == null)
                 {
                     _interaction.CloseMailAddons();
+                    if (_config.EmptyMapRestockMode == EmptyMapRestockMode.MailThenMarket)
+                    {
+                        _stats.AddLog($"莫古力邮箱内未找到 [{tierInfo.DisplayName}]，自动转至市场布告板购买！");
+                        BeginMarketBoardRestock(tierInfo);
+                        return;
+                    }
+
                     if (_inventory.CountInSaddlebag(mapItemId) > 0)
                     {
                         _stats.AddLog("邮箱仅剩 1 张宝图（已入鞍囊），关闭邮箱转入鞍囊取图解读。");
                         TransitionTo(HuntState.RestockSaddlebagMove);
-                        return;
-                    }
-
-                    if (_config.EnableMarketBoardRestock)
-                    {
-                        _stats.AddLog($"莫古力邮箱内未找到 [{tierInfo.DisplayName}]，自动转至市场布告板购买！");
-                        BeginMarketBoardRestock(tierInfo);
                         return;
                     }
 
@@ -1552,6 +1565,13 @@ public sealed class HuntStateMachine : IDisposable
                 if (mailMatch == null)
                 {
                     _interaction.CloseMailAddons();
+                    if (_config.EmptyMapRestockMode == EmptyMapRestockMode.MailThenMarket)
+                    {
+                        _stats.AddLog($"莫古力邮箱内未找到 [{tierInfo.DisplayName}]，自动转至市场布告板购买！");
+                        BeginMarketBoardRestock(tierInfo);
+                        return;
+                    }
+
                     _stats.AddLog("邮箱内剩余目标宝图已领完，携带当前已解读宝图出发。");
                     TransitionTo(HuntState.ResolveMapCoords);
                     return;
