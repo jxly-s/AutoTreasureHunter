@@ -68,8 +68,11 @@ jobs:
 
           $manifest = Get-Content (Join-Path $PWD "AutoTreasureHunter\AutoTreasureHunter.json") -Raw | ConvertFrom-Json
           $repo = "${{ github.repository }}"
-          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "latest" }
-          $downloadUrl = "https://github.com/$repo/releases/download/$tag/latest.zip"
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $downloadUrl = "https://github.com/$repo/releases/download/${{ github.ref_name }}/latest.zip"
+          } else {
+            $downloadUrl = "https://github.com/$repo/releases/latest/download/latest.zip"
+          }
           $lastUpdate = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 
           $entry = [ordered]@{
@@ -113,8 +116,8 @@ jobs:
             dist/pluginmaster.json
           generate_release_notes: true
 
-      - name: Update pluginmaster.json on gh-pages (on main push or release tag)
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+      - name: Update pluginmaster.json on gh-pages (on release tag or manual dispatch)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
