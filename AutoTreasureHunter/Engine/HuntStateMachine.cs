@@ -185,9 +185,10 @@ public sealed class HuntStateMachine : IDisposable
 
             var inDungeon = _mapResolver.IsInTreasureDungeon(_clientState.TerritoryType);
             var initialState = inDungeon ? HuntState.DungeonWaitZoneSettle : HuntState.PreCheckGearset;
+            var selectedTierInfo = TreasureMapData.GetInfo(_config.SelectedMapTier);
             _stats.AddLog(inDungeon
                 ? "检测到当前已在宝物库副本内，直接接管副本下底流程。"
-                : $"开始自动挖宝流程，目标宝图：{TreasureMapData.GetTierInfo(_config.SelectedMapTier).DisplayName}");
+                : $"开始自动挖宝流程，目标宝图：{selectedTierInfo.DisplayName} (道具名：{selectedTierInfo.Name}, ItemId：{selectedTierInfo.ItemId})");
             TransitionTo(initialState);
         }
         catch (Exception ex)
@@ -957,10 +958,10 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        // Priority 0: Already holding an active deciphered map
-        if (_mapResolver.GetActiveDecipheredMapRankId() != 0 || _mapResolver.TryResolveCurrentMap(out _))
+        // Priority 0: Already holding an active deciphered map (verified via KeyItems + EventItemManager)
+        if (_mapResolver.HasActiveDecipheredMap() && _mapResolver.TryResolveCurrentMap(out var existingTarget) && existingTarget != null)
         {
-            _activeTarget = null;
+            _activeTarget = existingTarget;
             _stats.AddLog("检测到已有已解读宝图，直接跳过补货前往藏宝点。");
             TransitionTo(HuntState.ResolveMapCoords);
             return;
@@ -1272,7 +1273,7 @@ public sealed class HuntStateMachine : IDisposable
 
             case MailPackStage.ClaimForDecipher:
             {
-                if (_mapResolver.GetActiveDecipheredMapRankId() != 0 || _mapResolver.TryResolveCurrentMap(out _))
+                if (_mapResolver.HasActiveDecipheredMap())
                 {
                     SetMailPackStage(MailPackStage.ClaimForMainBag);
                     return;
@@ -1324,7 +1325,7 @@ public sealed class HuntStateMachine : IDisposable
                     return;
                 }
 
-                if (_mapResolver.GetActiveDecipheredMapRankId() != 0 || _mapResolver.TryResolveCurrentMap(out _))
+                if (_mapResolver.HasActiveDecipheredMap())
                 {
                     _interaction.TryCloseMapPopup();
                     _stats.AddLog($"邮箱满载打包 [2/3]：已原地解读第 2 张 [{tierInfo.DisplayName}]。");

@@ -7,7 +7,7 @@ namespace AutoTreasureHunter;
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 2;
 
     public MapTier SelectedMapTier { get; set; } = MapTier.G14;
 
@@ -55,10 +55,30 @@ public sealed class Configuration : IPluginConfiguration
     {
         ArgumentNullException.ThrowIfNull(pluginInterface);
         var config = pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        var needsSave = false;
+
+        if (config.Version < 2)
+        {
+            // Migrate legacy Version 1 enum indices (G8=0, G10=1, G12=2, G14=3, G15=4, G17=5)
+            // to the full G1..G18 enum values so default G14 (old index 3) is not misread as G3.
+            config.SelectedMapTier = (int)config.SelectedMapTier switch
+            {
+                0 => MapTier.G8,
+                1 => MapTier.G10,
+                2 => MapTier.G12,
+                3 => MapTier.G14,
+                4 => MapTier.G15,
+                5 => MapTier.G17,
+                _ => Enum.IsDefined(config.SelectedMapTier) ? config.SelectedMapTier : MapTier.G14,
+            };
+            config.Version = 2;
+            needsSave = true;
+        }
 
         if (!Enum.IsDefined(config.SelectedMapTier))
         {
             config.SelectedMapTier = MapTier.G14;
+            needsSave = true;
         }
 
         if (!Enum.IsDefined(config.MailRestockDestination))
@@ -69,6 +89,19 @@ public sealed class Configuration : IPluginConfiguration
                 TreasureMapData.UldahAetheryteId => TreasureRestockDestination.Uldah,
                 _ => TreasureRestockDestination.LimsaLominsa,
             };
+            needsSave = true;
+        }
+
+        if (needsSave)
+        {
+            try
+            {
+                config.Save(pluginInterface);
+            }
+            catch
+            {
+                // Ignore transient IO save error during schema migration.
+            }
         }
 
         return config;

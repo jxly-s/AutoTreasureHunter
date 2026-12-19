@@ -4,7 +4,7 @@ using System.Reflection.Emit;
 using Dalamud.Plugin.Services;
 using ECommons.DalamudServices;
 using FFXIVClientStructs.FFXIV.Client.Game;
-using FFXIVClientStructs.FFXIV.Client.UI.Agent;
+using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using Lumina.Excel;
 using Lumina.Excel.Sheets;
 
@@ -28,7 +28,7 @@ public sealed record NearestAetheryteResult(
 public sealed class TreasureMapResolver
 {
     private const uint DefaultTreasureMapIntendedUseId = 33;
-    private const float FlagSpotMatchRadius = 35f;
+    private const byte MapMarkerAetheryteDataType = 3;
 
     private readonly IDataManager _dataManager;
     private readonly IPluginLog _log;
@@ -47,6 +47,25 @@ public sealed class TreasureMapResolver
         _log = log;
     }
 
+    public bool HasActiveDecipheredMap()
+    {
+        if (!TryFindActiveKeyItemMap(out var activeEventItemId, out var activeItemPtr, out _))
+        {
+            return false;
+        }
+
+        // If EventItemManager is accessible and explicitly reports 0 for rank or spot subkey,
+        // treat as not actively deciphered; if EventItemManager is unavailable, trust KeyItems.
+        if (EventItemManagerBridge.TryProbeState(activeEventItemId, activeItemPtr, out var managerAvailable, out var rankId, out var spotSubKey) &&
+            managerAvailable &&
+            (rankId == 0 || spotSubKey == 0))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     public ResolvedMapTarget? ResolveCurrentMap()
     {
         TryResolveCurrentMap(out var target);
@@ -57,19 +76,16 @@ public sealed class TreasureMapResolver
     {
         target = null;
 
-        TryFindActiveKeyItemMap(out var activeEventItemId, out var activeItemPtr, out var activeKeyItemRankId);
-
-        if (TryResolveViaEventItemManager(activeEventItemId, activeItemPtr, activeKeyItemRankId, out target) && target != null)
+        // Strictly verify InventoryType.KeyItems contains an actual deciphered treasure map
+        // (TreasureHuntRank.KeyItemName / InstanceMap). Without a real key item, never claim an active map.
+        if (!TryFindActiveKeyItemMap(out var activeEventItemId, out var activeItemPtr, out var activeKeyItemRankId))
         {
-            return true;
+            return false;
         }
 
-        if (TryResolveViaFlagMapMarkers(activeKeyItemRankId, out target) && target != null)
-        {
-            return true;
-        }
-
-        return false;
+        // Strictly rely on EventItemManager (GetTreasureHuntRank & GetTreasureSpotSubKey).
+        // NEVER fall back to AgentMap.FlagMapMarkers (which are user <flag> markers, not treasure maps).
+        return TryResolveViaEventItemManager(activeEventItemId, activeItemPtr, activeKeyItemRankId, out target) && target != null;
     }
 
     public NearestAetheryteResult? FindNearestAetheryte(uint territoryId, Vector3 targetPos)
@@ -82,41 +98,46 @@ public sealed class TreasureMapResolver
         try
         {
             var aetheryteSheet = _dataManager.GetExcelSheet<Aetheryte>();
-            if (aetheryteSheet == null)
-            {
-                return null;
-            }
-
             var usePlanarDistance = MathF.Abs(targetPos.Y) < 0.001f;
             var targetXz = new Vector2(targetPos.X, targetPos.Z);
             NearestAetheryteResult? best = null;
 
-            foreach (var row in aetheryteSheet)
+            if (aetheryteSheet != null)
             {
-                if (row.RowId == 0 || !row.IsAetheryte || row.Invisible || row.Territory.RowId != territoryId)
+                foreach (var row in aetheryteSheet)
                 {
-                    continue;
+                    if (row.RowId == 0 || !row.IsAetheryte || row.Invisible || row.Territory.RowId != territoryId)
+                    {
+                        continue;
+                    }
+
+                    var hasPosition = TryGetAetherytePositionFromLevels(row, out var position)
+                                      || TryGetAetherytePositionFromMapMarker(row, out position);
+
+                    var distance = hasPosition
+                        ? (usePlanarDistance || MathF.Abs(position.Y) < 0.001f
+                            ? Vector2.Distance(new Vector2(position.X, position.Z), targetXz)
+                            : Vector3.Distance(position, targetPos))
+                        : float.MaxValue;
+
+                    // Retain valid Aetheryte rows even when coordinates are missing (Distance = float.MaxValue),
+                    // so Dawntrail / newer zones never wrongly return null.
+                    if (best != null && distance >= best.Distance)
+                    {
+                        continue;
+                    }
+
+                    var name = ExtractAetheryteName(row);
+                    best = new NearestAetheryteResult(row.RowId, name, hasPosition ? position : Vector3.Zero, distance);
                 }
-
-                if (!TryGetAetherytePosition(row, out var position))
-                {
-                    continue;
-                }
-
-                var distance = usePlanarDistance
-                    ? Vector2.Distance(new Vector2(position.X, position.Z), targetXz)
-                    : Vector3.Distance(position, targetPos);
-
-                if (best != null && distance >= best.Distance)
-                {
-                    continue;
-                }
-
-                var name = ExtractAetheryteName(row);
-                best = new NearestAetheryteResult(row.RowId, name, position, distance);
             }
 
-            return best;
+            if (best != null)
+            {
+                return best;
+            }
+
+            return TryFindAetheryteViaTelepo(territoryId, targetPos, usePlanarDistance, aetheryteSheet);
         }
         catch (Exception ex)
         {
@@ -163,8 +184,7 @@ public sealed class TreasureMapResolver
 
     public uint GetActiveDecipheredMapRankId()
     {
-        TryFindActiveKeyItemMap(out _, out _, out var rankId);
-        return rankId;
+        return TryFindActiveKeyItemMap(out _, out _, out var rankId) ? rankId : 0;
     }
 
     public string GetZoneName(uint territoryId)
@@ -222,14 +242,15 @@ public sealed class TreasureMapResolver
                 return false;
             }
 
-            if (rankId == 0 && activeKeyItemRankId != 0)
-            {
-                rankId = activeKeyItemRankId;
-            }
-
-            if (rankId == 0)
+            // Strictly require both RankId and SpotSubKey to be non-zero.
+            if (rankId == 0 || spotSubKey == 0)
             {
                 return false;
+            }
+
+            if (activeKeyItemRankId != 0 && rankId != activeKeyItemRankId)
+            {
+                _log.Debug($"EventItemManager rankId ({rankId}) differs from KeyItem rankId ({activeKeyItemRankId}); using EventItemManager rankId.");
             }
 
             var spotSheet = _dataManager.GetSubrowExcelSheet<TreasureSpot>();
@@ -266,136 +287,7 @@ public sealed class TreasureMapResolver
         }
         catch (Exception ex)
         {
-            _log.Debug(ex, "EventItemManager treasure map resolution failed; falling back to AgentMap.FlagMapMarkers.");
-            return false;
-        }
-    }
-
-    private unsafe bool TryResolveViaFlagMapMarkers(uint activeKeyItemRankId, out ResolvedMapTarget? target)
-    {
-        target = null;
-
-        try
-        {
-            var agentMap = AgentMap.Instance();
-            if (agentMap == null)
-            {
-                return false;
-            }
-
-            foreach (ref readonly var marker in agentMap->FlagMapMarkers)
-            {
-                if (marker.TerritoryId == 0)
-                {
-                    continue;
-                }
-
-                if (float.IsNaN(marker.XFloat) || float.IsNaN(marker.YFloat) ||
-                    float.IsInfinity(marker.XFloat) || float.IsInfinity(marker.YFloat))
-                {
-                    continue;
-                }
-
-                var territoryId = marker.TerritoryId;
-                var mapId = marker.MapId != 0 ? marker.MapId : GetDefaultMapId(territoryId);
-                var worldX = marker.XFloat;
-                var worldZ = marker.YFloat;
-                var worldY = 0f;
-                var matchedRankId = activeKeyItemRankId;
-                ushort matchedSubKey = 0;
-
-                if (TryMatchNearestTreasureSpot(territoryId, new Vector2(worldX, worldZ), activeKeyItemRankId, out var matchedSpot, out var matchedLevel))
-                {
-                    worldY = matchedLevel.Y;
-                    matchedRankId = matchedSpot.RowId;
-                    matchedSubKey = matchedSpot.SubrowId;
-                    if (mapId == 0 && matchedLevel.Map.RowId != 0)
-                    {
-                        mapId = matchedLevel.Map.RowId;
-                    }
-                }
-
-                target = new ResolvedMapTarget(
-                    TerritoryId: territoryId,
-                    MapId: mapId,
-                    ZoneName: GetZoneName(territoryId),
-                    WorldPosition: new Vector3(worldX, worldY, worldZ),
-                    RankId: matchedRankId,
-                    SpotSubKey: matchedSubKey,
-                    Source: "AgentMap.FlagMapMarkers");
-                return true;
-            }
-        }
-        catch (Exception ex)
-        {
-            _log.Error(ex, "Failed to read AgentMap.FlagMapMarkers.");
-        }
-
-        return false;
-    }
-
-    private bool TryMatchNearestTreasureSpot(
-        uint territoryId,
-        Vector2 worldXz,
-        uint preferredRankId,
-        out TreasureSpot bestSpot,
-        out Level bestLevel)
-    {
-        bestSpot = default;
-        bestLevel = default;
-
-        try
-        {
-            var spotSheet = _dataManager.GetSubrowExcelSheet<TreasureSpot>();
-            if (spotSheet == null)
-            {
-                return false;
-            }
-
-            var bestDist = FlagSpotMatchRadius;
-            var found = false;
-
-            foreach (var group in spotSheet)
-            {
-                if (preferredRankId != 0 && group.RowId != preferredRankId)
-                {
-                    continue;
-                }
-
-                foreach (var spot in group)
-                {
-                    if (spot.Location.RowId == 0 || !spot.Location.IsValid)
-                    {
-                        continue;
-                    }
-
-                    var level = spot.Location.Value;
-                    if (level.Territory.RowId != territoryId)
-                    {
-                        continue;
-                    }
-
-                    var dist = Vector2.Distance(worldXz, new Vector2(level.X, level.Z));
-                    if (dist < bestDist)
-                    {
-                        bestDist = dist;
-                        bestSpot = spot;
-                        bestLevel = level;
-                        found = true;
-                    }
-                }
-            }
-
-            if (!found && preferredRankId != 0)
-            {
-                return TryMatchNearestTreasureSpot(territoryId, worldXz, 0, out bestSpot, out bestLevel);
-            }
-
-            return found;
-        }
-        catch (Exception ex)
-        {
-            _log.Debug(ex, "TryMatchNearestTreasureSpot encountered an exception.");
+            _log.Debug(ex, "EventItemManager treasure map resolution failed.");
             return false;
         }
     }
@@ -429,9 +321,19 @@ public sealed class TreasureMapResolver
             var keyItemToRank = new Dictionary<uint, uint>();
             foreach (var rank in rankSheet)
             {
-                if (rank.RowId != 0 && rank.KeyItemName.RowId != 0)
+                if (rank.RowId == 0)
+                {
+                    continue;
+                }
+
+                if (rank.KeyItemName.RowId != 0)
                 {
                     keyItemToRank[rank.KeyItemName.RowId] = rank.RowId;
+                }
+
+                if (rank.InstanceMap.RowId != 0)
+                {
+                    keyItemToRank[rank.InstanceMap.RowId] = rank.RowId;
                 }
             }
 
@@ -448,7 +350,9 @@ public sealed class TreasureMapResolver
                     continue;
                 }
 
-                if (keyItemToRank.TryGetValue(slot->ItemId, out var matchedRank))
+                var baseItemId = slot->GetBaseItemId();
+                if (keyItemToRank.TryGetValue(slot->ItemId, out var matchedRank) ||
+                    (baseItemId != 0 && keyItemToRank.TryGetValue(baseItemId, out matchedRank)))
                 {
                     eventItemId = slot->ItemId;
                     itemPtr = (nint)slot;
@@ -464,6 +368,149 @@ public sealed class TreasureMapResolver
 
         return false;
     }
+
+    private unsafe NearestAetheryteResult? TryFindAetheryteViaTelepo(
+        uint territoryId,
+        Vector3 targetPos,
+        bool usePlanarDistance,
+        ExcelSheet<Aetheryte>? aetheryteSheet)
+    {
+        try
+        {
+            var telepo = Telepo.Instance();
+            if (telepo == null)
+            {
+                return null;
+            }
+
+            if (telepo->TeleportList.Count == 0)
+            {
+                _ = telepo->UpdateAetheryteList();
+            }
+
+            var targetXz = new Vector2(targetPos.X, targetPos.Z);
+            NearestAetheryteResult? best = null;
+
+            foreach (var info in telepo->TeleportList)
+            {
+                if (info.AetheryteId == 0 || info.TerritoryId != territoryId)
+                {
+                    continue;
+                }
+
+                var name = $"Aetheryte#{info.AetheryteId}";
+                var position = Vector3.Zero;
+                var distance = float.MaxValue;
+
+                if (aetheryteSheet != null && aetheryteSheet.TryGetRow(info.AetheryteId, out var row))
+                {
+                    name = ExtractAetheryteName(row);
+                    if (TryGetAetherytePositionFromLevels(row, out var resolvedPos) ||
+                        TryGetAetherytePositionFromMapMarker(row, out resolvedPos))
+                    {
+                        position = resolvedPos;
+                        distance = usePlanarDistance || MathF.Abs(position.Y) < 0.001f
+                            ? Vector2.Distance(new Vector2(position.X, position.Z), targetXz)
+                            : Vector3.Distance(position, targetPos);
+                    }
+                }
+
+                if (best != null && distance >= best.Distance)
+                {
+                    continue;
+                }
+
+                best = new NearestAetheryteResult(info.AetheryteId, name, position, distance);
+            }
+
+            return best;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"TryFindAetheryteViaTelepo failed for TerritoryId={territoryId}.");
+            return null;
+        }
+    }
+
+    private bool TryGetAetherytePositionFromMapMarker(Aetheryte row, out Vector3 position)
+    {
+        position = default;
+
+        try
+        {
+            Lumina.Excel.Sheets.Map mapRow;
+            if (row.Map.RowId != 0 && row.Map.IsValid)
+            {
+                mapRow = row.Map.Value;
+            }
+            else if (row.Territory.RowId != 0 && row.Territory.IsValid &&
+                     row.Territory.Value.Map.RowId != 0 && row.Territory.Value.Map.IsValid)
+            {
+                mapRow = row.Territory.Value.Map.Value;
+            }
+            else
+            {
+                return false;
+            }
+
+            if (mapRow.MapMarkerRange == 0 || mapRow.SizeFactor == 0)
+            {
+                return false;
+            }
+
+            var markerSheet = _dataManager.GetSubrowExcelSheet<MapMarker>();
+            if (markerSheet == null || !markerSheet.TryGetRow(mapRow.MapMarkerRange, out var markerGroup))
+            {
+                return false;
+            }
+
+            var scale = mapRow.SizeFactor / 100f;
+            if (scale <= 0.001f)
+            {
+                return false;
+            }
+
+            foreach (var marker in markerGroup)
+            {
+                if (marker.DataType != MapMarkerAetheryteDataType)
+                {
+                    continue;
+                }
+
+                var dataKeyRowId = ExtractDataKeyRowId(marker.DataKey);
+                if (dataKeyRowId != row.RowId)
+                {
+                    continue;
+                }
+
+                var worldX = ((marker.X - 1024f) / scale) - mapRow.OffsetX;
+                var worldZ = ((marker.Y - 1024f) / scale) - mapRow.OffsetY;
+                if (float.IsNaN(worldX) || float.IsNaN(worldZ) ||
+                    float.IsInfinity(worldX) || float.IsInfinity(worldZ))
+                {
+                    continue;
+                }
+
+                position = new Vector3(worldX, 0f, worldZ);
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"TryGetAetherytePositionFromMapMarker failed for AetheryteId={row.RowId}.");
+        }
+
+        return false;
+    }
+
+    private static uint ExtractDataKeyRowId(object? raw) => raw switch
+    {
+        uint u => u,
+        ushort us => us,
+        int i when i > 0 => (uint)i,
+        RowRef r => r.RowId,
+        _ => 0,
+    };
 
     private uint GetDefaultMapId(uint territoryId)
     {
@@ -520,7 +567,7 @@ public sealed class TreasureMapResolver
         return DefaultTreasureMapIntendedUseId;
     }
 
-    private static bool TryGetAetherytePosition(Aetheryte row, out Vector3 position)
+    private static bool TryGetAetherytePositionFromLevels(Aetheryte row, out Vector3 position)
     {
         foreach (var levelRef in row.Level)
         {
@@ -530,6 +577,12 @@ public sealed class TreasureMapResolver
             }
 
             var level = levelRef.Value;
+            if (float.IsNaN(level.X) || float.IsNaN(level.Y) || float.IsNaN(level.Z) ||
+                float.IsInfinity(level.X) || float.IsInfinity(level.Y) || float.IsInfinity(level.Z))
+            {
+                continue;
+            }
+
             position = new Vector3(level.X, level.Y, level.Z);
             return true;
         }
@@ -577,7 +630,52 @@ public sealed class TreasureMapResolver
         private static PtrCallUInt? _getSubKeyUInt;
         private static PtrCallPtr? _getSubKeyPtr;
 
-        public static unsafe bool TryReadDecipheredTreasureSpot(
+        public static bool TryProbeState(
+            uint activeEventItemId,
+            nint activeItemPtr,
+            out bool managerAvailable,
+            out uint rankId,
+            out ushort spotSubKey)
+        {
+            managerAvailable = false;
+            rankId = 0;
+            spotSubKey = 0;
+
+            try
+            {
+                EnsureInitialized();
+                if (_instanceMethod == null)
+                {
+                    return true;
+                }
+
+                if (!TryGetInstancePointer(out var instancePtr))
+                {
+                    return true;
+                }
+
+                managerAvailable = true;
+                if (!TryInvokeGetter(instancePtr, activeEventItemId, activeItemPtr, _getRank0, _getRankUInt, _getRankPtr, out rankId))
+                {
+                    rankId = 0;
+                }
+
+                if (!TryInvokeGetter(instancePtr, activeEventItemId, activeItemPtr, _getSubKey0, _getSubKeyUInt, _getSubKeyPtr, out var rawSubKey))
+                {
+                    rawSubKey = 0;
+                }
+
+                spotSubKey = (ushort)rawSubKey;
+                return true;
+            }
+            catch
+            {
+                managerAvailable = false;
+                return false;
+            }
+        }
+
+        public static bool TryReadDecipheredTreasureSpot(
             uint activeEventItemId,
             nint activeItemPtr,
             out uint rankId,
@@ -587,38 +685,7 @@ public sealed class TreasureMapResolver
             spotSubKey = 0;
 
             EnsureInitialized();
-            if (_instanceMethod == null)
-            {
-                return false;
-            }
-
-            var rawObj = _instanceMethod.Invoke(null, null);
-            if (rawObj == null)
-            {
-                return false;
-            }
-
-            nint instancePtr;
-            if (rawObj is Pointer boxedPtr)
-            {
-                var unboxed = Pointer.Unbox(boxedPtr);
-                if (unboxed == null)
-                {
-                    return false;
-                }
-
-                instancePtr = (nint)unboxed;
-            }
-            else if (rawObj is nint ptrVal)
-            {
-                if (ptrVal == 0)
-                {
-                    return false;
-                }
-
-                instancePtr = ptrVal;
-            }
-            else
+            if (_instanceMethod == null || !TryGetInstancePointer(out var instancePtr))
             {
                 return false;
             }
@@ -629,13 +696,44 @@ public sealed class TreasureMapResolver
                 return false;
             }
 
-            if (!TryInvokeGetter(instancePtr, activeEventItemId, activeItemPtr, _getSubKey0, _getSubKeyUInt, _getSubKeyPtr, out var rawSubKey))
+            if (!TryInvokeGetter(instancePtr, activeEventItemId, activeItemPtr, _getSubKey0, _getSubKeyUInt, _getSubKeyPtr, out var rawSubKey) ||
+                rawSubKey == 0)
             {
                 return false;
             }
 
             spotSubKey = (ushort)rawSubKey;
             return true;
+        }
+
+        private static unsafe bool TryGetInstancePointer(out nint instancePtr)
+        {
+            instancePtr = 0;
+            var rawObj = _instanceMethod?.Invoke(null, null);
+            if (rawObj == null)
+            {
+                return false;
+            }
+
+            if (rawObj is Pointer boxedPtr)
+            {
+                var unboxed = Pointer.Unbox(boxedPtr);
+                if (unboxed == null)
+                {
+                    return false;
+                }
+
+                instancePtr = (nint)unboxed;
+                return instancePtr != 0;
+            }
+
+            if (rawObj is nint ptrVal && ptrVal != 0)
+            {
+                instancePtr = ptrVal;
+                return true;
+            }
+
+            return false;
         }
 
         private static bool TryInvokeGetter(

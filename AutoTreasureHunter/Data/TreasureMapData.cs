@@ -236,7 +236,7 @@ public static class TreasureMapData
             MapTier.G14,
             ItemId: 36612,
             TreasureHuntRankId: 17,
-            Name: "陈旧的巨蜥革地图",
+            Name: "陈旧的金毗罗鳄革地图",
             PortalDungeonType: PortalDungeonType.Door,
             DungeonTerritoryIds: [1060]),
         [MapTier.G15] = new(
@@ -287,7 +287,8 @@ public static class TreasureMapData
             var nameToTier = new Dictionary<string, MapTier>(StringComparer.Ordinal);
             foreach (var (tier, info) in TierMap)
             {
-                nameToTier[info.Name] = tier;
+                // Strictly match by pure item name (never include "GXX " UI DisplayName prefix).
+                nameToTier[info.Name.Trim()] = tier;
             }
 
             try
