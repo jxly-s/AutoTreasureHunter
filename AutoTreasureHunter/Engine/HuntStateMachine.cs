@@ -26,6 +26,29 @@ public sealed class HuntStateMachine : IDisposable
         ClaimForMainBag,
     }
 
+    private enum MarketPackStage
+    {
+        BuyForSaddlebag,
+        MoveBoughtToSaddlebag,
+        BuyForDecipher,
+        CloseBoardToDecipher,
+        ReopenBoardForMainBag,
+        BuyForMainBag,
+    }
+
+    private static readonly IReadOnlyDictionary<uint, Vector3> CityMoogleAnchors = new Dictionary<uint, Vector3>
+    {
+        [129] = new(-83.5f, 18.8f, 10.2f),   // 利姆萨·罗敏萨下层甲板大水晶旁邮差
+        [132] = new(30.5f, 2.0f, 34.0f),     // 格里达尼亚新街大水晶旁邮差
+        [130] = new(-140.0f, -3.1f, -163.5f),// 乌尔达哈现世回廊大水晶旁邮差
+    };
+
+    private static readonly IReadOnlyDictionary<uint, Vector3> CityMarketBoardAnchors = new Dictionary<uint, Vector3>
+    {
+        [129] = new(-121.0f, 18.0f, 19.5f),  // 利姆萨·罗敏萨下层甲板鹰狮桥市场布告板
+        [130] = new(142.0f, 4.0f, -43.0f),   // 乌尔达哈现世回廊蓝玉大道市场布告板
+    };
+
     private readonly Configuration _config;
     private readonly IClientState _clientState;
     private readonly IObjectTable _objectTable;
@@ -66,9 +89,19 @@ public sealed class HuntStateMachine : IDisposable
     private bool _mailTeleportIssued;
     private DateTime _mailTeleportIssuedUtc = DateTime.MinValue;
     private uint _mailTeleportOriginTerritoryId;
+    private bool _mailDiagLogged;
     private DateTime _mailWindowOpenedUtc = DateTime.MinValue;
     private DateTime _mailStageEnteredUtc = DateTime.UtcNow;
     private MailPackStage _mailPackStage = MailPackStage.ClaimForSaddlebag;
+
+    // Market board restock transient tracking
+    private bool _marketTeleportIssued;
+    private DateTime _marketTeleportIssuedUtc = DateTime.MinValue;
+    private uint _marketTeleportOriginTerritoryId;
+    private bool _marketDiagLogged;
+    private DateTime _marketBoardOpenedUtc = DateTime.MinValue;
+    private DateTime _marketStageEnteredUtc = DateTime.UtcNow;
+    private MarketPackStage _marketPackStage = MarketPackStage.BuyForSaddlebag;
 
     // Field hunt transient tracking
     private bool _fieldTeleportCompleted;
@@ -80,6 +113,10 @@ public sealed class HuntStateMachine : IDisposable
     private bool _wasInDungeonCombat;
     private int _dungeonRoomsCleared;
     private bool _dungeonDiagLogged;
+    private Vector3 _dungeonEntryPosition;
+    private float _dungeonEntryRotation;
+    private int _dungeonEntryWalkStep;
+    private DateTime _dungeonLastForwardProbeUtc = DateTime.MinValue;
     private ulong _dungeonObjectiveId;
     private bool _dungeonObjectiveIsAltar;
     private DateTime? _dungeonEmptyScanSince;
@@ -410,6 +447,18 @@ public sealed class HuntStateMachine : IDisposable
                 case HuntState.RestockMailPackFullLoad:
                     TickRestockMailPackFullLoad();
                     break;
+                case HuntState.RestockMarketTeleport:
+                    TickRestockMarketTeleport();
+                    break;
+                case HuntState.RestockMarketNavToBoard:
+                    TickRestockMarketNavToBoard();
+                    break;
+                case HuntState.RestockMarketInteractBoard:
+                    TickRestockMarketInteractBoard();
+                    break;
+                case HuntState.RestockMarketBuyFullLoad:
+                    TickRestockMarketBuyFullLoad();
+                    break;
                 case HuntState.DecipherMap:
                     TickDecipherMap();
                     break;
@@ -530,13 +579,23 @@ public sealed class HuntStateMachine : IDisposable
         _mailTeleportIssued = false;
         _mailTeleportIssuedUtc = DateTime.MinValue;
         _mailTeleportOriginTerritoryId = 0;
+        _mailDiagLogged = false;
         _mailPackStage = MailPackStage.ClaimForSaddlebag;
+        _marketTeleportIssued = false;
+        _marketTeleportIssuedUtc = DateTime.MinValue;
+        _marketTeleportOriginTerritoryId = 0;
+        _marketDiagLogged = false;
+        _marketPackStage = MarketPackStage.BuyForSaddlebag;
         _fieldTeleportCompleted = false;
         _chocoboSummonAttempts = 0;
         _portalRecordedForCurrentMap = false;
         _wasInDungeonCombat = false;
         _dungeonRoomsCleared = 0;
         _dungeonDiagLogged = false;
+        _dungeonEntryPosition = Vector3.Zero;
+        _dungeonEntryRotation = 0f;
+        _dungeonEntryWalkStep = 0;
+        _dungeonLastForwardProbeUtc = DateTime.MinValue;
         _dungeonObjectiveId = 0;
         _dungeonObjectiveIsAltar = false;
         _dungeonEmptyScanSince = null;
@@ -775,6 +834,7 @@ public sealed class HuntStateMachine : IDisposable
         if (action == WatchdogAction.PauseAndNotify)
         {
             _interaction.CloseMailAddons();
+            _interaction.CloseMarketAddons();
             PauseAndAlert(
                 "卡死看门狗暂停告警",
                 $"状态 [{_currentState.GetDisplayName()}] 连续 {WatchdogService.MaxRescueAttempts} 次超时自救未恢复，已自动暂停。");
@@ -787,10 +847,13 @@ public sealed class HuntStateMachine : IDisposable
     private static double GetWatchdogTimeout(HuntState state) => state switch
     {
         HuntState.RestockMailNavToMoogle or
+        HuntState.RestockMarketNavToBoard or
         HuntState.FieldWaitNavMesh or
         HuntState.FieldMoveToSpot or
         HuntState.DungeonMoveToObjective or
         HuntState.DungeonMoveCorridor => WatchdogService.PathfindingTimeoutSeconds,
+
+        HuntState.DungeonScanRoom => 45.0,
 
         HuntState.FieldLandAndDismount or
         HuntState.FieldCheckChocobo or
@@ -799,7 +862,6 @@ public sealed class HuntStateMachine : IDisposable
         HuntState.FieldLootChest or
         HuntState.FieldWaitPortalScan or
         HuntState.FieldEnterPortal or
-        HuntState.DungeonScanRoom or
         HuntState.DungeonInteractObjective or
         HuntState.DungeonLootAllChests or
         HuntState.DungeonSelectDoor or
@@ -807,7 +869,10 @@ public sealed class HuntStateMachine : IDisposable
 
         HuntState.RestockMailTeleport or
         HuntState.RestockMailInteractMoogle or
-        HuntState.RestockMailPackFullLoad => WatchdogService.MailTimeoutSeconds,
+        HuntState.RestockMailPackFullLoad or
+        HuntState.RestockMarketTeleport or
+        HuntState.RestockMarketInteractBoard or
+        HuntState.RestockMarketBuyFullLoad => WatchdogService.MailTimeoutSeconds,
 
         HuntState.FieldCombat or
         HuntState.DungeonCombat or
@@ -1036,15 +1101,34 @@ public sealed class HuntStateMachine : IDisposable
             _mailTeleportIssued = false;
             _mailTeleportIssuedUtc = DateTime.MinValue;
             _mailTeleportOriginTerritoryId = _clientState.TerritoryType;
+            _mailDiagLogged = false;
             _mailPackStage = MailPackStage.ClaimForSaddlebag;
             _stats.AddLog($"主背包与鞍囊均无 [{tierInfo.DisplayName}]，前往 [{_config.MailRestockDestination.GetDisplayName()}] 找莫古力邮箱取藏宝图。");
             TransitionTo(HuntState.RestockMailTeleport);
             return;
         }
 
+        // Tier 4: Market Board Auto-Buy Full-Load Packing
+        if (_config.EnableMarketBoardRestock)
+        {
+            BeginMarketBoardRestock(tierInfo);
+            return;
+        }
+
         StopAndAlert(
             "宝图库存耗尽",
             $"所有已启用的补货渠道均已无 [{tierInfo.DisplayName}]，自动挖宝已完成全部任务并停机。");
+    }
+
+    private void BeginMarketBoardRestock(MapTierInfo tierInfo)
+    {
+        _marketTeleportIssued = false;
+        _marketTeleportIssuedUtc = DateTime.MinValue;
+        _marketTeleportOriginTerritoryId = _clientState.TerritoryType;
+        _marketDiagLogged = false;
+        _marketPackStage = MarketPackStage.BuyForSaddlebag;
+        _stats.AddLog($"前往 [{_config.MarketRestockDestination.GetDisplayName()}] 市场布告板购买 [{tierInfo.DisplayName}]（买1入鞍囊 → 买1原地解读 → 买1入主背包）。");
+        TransitionTo(HuntState.RestockMarketTeleport);
     }
 
     private void TickRestockSaddlebagMove()
@@ -1156,9 +1240,29 @@ public sealed class HuntStateMachine : IDisposable
         var moogle = _interaction.FindDeliveryMoogle();
         if (moogle == null)
         {
+            if (CityMoogleAnchors.TryGetValue(_clientState.TerritoryType, out var anchor) &&
+                Vector3.Distance(GetPlayerPosition(), anchor) > 8.0f)
+            {
+                if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 3.0)
+                {
+                    var dest = _vnavmesh.PointOnFloor(anchor, false, 6f) ?? anchor;
+                    _vnavmesh.MoveTo(dest, fly: false);
+                    _lastMoveIssuedUtc = DateTime.UtcNow;
+                }
+
+                return;
+            }
+
+            if (!_mailDiagLogged && (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds >= 4.0)
+            {
+                _mailDiagLogged = true;
+                _stats.AddLog($"附近暂未找到莫古力邮差/庭院信箱。周边可交互对象：{_interaction.DescribeNearbyInteractables(60f)}");
+            }
+
             return;
         }
 
+        _mailDiagLogged = false;
         var dist = Vector3.Distance(GetPlayerPosition(), moogle.Position);
         if (dist <= 3.4f)
         {
@@ -1168,6 +1272,7 @@ public sealed class HuntStateMachine : IDisposable
                 if (CanAttemptAction(0.8))
                 {
                     _interaction.Dismount();
+                    ScheduleActionDelay();
                 }
 
                 return;
@@ -1250,6 +1355,13 @@ public sealed class HuntStateMachine : IDisposable
                 if (mailMatch == null)
                 {
                     _interaction.CloseMailAddons();
+                    if (_config.EnableMarketBoardRestock)
+                    {
+                        _stats.AddLog($"莫古力邮箱内未找到 [{tierInfo.DisplayName}]，自动转至市场布告板购买！");
+                        BeginMarketBoardRestock(tierInfo);
+                        return;
+                    }
+
                     StopAndAlert("邮箱无目标宝图", $"莫古力邮箱内未找到 [{tierInfo.DisplayName}]，已关闭邮箱并停止运行。");
                     return;
                 }
@@ -1320,6 +1432,13 @@ public sealed class HuntStateMachine : IDisposable
                     {
                         _stats.AddLog("邮箱仅剩 1 张宝图（已入鞍囊），关闭邮箱转入鞍囊取图解读。");
                         TransitionTo(HuntState.RestockSaddlebagMove);
+                        return;
+                    }
+
+                    if (_config.EnableMarketBoardRestock)
+                    {
+                        _stats.AddLog($"莫古力邮箱内未找到 [{tierInfo.DisplayName}]，自动转至市场布告板购买！");
+                        BeginMarketBoardRestock(tierInfo);
                         return;
                     }
 
@@ -1452,6 +1571,462 @@ public sealed class HuntStateMachine : IDisposable
     {
         _mailPackStage = stage;
         _mailStageEnteredUtc = DateTime.UtcNow;
+        _watchdog.RecordRescueSuccess();
+    }
+
+    // =========================================================================
+    // 2.5 Market Board Auto-Buy Full-Load Packing (Saddlebag -> Decipher -> MainBag)
+    // =========================================================================
+
+    private void TickRestockMarketTeleport()
+    {
+        if (IsBetweenAreas() || _lifestream.IsBusy() || IsCasting())
+        {
+            return;
+        }
+
+        var destination = _config.MarketRestockDestination;
+        var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(destination);
+        var nearbyBoard = _interaction.FindMarketBoard();
+
+        if (nearbyBoard != null || (targetTerritoryId != 0 && _clientState.TerritoryType == targetTerritoryId))
+        {
+            _marketTeleportIssued = false;
+            TransitionTo(HuntState.RestockMarketNavToBoard);
+            return;
+        }
+
+        if (_marketTeleportIssued)
+        {
+            if (targetTerritoryId == 0)
+            {
+                var elapsed = (DateTime.UtcNow - _marketTeleportIssuedUtc).TotalSeconds;
+                if (elapsed >= 3.0 || (_marketTeleportOriginTerritoryId != 0 && _clientState.TerritoryType != _marketTeleportOriginTerritoryId))
+                {
+                    _marketTeleportIssued = false;
+                    TransitionTo(HuntState.RestockMarketNavToBoard);
+                }
+
+                return;
+            }
+
+            return;
+        }
+
+        if (CanAttemptAction(2.0))
+        {
+            _stats.AddLog($"传送前往市场买图目的地：{destination.GetDisplayName()}...");
+            _marketTeleportOriginTerritoryId = _clientState.TerritoryType;
+            var dispatched = destination switch
+            {
+                TreasureRestockDestination.PersonalHouse =>
+                    _lifestream.GoToDestination(FallbackDestination.PersonalHouse, TreasureMapData.LimsaLominsaAetheryteId),
+                TreasureRestockDestination.FreeCompanyHouse =>
+                    _lifestream.GoToDestination(FallbackDestination.FreeCompanyHouse, TreasureMapData.LimsaLominsaAetheryteId),
+                TreasureRestockDestination.LimsaLominsa =>
+                    _lifestream.TeleportToAetheryte(TreasureMapData.LimsaLominsaAetheryteId),
+                TreasureRestockDestination.Gridania =>
+                    _lifestream.TeleportToAetheryte(TreasureMapData.GridaniaAetheryteId),
+                TreasureRestockDestination.Uldah =>
+                    _lifestream.TeleportToAetheryte(TreasureMapData.UldahAetheryteId),
+                _ =>
+                    _lifestream.TeleportToAetheryte(TreasureMapData.LimsaLominsaAetheryteId),
+            };
+
+            if (dispatched)
+            {
+                _marketTeleportIssued = true;
+                _marketTeleportIssuedUtc = DateTime.UtcNow;
+                ScheduleActionDelay();
+            }
+        }
+    }
+
+    private void TickRestockMarketNavToBoard()
+    {
+        if (IsBetweenAreas() || !_vnavmesh.IsReady())
+        {
+            return;
+        }
+
+        var board = _interaction.FindMarketBoard();
+        if (board == null)
+        {
+            if (CityMarketBoardAnchors.TryGetValue(_clientState.TerritoryType, out var anchor) &&
+                Vector3.Distance(GetPlayerPosition(), anchor) > 8.0f)
+            {
+                if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 3.0)
+                {
+                    var dest = _vnavmesh.PointOnFloor(anchor, false, 6f) ?? anchor;
+                    _vnavmesh.MoveTo(dest, fly: false);
+                    _lastMoveIssuedUtc = DateTime.UtcNow;
+                }
+
+                return;
+            }
+
+            if (!_marketDiagLogged && (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds >= 4.0)
+            {
+                _marketDiagLogged = true;
+                _stats.AddLog($"附近暂未找到市场布告板（建议设置目的地为海都利姆萨·罗敏萨或带市场板的住宅区）。周边可交互对象：{_interaction.DescribeNearbyInteractables(60f)}");
+            }
+
+            return;
+        }
+
+        _marketDiagLogged = false;
+        var dist = Vector3.Distance(GetPlayerPosition(), board.Position);
+        if (dist <= 3.5f)
+        {
+            _vnavmesh.Stop();
+            if (IsMounted())
+            {
+                if (CanAttemptAction(0.8))
+                {
+                    _interaction.Dismount();
+                    ScheduleActionDelay();
+                }
+
+                return;
+            }
+
+            TransitionTo(HuntState.RestockMarketInteractBoard);
+            return;
+        }
+
+        if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 3.0)
+        {
+            var dest = _vnavmesh.PointOnFloor(board.Position, false, 3.5f) ?? board.Position;
+            _vnavmesh.MoveTo(dest, fly: false);
+            _lastMoveIssuedUtc = DateTime.UtcNow;
+        }
+    }
+
+    private void TickRestockMarketInteractBoard()
+    {
+        if (_interaction.IsAnyMarketAddonOpen())
+        {
+            _marketBoardOpenedUtc = DateTime.UtcNow;
+            SetMarketPackStage(MarketPackStage.BuyForSaddlebag);
+            TransitionTo(HuntState.RestockMarketBuyFullLoad);
+            return;
+        }
+
+        var board = _interaction.FindMarketBoard();
+        if (board == null)
+        {
+            TransitionTo(HuntState.RestockMarketNavToBoard);
+            return;
+        }
+
+        if (Vector3.Distance(GetPlayerPosition(), board.Position) > 4.0f)
+        {
+            TransitionTo(HuntState.RestockMarketNavToBoard);
+            return;
+        }
+
+        if (CanAttemptAction(1.2))
+        {
+            _interaction.InteractWithObject(board);
+            ScheduleActionDelay();
+        }
+    }
+
+    private void TickRestockMarketBuyFullLoad()
+    {
+        var tierInfo = TreasureMapData.GetInfo(_config.SelectedMapTier);
+        var mapItemId = tierInfo.ItemId;
+
+        if (_interaction.IsAnyMarketAddonOpen() && (DateTime.UtcNow - _marketBoardOpenedUtc).TotalSeconds < 0.8)
+        {
+            return;
+        }
+
+        switch (_marketPackStage)
+        {
+            case MarketPackStage.BuyForSaddlebag:
+            {
+                var needSaddlebagMap = _config.EnableSaddlebagRestock &&
+                                       _inventory.IsSaddlebagLoaded() &&
+                                       _inventory.CountInSaddlebag(mapItemId) == 0 &&
+                                       _inventory.FindFirstEmptySaddlebagSlot() != null;
+
+                if (!needSaddlebagMap)
+                {
+                    SetMarketPackStage(MarketPackStage.BuyForDecipher);
+                    return;
+                }
+
+                if (_inventory.CountInMainBag(mapItemId) > 0)
+                {
+                    SetMarketPackStage(MarketPackStage.MoveBoughtToSaddlebag);
+                    return;
+                }
+
+                TryDriveMarketPurchase(tierInfo);
+                break;
+            }
+
+            case MarketPackStage.MoveBoughtToSaddlebag:
+            {
+                if (_inventory.CountInSaddlebag(mapItemId) > 0 && _inventory.CountInMainBag(mapItemId) == 0)
+                {
+                    SetMarketPackStage(MarketPackStage.BuyForDecipher);
+                    return;
+                }
+
+                if (_inventory.CountInMainBag(mapItemId) == 0)
+                {
+                    if ((DateTime.UtcNow - _marketStageEnteredUtc).TotalSeconds > 3.5)
+                    {
+                        SetMarketPackStage(MarketPackStage.BuyForSaddlebag);
+                    }
+
+                    return;
+                }
+
+                if (_interaction.IsAnyMarketAddonOpen())
+                {
+                    if (CanAttemptAction(0.8))
+                    {
+                        _interaction.CloseMarketAddons();
+                        ScheduleActionDelay();
+                    }
+
+                    return;
+                }
+
+                if (_condition[ConditionFlag.OccupiedInEvent] || _condition[ConditionFlag.Occupied33])
+                {
+                    return;
+                }
+
+                if (CanAttemptAction(1.0))
+                {
+                    if (_inventory.TryMoveFromMainBagToSaddlebag(mapItemId))
+                    {
+                        _stats.AddLog($"市场满载买图 [1/3]：已购买并将 1 张 [{tierInfo.DisplayName}] 放入陆行鸟鞍囊。");
+                        ScheduleActionDelay();
+                        SetMarketPackStage(MarketPackStage.BuyForDecipher);
+                    }
+                    else if ((DateTime.UtcNow - _marketStageEnteredUtc).TotalSeconds > 4.0)
+                    {
+                        SetMarketPackStage(MarketPackStage.CloseBoardToDecipher);
+                    }
+                }
+
+                break;
+            }
+
+            case MarketPackStage.BuyForDecipher:
+            {
+                if (_mapResolver.HasActiveDecipheredMap())
+                {
+                    SetMarketPackStage(MarketPackStage.ReopenBoardForMainBag);
+                    return;
+                }
+
+                if (_inventory.CountInMainBag(mapItemId) > 0)
+                {
+                    SetMarketPackStage(MarketPackStage.CloseBoardToDecipher);
+                    return;
+                }
+
+                TryDriveMarketPurchase(tierInfo);
+                break;
+            }
+
+            case MarketPackStage.CloseBoardToDecipher:
+            {
+                if (_interaction.IsAnyMarketAddonOpen())
+                {
+                    if (CanAttemptAction(0.8))
+                    {
+                        _interaction.CloseMarketAddons();
+                        ScheduleActionDelay();
+                    }
+
+                    return;
+                }
+
+                if (_condition[ConditionFlag.OccupiedInEvent] || _condition[ConditionFlag.Occupied33] || IsCasting())
+                {
+                    return;
+                }
+
+                if (_mapResolver.HasActiveDecipheredMap())
+                {
+                    _interaction.TryCloseMapPopup();
+                    _stats.AddLog($"市场满载买图 [2/3]：已原地解读第 2 张 [{tierInfo.DisplayName}]，留在市场板旁继续购买第 3 张（暂不传送）。");
+                    ScheduleActionDelay();
+                    SetMarketPackStage(MarketPackStage.ReopenBoardForMainBag);
+                    return;
+                }
+
+                if (_interaction.IsSelectIconStringOpen())
+                {
+                    if (CanAttemptAction(0.8) && _interaction.TrySelectIconStringByName(tierInfo.Name))
+                    {
+                        _stats.AddLog($"解读列表自动选择目标宝图：{tierInfo.Name}");
+                        ScheduleActionDelay();
+                    }
+
+                    return;
+                }
+
+                if (_interaction.TryConfirmSelectYesno())
+                {
+                    ScheduleActionDelay();
+                    return;
+                }
+
+                if (_inventory.CountInMainBag(mapItemId) <= 0)
+                {
+                    SetMarketPackStage(MarketPackStage.BuyForDecipher);
+                    return;
+                }
+
+                if (CanAttemptAction(1.2))
+                {
+                    _interaction.UseDecipher(mapItemId);
+                    ScheduleActionDelay();
+                }
+
+                break;
+            }
+
+            case MarketPackStage.ReopenBoardForMainBag:
+            {
+                _interaction.TryCloseMapPopup();
+
+                if (_inventory.CountInMainBag(mapItemId) > 0)
+                {
+                    _interaction.CloseMarketAddons();
+                    _stats.AddLog($"市场满载买图 [3/3]：主背包已持有第 3 张 [{tierInfo.DisplayName}]（鞍囊1 + 已解读1 + 主背包1），出发挖宝！");
+                    TransitionTo(HuntState.ResolveMapCoords);
+                    return;
+                }
+
+                if (_interaction.IsAnyMarketAddonOpen())
+                {
+                    _marketBoardOpenedUtc = DateTime.UtcNow;
+                    SetMarketPackStage(MarketPackStage.BuyForMainBag);
+                    return;
+                }
+
+                var board = _interaction.FindMarketBoard();
+                if (board == null)
+                {
+                    _stats.AddLog("附近未找到市场布告板续买第 3 张宝图，携带当前已解读宝图出发。");
+                    TransitionTo(HuntState.ResolveMapCoords);
+                    return;
+                }
+
+                if (Vector3.Distance(GetPlayerPosition(), board.Position) > 3.8f)
+                {
+                    if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+                    {
+                        var dest = _vnavmesh.PointOnFloor(board.Position, false, 3.5f) ?? board.Position;
+                        _vnavmesh.MoveTo(dest, fly: false);
+                        _lastMoveIssuedUtc = DateTime.UtcNow;
+                    }
+
+                    return;
+                }
+
+                _vnavmesh.Stop();
+                if (CanAttemptAction(1.2))
+                {
+                    _interaction.InteractWithObject(board);
+                    ScheduleActionDelay();
+                }
+
+                break;
+            }
+
+            case MarketPackStage.BuyForMainBag:
+            {
+                if (_inventory.CountInMainBag(mapItemId) > 0)
+                {
+                    _interaction.CloseMarketAddons();
+                    _stats.AddLog($"市场满载买图 [3/3]：已买到第 3 张 [{tierInfo.DisplayName}] 放入主背包（鞍囊1 + 已解读1 + 主背包1），出发挖宝！");
+                    TransitionTo(HuntState.ResolveMapCoords);
+                    return;
+                }
+
+                TryDriveMarketPurchase(tierInfo);
+                break;
+            }
+        }
+    }
+
+    private void TryDriveMarketPurchase(MapTierInfo tierInfo)
+    {
+        if (_interaction.TryConfirmSelectYesno())
+        {
+            _stats.AddLog($"已确认购买 [{tierInfo.Name}]。");
+            ScheduleActionDelay();
+            return;
+        }
+
+        if (!_interaction.IsAnyMarketAddonOpen())
+        {
+            var board = _interaction.FindMarketBoard();
+            if (board == null)
+            {
+                TransitionTo(HuntState.RestockMarketNavToBoard);
+                return;
+            }
+
+            if (Vector3.Distance(GetPlayerPosition(), board.Position) > 3.8f)
+            {
+                TransitionTo(HuntState.RestockMarketNavToBoard);
+                return;
+            }
+
+            if (CanAttemptAction(1.2))
+            {
+                _interaction.InteractWithObject(board);
+                ScheduleActionDelay();
+            }
+
+            return;
+        }
+
+        if (_interaction.IsItemSearchResultOpen())
+        {
+            if (CanAttemptAction(1.4))
+            {
+                if (_interaction.TryBuyLowestMarketListing(_config.MaxMarketUnitPrice, out var unitPrice, out var exceeded))
+                {
+                    _stats.AddLog($"正在购买 [{tierInfo.Name}]，当前最低单价：{unitPrice:N0} 金币...");
+                    ScheduleActionDelay();
+                }
+                else if (exceeded)
+                {
+                    _interaction.CloseMarketAddons();
+                    PauseAndAlert(
+                        "市场宝图价格超出限价",
+                        $"[{tierInfo.DisplayName}] 当前最低价 {unitPrice:N0} 金币高于设定上限 {_config.MaxMarketUnitPrice:N0} 金币，已关闭市场板并暂停。");
+                }
+            }
+
+            return;
+        }
+
+        if (CanAttemptAction(1.4))
+        {
+            if (_interaction.TrySearchMarketItem(tierInfo.ItemId, tierInfo.Name))
+            {
+                ScheduleActionDelay();
+            }
+        }
+    }
+
+    private void SetMarketPackStage(MarketPackStage stage)
+    {
+        _marketPackStage = stage;
+        _marketStageEnteredUtc = DateTime.UtcNow;
         _watchdog.RecordRescueSuccess();
     }
 
@@ -1921,15 +2496,33 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        var enemy = _interaction.FindNearbyHostileEnemy(45f);
-        if (enemy != null && (_targetManager.Target == null || _targetManager.Target.IsDead || !_targetManager.Target.IsTargetable))
-        {
-            _targetManager.Target = enemy;
-        }
+        // Only consider genuinely aggroed / in-combat enemies in the overworld so distant passive mobs
+        // never trap the state machine or get pulled by auto-targeting rotation plugins.
+        var aggroEnemy = _interaction.FindNearbyHostileEnemy(35f, aggroOnly: true);
 
-        if (_condition[ConditionFlag.InCombat] || enemy != null)
+        if (_condition[ConditionFlag.InCombat] || aggroEnemy != null)
         {
             _combatClearSinceUtc = null;
+
+            if (aggroEnemy != null)
+            {
+                var currentTarget = _targetManager.Target;
+                var currentIsPassiveOrInvalid =
+                    currentTarget == null ||
+                    !currentTarget.IsValid() ||
+                    currentTarget.IsDead ||
+                    !currentTarget.IsTargetable ||
+                    (currentTarget is IBattleChara bc &&
+                     !bc.StatusFlags.HasFlag(Dalamud.Game.ClientState.Objects.Enums.StatusFlags.InCombat) &&
+                     bc.TargetObjectId == 0 &&
+                     Vector3.Distance(GetPlayerPosition(), currentTarget.Position) > 20f);
+
+                if (currentIsPassiveOrInvalid)
+                {
+                    _targetManager.Target = aggroEnemy;
+                }
+            }
+
             if (CanAttemptAction(3.0))
             {
                 _combat.EngageCombat(_config.EnableBossModAi);
@@ -1938,15 +2531,25 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        _combatClearSinceUtc ??= DateTime.UtcNow;
-        if ((DateTime.UtcNow - _combatClearSinceUtc.Value).TotalSeconds < 1.0)
+        // Immediately disengage combat plugin & clear target on the very first out-of-combat tick
+        // so rotation auto-targeters cannot lock onto distant passive overworld mobs before we loot.
+        if (_combatClearSinceUtc == null)
+        {
+            _combat.DisengageCombat();
+            _interaction.ClearTarget();
+            _combatClearSinceUtc = DateTime.UtcNow;
+            return;
+        }
+
+        if ((DateTime.UtcNow - _combatClearSinceUtc.Value).TotalSeconds < 0.6)
         {
             return;
         }
 
         _combatClearSinceUtc = null;
         _combat.DisengageCombat();
-        _stats.AddLog("野外宝箱守卫已全部清理，上前开启宝箱拾取掉落。");
+        _interaction.ClearTarget();
+        _stats.AddLog("野外宝箱守卫已全部清理（已关闭自动输出并清除目标），上前开启宝箱拾取掉落。");
         ScheduleActionDelay();
         TransitionTo(HuntState.FieldLootChest);
     }
@@ -1984,6 +2587,13 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
+        // Prevent residual auto-targeter lock on distant mobs from interfering with chest looting.
+        if (_targetManager.Target != null && _targetManager.Target.GameObjectId != chest.GameObjectId)
+        {
+            _combat.DisengageCombat();
+            _interaction.ClearTarget();
+        }
+
         if (_inventory.GetEmptyMainBagSlots() <= 0)
         {
             _vnavmesh.Stop();
@@ -2009,6 +2619,7 @@ public sealed class HuntStateMachine : IDisposable
         _vnavmesh.Stop();
         if (CanAttemptAction(1.0))
         {
+            _combat.DisengageCombat();
             var ok = _interaction.InteractWithObject(chest);
             _stats.AddLog($"尝试拾取野外宝箱：{chest.Name.TextValue} (距离:{dist:F1}m, IsTargetable:{chest.IsTargetable}, 交互结果:{ok})");
             ScheduleActionDelay();
@@ -2126,6 +2737,10 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
+        _dungeonEntryPosition = GetPlayerPosition();
+        _dungeonEntryRotation = _objectTable.LocalPlayer?.Rotation ?? 0f;
+        _dungeonEntryWalkStep = 0;
+        _dungeonLastForwardProbeUtc = DateTime.MinValue;
         _stats.AddLog($"宝物库场景 [{_mapResolver.GetZoneName(_clientState.TerritoryType)}] 已就绪，开始扫描房间。");
         TransitionTo(HuntState.DungeonScanRoom);
     }
@@ -2166,6 +2781,7 @@ public sealed class HuntStateMachine : IDisposable
         {
             _dungeonEmptyScanSince = null;
             _dungeonDiagLogged = false;
+            _vnavmesh.Stop();
             _dungeonObjectiveId = chests[0].GameObjectId;
             _dungeonObjectiveIsAltar = false;
             TransitionTo(HuntState.DungeonMoveToObjective);
@@ -2177,6 +2793,7 @@ public sealed class HuntStateMachine : IDisposable
         {
             _dungeonEmptyScanSince = null;
             _dungeonDiagLogged = false;
+            _vnavmesh.Stop();
             _dungeonObjectiveId = altar.GameObjectId;
             _dungeonObjectiveIsAltar = true;
             TransitionTo(HuntState.DungeonMoveToObjective);
@@ -2188,19 +2805,61 @@ public sealed class HuntStateMachine : IDisposable
         {
             _dungeonEmptyScanSince = null;
             _dungeonDiagLogged = false;
+            _vnavmesh.Stop();
             _selectedDoorId = 0;
             TransitionTo(HuntState.DungeonSelectDoor);
             return;
         }
 
         // STRICT GUARD: Never judge full clear or leave duty before clearing at least 1 room!
+        // In dungeons like Excitatron 6000 (G14), the entry platform has a floor teleporter pad ahead:
+        // walk forward along the entry facing direction until teleported down to the main arena.
         if (_dungeonRoomsCleared == 0)
         {
             _dungeonEmptyScanSince = null;
-            if (!_dungeonDiagLogged && (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds >= 3.0)
+            var playerPos = GetPlayerPosition();
+
+            // Detect floor teleporter drop (large vertical drop or jump > 28m) and reset entry anchor.
+            if (_dungeonEntryPosition != Vector3.Zero &&
+                (MathF.Abs(playerPos.Y - _dungeonEntryPosition.Y) > 4.5f ||
+                 Vector3.Distance(playerPos, _dungeonEntryPosition) > 28f))
+            {
+                _vnavmesh.Stop();
+                _dungeonEntryPosition = playerPos;
+                _dungeonEntryRotation = _objectTable.LocalPlayer?.Rotation ?? _dungeonEntryRotation;
+                _dungeonEntryWalkStep = 0;
+                _dungeonDiagLogged = false;
+                _watchdog.RecordRescueSuccess();
+                _stats.AddLog("检测到已通过入口传送阵落至下层房间，重新扫描可交互目标...");
+                return;
+            }
+
+            if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds >= 1.5 && _vnavmesh.IsReady())
+            {
+                ReadOnlySpan<float> forwardDistances = [12f, 20f, 28f, 36f];
+                var stepIdx = Math.Clamp(_dungeonEntryWalkStep, 0, forwardDistances.Length - 1);
+                var forward = new Vector3(MathF.Sin(_dungeonEntryRotation), 0f, MathF.Cos(_dungeonEntryRotation));
+                var rawTarget = _dungeonEntryPosition + (forward * forwardDistances[stepIdx]);
+                var floorTarget = _vnavmesh.PointOnFloor(rawTarget, false, 8f) ?? rawTarget;
+
+                if (Vector3.Distance(playerPos, floorTarget) <= 2.4f && _dungeonEntryWalkStep < forwardDistances.Length - 1)
+                {
+                    _dungeonEntryWalkStep++;
+                    _dungeonLastForwardProbeUtc = DateTime.MinValue;
+                    _watchdog.RecordRescueSuccess();
+                }
+                else if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _dungeonLastForwardProbeUtc).TotalSeconds >= 3.0)
+                {
+                    _stats.AddLog($"宝物库入口尚未刷新目标，向前推进踩传送阵 ({forwardDistances[stepIdx]:F0}m)...");
+                    _vnavmesh.MoveTo(floorTarget, fly: false);
+                    _dungeonLastForwardProbeUtc = DateTime.UtcNow;
+                }
+            }
+
+            if (!_dungeonDiagLogged && (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds >= 6.0)
             {
                 _dungeonDiagLogged = true;
-                _stats.AddLog($"宝物库首层暂未匹配到可交互目标，保持等待（严禁退本）。附近对象：{_interaction.DescribeNearbyDungeonObjects(GameInteractionService.DungeonScanRadius)}");
+                _stats.AddLog($"宝物库首层持续推进中（严禁退本）。附近对象：{_interaction.DescribeNearbyDungeonObjects(GameInteractionService.DungeonScanRadius)}");
             }
 
             return;
@@ -2208,6 +2867,12 @@ public sealed class HuntStateMachine : IDisposable
 
         // Only allow leaving duty after >= 1 room cleared AND >= 10 seconds with no chests/altars/doors/enemies.
         _dungeonEmptyScanSince ??= DateTime.UtcNow;
+        if (!_dungeonDiagLogged && (DateTime.UtcNow - _dungeonEmptyScanSince.Value).TotalSeconds >= 4.0)
+        {
+            _dungeonDiagLogged = true;
+            _stats.AddLog($"当前房间已清空，等待下一目标/退本判定。附近对象：{_interaction.DescribeNearbyDungeonObjects(GameInteractionService.DungeonScanRadius)}");
+        }
+
         if ((DateTime.UtcNow - _dungeonEmptyScanSince.Value).TotalSeconds >= 10.0)
         {
             _dungeonEmptyScanSince = null;

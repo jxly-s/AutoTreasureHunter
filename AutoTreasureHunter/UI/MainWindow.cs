@@ -528,6 +528,42 @@ public sealed class MainWindow : Window
         }
 
         ImGui.EndDisabled();
+
+        ImGui.Separator();
+
+        var marketRestock = _config.EnableMarketBoardRestock;
+        if (ImGui.Checkbox("启用市场布告板自动买图满载打包（买1入鞍囊 + 买1原地解读 + 买1入主背包）", ref marketRestock))
+        {
+            _config.EnableMarketBoardRestock = marketRestock;
+            SaveConfig();
+        }
+
+        ImGui.BeginDisabled(!_config.EnableMarketBoardRestock);
+        ImGui.SetNextItemWidth(280f);
+        if (ImGui.BeginCombo("市场买图目的地", _config.MarketRestockDestination.GetDisplayName()))
+        {
+            foreach (var dest in AllRestockDestinations)
+            {
+                if (ImGui.Selectable(dest.GetDisplayName(), _config.MarketRestockDestination == dest))
+                {
+                    _config.MarketRestockDestination = dest;
+                    SaveConfig();
+                }
+            }
+
+            ImGui.EndCombo();
+        }
+
+        var maxUnitPrice = _config.MaxMarketUnitPrice;
+        ImGui.SetNextItemWidth(240f);
+        if (ImGui.InputInt("单张宝图最高限价 (金币，0=不限)", ref maxUnitPrice, 5000, 20000))
+        {
+            _config.MaxMarketUnitPrice = Math.Clamp(maxUnitPrice, 0, 99_999_999);
+            SaveConfig();
+        }
+
+        DrawColoredText(ColorGray, "提示：市场买图推荐选利姆萨·罗敏萨大水晶或带市场布告板的住宅区；超过限价将自动暂停");
+        ImGui.EndDisabled();
     }
 
     private void DrawCombatSection()

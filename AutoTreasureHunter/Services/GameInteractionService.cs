@@ -1,7 +1,10 @@
+using System.Globalization;
 using System.Numerics;
+using System.Reflection;
 using AutoTreasureHunter.Data;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
+using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Memory;
 using Dalamud.Plugin.Services;
@@ -45,7 +48,31 @@ public sealed unsafe class GameInteractionService
     private static readonly string[] MoogleKeywords =
     [
         "莫古力邮差",
+        "莫古力信箱",
+        "信箱",
+        "邮箱",
+        "邮差",
+        "邮筒",
         "Delivery Moogle",
+        "Letter Box",
+        "Letterbox",
+        "Mailbox",
+        "Postbox",
+    ];
+
+    private static readonly string[] MoogleExcludeKeywords =
+    [
+        "留言簿",
+        "交流簿",
+        "Guestbook",
+        "Message Book",
+    ];
+
+    private static readonly string[] MarketBoardKeywords =
+    [
+        "市场布告板",
+        "布告板",
+        "Market Board",
     ];
 
     private static readonly string[] ChestKeywords =
@@ -178,6 +205,18 @@ public sealed unsafe class GameInteractionService
         _targetManager = targetManager;
         _condition = condition;
         _log = log;
+    }
+
+    public void ClearTarget()
+    {
+        try
+        {
+            _targetManager.Target = null;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "ClearTarget failed.");
+        }
     }
 
     public bool InteractWithObject(IGameObject? target)
@@ -564,7 +603,7 @@ public sealed unsafe class GameInteractionService
         }
     }
 
-    public IGameObject? FindDeliveryMoogle()
+    public IGameObject? FindDeliveryMoogle(float maxRange = DungeonScanRadius)
     {
         var playerPos = GetPlayerPosition();
         IGameObject? best = null;
@@ -579,14 +618,19 @@ public sealed unsafe class GameInteractionService
                     continue;
                 }
 
+                if (obj is IPlayerCharacter || obj.ObjectKind is ObjectKind.BattleNpc or ObjectKind.Companion)
+                {
+                    continue;
+                }
+
                 var name = obj.Name.TextValue;
-                if (!ContainsAnyKeyword(name, MoogleKeywords))
+                if (!ContainsAnyKeyword(name, MoogleKeywords) || ContainsAnyKeyword(name, MoogleExcludeKeywords))
                 {
                     continue;
                 }
 
                 var dist = Vector3.Distance(playerPos, obj.Position);
-                if (dist < bestDist)
+                if (dist <= maxRange && dist < bestDist)
                 {
                     bestDist = dist;
                     best = obj;
@@ -599,6 +643,198 @@ public sealed unsafe class GameInteractionService
         }
 
         return best;
+    }
+
+    public IGameObject? FindMarketBoard(float maxRange = DungeonScanRadius)
+    {
+        var playerPos = GetPlayerPosition();
+        IGameObject? best = null;
+        var bestDist = float.MaxValue;
+
+        try
+        {
+            foreach (var obj in _objectTable)
+            {
+                if (obj == null || !obj.IsValid() || !obj.IsTargetable)
+                {
+                    continue;
+                }
+
+                if (obj is IPlayerCharacter || obj.ObjectKind is ObjectKind.BattleNpc or ObjectKind.Companion)
+                {
+                    continue;
+                }
+
+                var name = obj.Name.TextValue;
+                if (!ContainsAnyKeyword(name, MarketBoardKeywords))
+                {
+                    continue;
+                }
+
+                var dist = Vector3.Distance(playerPos, obj.Position);
+                if (dist <= maxRange && dist < bestDist)
+                {
+                    bestDist = dist;
+                    best = obj;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, "FindMarketBoard failed.");
+        }
+
+        return best;
+    }
+
+    public bool IsItemSearchOpen() => IsAddonOpen("ItemSearch");
+
+    public bool IsItemSearchResultOpen() => IsAddonOpen("ItemSearchResult");
+
+    public bool IsAnyMarketAddonOpen() => IsItemSearchOpen() || IsItemSearchResultOpen();
+
+    public bool CloseMarketAddons()
+    {
+        var closed = false;
+        closed |= TryCloseAddonByName("ItemSearchResult");
+        closed |= TryCloseAddonByName("ItemSearch");
+        return closed;
+    }
+
+    public bool TrySearchMarketItem(uint itemId, string exactItemName)
+    {
+        if (string.IsNullOrWhiteSpace(exactItemName))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (IsItemSearchResultOpen())
+            {
+                return true;
+            }
+
+            if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("ItemSearch", out var itemSearchAddon) ||
+                itemSearchAddon == null ||
+                !GenericHelpers.IsAddonReady(itemSearchAddon) ||
+                !itemSearchAddon->IsVisible)
+            {
+                return false;
+            }
+
+            var targetName = exactItemName.Trim();
+
+            // 1. If the ItemSearch result list already shows the target item, click that row directly.
+            if (TryClickMatchingListRow(itemSearchAddon, targetName, callbackType: 5))
+            {
+                return true;
+            }
+
+            // 2. Try AgentItemSearch direct item-id open/search via reflection if available in current structs.
+            if (itemId != 0 && MarketBoardAgentBridge.TrySearchByItemId(itemId))
+            {
+                return true;
+            }
+
+            // 3. Populate the ItemSearch text input component with the pure item name and trigger search.
+            var textSet = TrySetFirstVisibleTextInput(itemSearchAddon, targetName);
+            if (textSet)
+            {
+                Callback.Fire(itemSearchAddon, true, 0);
+                return true;
+            }
+
+            // 4. Fallback: send string search callback directly.
+            Callback.Fire(itemSearchAddon, true, 16, targetName);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, $"TrySearchMarketItem failed for ItemId={itemId}, Name='{exactItemName}'.");
+            return false;
+        }
+    }
+
+    public bool TryBuyLowestMarketListing(int maxUnitPrice, out int unitPrice, out bool exceededMaxPrice)
+    {
+        unitPrice = 0;
+        exceededMaxPrice = false;
+
+        try
+        {
+            if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("ItemSearchResult", out var resultAddon) ||
+                resultAddon == null ||
+                !GenericHelpers.IsAddonReady(resultAddon) ||
+                !resultAddon->IsVisible)
+            {
+                return false;
+            }
+
+            if (!TryReadLowestMarketPrice(resultAddon, out unitPrice))
+            {
+                // Listings are still loading from the server or none exist yet.
+                return false;
+            }
+
+            if (maxUnitPrice > 0 && unitPrice > maxUnitPrice)
+            {
+                exceededMaxPrice = true;
+                return false;
+            }
+
+            // Click listing index 0 (lowest unit price) to open the SelectYesno purchase confirmation.
+            Callback.Fire(resultAddon, true, 2, 0);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, "TryBuyLowestMarketListing failed.");
+            return false;
+        }
+    }
+
+    public string DescribeNearbyInteractables(float maxRange = 60f)
+    {
+        var playerPos = GetPlayerPosition();
+        var items = new List<(string Label, float Distance)>();
+
+        try
+        {
+            foreach (var obj in _objectTable)
+            {
+                if (obj == null || !obj.IsValid() || !obj.IsTargetable)
+                {
+                    continue;
+                }
+
+                if (obj is IPlayerCharacter || obj.ObjectKind is ObjectKind.BattleNpc or ObjectKind.Companion)
+                {
+                    continue;
+                }
+
+                var dist = Vector3.Distance(playerPos, obj.Position);
+                if (dist > maxRange)
+                {
+                    continue;
+                }
+
+                var name = string.IsNullOrWhiteSpace(obj.Name.TextValue) ? "(无名)" : obj.Name.TextValue;
+                items.Add(($"{name}[{obj.ObjectKind},{dist:F1}m]", dist));
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "DescribeNearbyInteractables failed.");
+        }
+
+        if (items.Count == 0)
+        {
+            return "周围 60m 无可交互 NPC/物体";
+        }
+
+        items.Sort(static (a, b) => a.Distance.CompareTo(b.Distance));
+        return string.Join("；", items.Take(8).Select(static i => i.Label));
     }
 
     public bool IsMailWindowOpen()
@@ -974,7 +1210,7 @@ public sealed unsafe class GameInteractionService
         return string.Join("；", items.Take(8).Select(static i => i.Label));
     }
 
-    public IBattleChara? FindNearbyHostileEnemy(float maxRange = 50f)
+    public IBattleChara? FindNearbyHostileEnemy(float maxRange = 50f, bool aggroOnly = false)
     {
         if (maxRange <= 0f)
         {
@@ -1024,6 +1260,7 @@ public sealed unsafe class GameInteractionService
 
                 var isAggroed = battleChara.TargetObjectId == playerId ||
                                 battleChara.CastTargetObjectId == playerId ||
+                                battleChara.StatusFlags.HasFlag(StatusFlags.InCombat) ||
                                 (battleChara.TargetObjectId != 0 && battleChara.TargetObjectId != SelfOrDefaultTargetId);
 
                 if (isAggroed)
@@ -1034,7 +1271,7 @@ public sealed unsafe class GameInteractionService
                         bestAggroed = battleChara;
                     }
                 }
-                else if (dist < bestAttackableDist)
+                else if (!aggroOnly && dist < bestAttackableDist)
                 {
                     bestAttackableDist = dist;
                     bestAttackable = battleChara;
@@ -1046,7 +1283,7 @@ public sealed unsafe class GameInteractionService
             _log.Error(ex, "FindNearbyHostileEnemy failed.");
         }
 
-        return bestAggroed ?? bestAttackable;
+        return aggroOnly ? bestAggroed : (bestAggroed ?? bestAttackable);
     }
 
     private Vector3 GetPlayerPosition() => _objectTable.LocalPlayer?.Position ?? Vector3.Zero;
@@ -1134,6 +1371,287 @@ public sealed unsafe class GameInteractionService
         }
 
         return false;
+    }
+
+    private static bool TrySetFirstVisibleTextInput(AtkUnitBase* addon, string text)
+    {
+        if (addon == null || addon->UldManager.NodeList == null)
+        {
+            return false;
+        }
+
+        var count = addon->UldManager.NodeListCount;
+        for (var i = 0; i < count; i++)
+        {
+            var node = addon->UldManager.NodeList[i];
+            if (node == null || !node->IsVisible() || (int)node->Type < 1000)
+            {
+                continue;
+            }
+
+            var compNode = (AtkComponentNode*)node;
+            if (compNode->Component == null || compNode->Component->GetComponentType() != ComponentType.TextInput)
+            {
+                continue;
+            }
+
+            var textInput = (AtkComponentTextInput*)compNode->Component;
+            textInput->SetText(text);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryClickMatchingListRow(AtkUnitBase* addon, string targetName, int callbackType)
+    {
+        if (addon == null || addon->UldManager.NodeList == null)
+        {
+            return false;
+        }
+
+        var count = addon->UldManager.NodeListCount;
+        for (var i = 0; i < count; i++)
+        {
+            var node = addon->UldManager.NodeList[i];
+            if (node == null || !node->IsVisible() || (int)node->Type < 1000)
+            {
+                continue;
+            }
+
+            var compNode = (AtkComponentNode*)node;
+            if (compNode->Component == null || compNode->Component->GetComponentType() != ComponentType.List)
+            {
+                continue;
+            }
+
+            var list = (AtkComponentList*)compNode->Component;
+            if (list->ListLength <= 0 || list->ItemRendererList == null)
+            {
+                continue;
+            }
+
+            var maxScan = Math.Min(list->ListLength, 32);
+            for (var rowIdx = 0; rowIdx < maxScan; rowIdx++)
+            {
+                var renderer = list->ItemRendererList[rowIdx].AtkComponentListItemRenderer;
+                if (renderer == null)
+                {
+                    continue;
+                }
+
+                var rowText = ExtractAllTextFromComponent(&renderer->AtkComponentButton.AtkComponentBase);
+                if (!string.IsNullOrWhiteSpace(rowText) &&
+                    rowText.Contains(targetName, StringComparison.Ordinal))
+                {
+                    Callback.Fire(addon, true, callbackType, rowIdx);
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryReadLowestMarketPrice(AtkUnitBase* resultAddon, out int unitPrice)
+    {
+        unitPrice = 0;
+        if (resultAddon == null || resultAddon->UldManager.NodeList == null)
+        {
+            return false;
+        }
+
+        var count = resultAddon->UldManager.NodeListCount;
+        for (var i = 0; i < count; i++)
+        {
+            var node = resultAddon->UldManager.NodeList[i];
+            if (node == null || !node->IsVisible() || (int)node->Type < 1000)
+            {
+                continue;
+            }
+
+            var compNode = (AtkComponentNode*)node;
+            if (compNode->Component == null || compNode->Component->GetComponentType() != ComponentType.List)
+            {
+                continue;
+            }
+
+            var list = (AtkComponentList*)compNode->Component;
+            if (list->ListLength <= 0 || list->ItemRendererList == null)
+            {
+                continue;
+            }
+
+            var firstRenderer = list->ItemRendererList[0].AtkComponentListItemRenderer;
+            if (firstRenderer == null)
+            {
+                continue;
+            }
+
+            var prices = ExtractNumericCandidatesFromComponent(&firstRenderer->AtkComponentButton.AtkComponentBase);
+            foreach (var candidate in prices)
+            {
+                if (candidate >= 10)
+                {
+                    unitPrice = candidate;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static string ExtractAllTextFromComponent(AtkComponentBase* comp)
+    {
+        if (comp == null || comp->UldManager.NodeList == null)
+        {
+            return string.Empty;
+        }
+
+        var parts = new List<string>();
+        var count = comp->UldManager.NodeListCount;
+        for (var i = 0; i < count; i++)
+        {
+            var node = comp->UldManager.NodeList[i];
+            if (node == null || !node->IsVisible() || node->Type != NodeType.Text)
+            {
+                continue;
+            }
+
+            var textNode = (AtkTextNode*)node;
+            var text = ReadCString(textNode->NodeText.StringPtr);
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                parts.Add(text.Trim());
+            }
+        }
+
+        return string.Join(" ", parts);
+    }
+
+    private static List<int> ExtractNumericCandidatesFromComponent(AtkComponentBase* comp)
+    {
+        var values = new List<int>();
+        if (comp == null || comp->UldManager.NodeList == null)
+        {
+            return values;
+        }
+
+        var count = comp->UldManager.NodeListCount;
+        for (var i = 0; i < count; i++)
+        {
+            var node = comp->UldManager.NodeList[i];
+            if (node == null || !node->IsVisible() || node->Type != NodeType.Text)
+            {
+                continue;
+            }
+
+            var textNode = (AtkTextNode*)node;
+            var raw = ReadCString(textNode->NodeText.StringPtr).Trim();
+            if (string.IsNullOrEmpty(raw))
+            {
+                continue;
+            }
+
+            var cleaned = raw.Replace(",", string.Empty, StringComparison.Ordinal)
+                             .Replace(" ", string.Empty, StringComparison.Ordinal);
+
+            if (cleaned.Length > 0 &&
+                cleaned.All(char.IsDigit) &&
+                int.TryParse(cleaned, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) &&
+                parsed > 0)
+            {
+                values.Add(parsed);
+            }
+        }
+
+        return values;
+    }
+
+    private static class MarketBoardAgentBridge
+    {
+        private static readonly Lock InitLock = new();
+        private static bool _initialized;
+        private static MethodInfo? _instanceMethod;
+        private static MethodInfo? _openForItemMethod;
+
+        public static bool TrySearchByItemId(uint itemId)
+        {
+            if (itemId == 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                EnsureInitialized();
+                if (_instanceMethod == null || _openForItemMethod == null)
+                {
+                    return false;
+                }
+
+                var agentObj = _instanceMethod.Invoke(null, null);
+                if (agentObj == null)
+                {
+                    return false;
+                }
+
+                var parameters = _openForItemMethod.GetParameters();
+                if (parameters.Length == 1 && parameters[0].ParameterType == typeof(uint))
+                {
+                    _openForItemMethod.Invoke(agentObj, [itemId]);
+                    return true;
+                }
+            }
+            catch
+            {
+                // Fall back to ItemSearch UI text input search.
+            }
+
+            return false;
+        }
+
+        private static void EnsureInitialized()
+        {
+            if (_initialized)
+            {
+                return;
+            }
+
+            lock (InitLock)
+            {
+                if (_initialized)
+                {
+                    return;
+                }
+
+                try
+                {
+                    var asm = typeof(ActionManager).Assembly;
+                    var agentType = asm.GetType("FFXIVClientStructs.FFXIV.Client.UI.Agent.AgentItemSearch");
+                    if (agentType != null)
+                    {
+                        _instanceMethod = agentType.GetMethod("Instance", BindingFlags.Public | BindingFlags.Static, Type.EmptyTypes);
+                        _openForItemMethod = agentType.GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                            .FirstOrDefault(m =>
+                                (m.Name.Contains("Item", StringComparison.OrdinalIgnoreCase) ||
+                                 m.Name.Contains("Search", StringComparison.OrdinalIgnoreCase)) &&
+                                m.GetParameters().Length == 1 &&
+                                m.GetParameters()[0].ParameterType == typeof(uint));
+                    }
+                }
+                catch
+                {
+                    _instanceMethod = null;
+                    _openForItemMethod = null;
+                }
+                finally
+                {
+                    _initialized = true;
+                }
+            }
+        }
     }
 
     private static bool ContainsAnyKeyword(string text, ReadOnlySpan<string> keywords)

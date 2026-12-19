@@ -23,6 +23,12 @@ public sealed class Configuration : IPluginConfiguration
 
     public uint MailAetheryteId { get; set; } = TreasureMapData.LimsaLominsaAetheryteId;
 
+    public bool EnableMarketBoardRestock { get; set; } = false;
+
+    public TreasureRestockDestination MarketRestockDestination { get; set; } = TreasureRestockDestination.LimsaLominsa;
+
+    public int MaxMarketUnitPrice { get; set; } = 100000;
+
     public CombatPluginType CombatPlugin { get; set; } = CombatPluginType.RSR;
 
     public bool EnableBossModAi { get; set; } = true;
@@ -93,6 +99,19 @@ public sealed class Configuration : IPluginConfiguration
                 TreasureMapData.UldahAetheryteId => TreasureRestockDestination.Uldah,
                 _ => TreasureRestockDestination.LimsaLominsa,
             };
+            needsSave = true;
+        }
+
+        if (!Enum.IsDefined(config.MarketRestockDestination))
+        {
+            config.MarketRestockDestination = TreasureRestockDestination.LimsaLominsa;
+            needsSave = true;
+        }
+
+        var clampedMaxPrice = Math.Clamp(config.MaxMarketUnitPrice, 0, 99_999_999);
+        if (clampedMaxPrice != config.MaxMarketUnitPrice)
+        {
+            config.MaxMarketUnitPrice = clampedMaxPrice;
             needsSave = true;
         }
 
