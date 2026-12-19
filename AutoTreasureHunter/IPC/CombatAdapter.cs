@@ -73,7 +73,7 @@ public sealed class RsrCombatAdapter : ICombatAdapter
 
 public sealed class AeAssistCombatAdapter : ICombatAdapter
 {
-    private static readonly string[] AcceptedInternalNames = ["AEAssist", "AEAssistCNVersion"];
+    private static readonly string[] AcceptedInternalNames = ["AEAssist", "AEAssistV3", "AEAssistLoader", "AEAssistCNVersion"];
 
     private readonly IDalamudPluginInterface _pluginInterface;
     private readonly ICommandManager _commandManager;
@@ -106,7 +106,10 @@ public sealed class AeAssistCombatAdapter : ICombatAdapter
 
     public string InternalPluginName => "AEAssist";
 
-    public bool IsLoaded() => CombatPluginUtil.IsAnyLoaded(_pluginInterface, AcceptedInternalNames);
+    public bool IsLoaded() =>
+        CombatPluginUtil.IsAnyLoaded(_pluginInterface, AcceptedInternalNames) ||
+        _commandManager.Commands.ContainsKey("/aepull") ||
+        _commandManager.Commands.ContainsKey("/aestop");
 
     public bool EnableCombat()
     {
@@ -122,7 +125,7 @@ public sealed class AeAssistCombatAdapter : ICombatAdapter
             return true;
         }
 
-        if (CombatPluginUtil.TryProcessCommands(_commandManager, _log, "/ae on", "/ae start", "/aea on", "/aea start"))
+        if (CombatPluginUtil.TryProcessCommands(_commandManager, _log, "/aepull on", "/ae on", "/ae start", "/aea on", "/aea start"))
         {
             _enabledByUs = true;
             return true;
@@ -151,7 +154,7 @@ public sealed class AeAssistCombatAdapter : ICombatAdapter
             return true;
         }
 
-        if (CombatPluginUtil.TryProcessCommands(_commandManager, _log, "/ae off", "/ae stop", "/aea off", "/aea stop"))
+        if (CombatPluginUtil.TryProcessCommands(_commandManager, _log, "/aepull off", "/aestop", "/ae off", "/ae stop", "/aea off", "/aea stop"))
         {
             _enabledByUs = false;
             return true;

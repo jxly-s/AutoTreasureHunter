@@ -34,7 +34,7 @@ public sealed class PluginDependencyChecker
         new("vnavmesh", "vnavmesh (寻路导航)", DependencyCategory.Required, ["vnavmesh"]),
         new("Lifestream", "Lifestream (传送/住宅)", DependencyCategory.Required, ["Lifestream"]),
         new("RotationSolver", "RotationSolver (RSR 循环)", DependencyCategory.Combat, ["RotationSolver", "RotationSolverReborn"]),
-        new("AEAssist", "AEAssist (AE 循环)", DependencyCategory.Combat, ["AEAssist", "AEAssistCNVersion"]),
+        new("AEAssist", "AEAssist (AE 循环)", DependencyCategory.Combat, ["AEAssist", "AEAssistV3", "AEAssistLoader", "AEAssistCNVersion"]),
         new("WrathCombo", "WrathCombo (Wrath 循环)", DependencyCategory.Combat, ["WrathCombo"]),
         new("BossModReborn", "BossModReborn (BMR AI)", DependencyCategory.BossModAi, ["BossModReborn"]),
         new("BossMod", "BossMod (VBM AI)", DependencyCategory.BossModAi, ["BossMod"]),
@@ -154,6 +154,36 @@ public sealed class PluginDependencyChecker
         }
 
         var target = loadedMatch ?? installedMatch;
+        if (target == null && string.Equals(spec.PrimaryInternalName, "AEAssist", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var plugin in snapshot)
+            {
+                var matchesPrefix =
+                    (!string.IsNullOrEmpty(plugin.InternalName) && plugin.InternalName.StartsWith("AEAssist", StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrEmpty(plugin.Name) && plugin.Name.StartsWith("AEAssist", StringComparison.OrdinalIgnoreCase));
+                if (!matchesPrefix) continue;
+                installedMatch ??= plugin;
+                if (plugin.IsLoaded)
+                {
+                    loadedMatch = plugin;
+                    break;
+                }
+            }
+
+            target = loadedMatch ?? installedMatch;
+            if (target == null && (Svc.Commands.Commands.ContainsKey("/aepull") || Svc.Commands.Commands.ContainsKey("/aestop")))
+            {
+                return new PluginStatusEntry(
+                    InternalName: spec.PrimaryInternalName,
+                    DisplayName: spec.DisplayName,
+                    Category: spec.Category,
+                    IsInstalled: true,
+                    IsLoaded: true,
+                    Version: "-",
+                    StatusText: "已加载 (本地/命令检测)");
+            }
+        }
+
         if (target == null)
         {
             return new PluginStatusEntry(
