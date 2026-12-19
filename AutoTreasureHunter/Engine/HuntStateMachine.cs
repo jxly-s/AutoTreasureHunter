@@ -1,0 +1,2500 @@
+using System.Diagnostics;
+using System.Numerics;
+using AutoTreasureHunter.Data;
+using AutoTreasureHunter.IPC;
+using AutoTreasureHunter.Services;
+using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game;
+using Lumina.Excel.Sheets;
+
+namespace AutoTreasureHunter.Engine;
+
+public sealed class HuntStateMachine : IDisposable
+{
+    private const long TickIntervalMs = 250;
+    private const uint JumpGeneralActionId = 2;
+
+    private enum MailPackStage
+    {
+        ClaimForSaddlebag,
+        MoveClaimedToSaddlebag,
+        ClaimForDecipher,
+        CloseMailToDecipher,
+        ReopenMailForMainBag,
+        ClaimForMainBag,
+    }
+
+    private readonly Configuration _config;
+    private readonly IClientState _clientState;
+    private readonly IObjectTable _objectTable;
+    private readonly ICondition _condition;
+    private readonly IDataManager _dataManager;
+    private readonly ITargetManager _targetManager;
+    private readonly IPluginLog _log;
+
+    private readonly TreasureMapResolver _mapResolver;
+    private readonly VnavmeshIpc _vnavmesh;
+    private readonly LifestreamIpc _lifestream;
+    private readonly CombatOrchestrator _combat;
+    private readonly PluginDependencyChecker _dependencyChecker;
+    private readonly InventoryService _inventory;
+    private readonly GearsetService _gearset;
+    private readonly GameInteractionService _interaction;
+    private readonly NotificationService _notification;
+    private readonly StatsService _stats;
+    private readonly WatchdogService _watchdog;
+
+    private readonly Stopwatch _tickThrottle = Stopwatch.StartNew();
+
+    private HuntState _currentState = HuntState.Idle;
+    private HuntState? _pausedFromState;
+    private HuntState? _interruptedState;
+    private string _lastPauseReason = string.Empty;
+    private ResolvedMapTarget? _activeTarget;
+    private NearestAetheryteResult? _targetAetheryte;
+    private Vector3 _navDestination;
+
+    private DateTime _stateEnteredUtc = DateTime.UtcNow;
+    private DateTime _lastActionAttemptUtc = DateTime.MinValue;
+    private DateTime _lastMoveIssuedUtc = DateTime.MinValue;
+    private DateTime _rescueNudgeUntilUtc = DateTime.MinValue;
+
+    // Mail restock transient tracking
+    private bool _mailTeleportDispatched;
+    private DateTime _mailWindowOpenedUtc = DateTime.MinValue;
+    private DateTime _mailStageEnteredUtc = DateTime.UtcNow;
+    private MailPackStage _mailPackStage = MailPackStage.ClaimForSaddlebag;
+
+    // Field hunt transient tracking
+    private bool _fieldTeleportCompleted;
+    private int _chocoboSummonAttempts;
+    private DateTime _portalScanStartedUtc = DateTime.MinValue;
+    private bool _portalRecordedForCurrentMap;
+
+    // Dungeon transient tracking
+    private bool _wasInDungeonCombat;
+    private ulong _dungeonObjectiveId;
+    private bool _dungeonObjectiveIsAltar;
+    private DateTime? _roomEmptySinceUtc;
+    private DateTime? _combatClearSinceUtc;
+    private int _lastKnownDungeonChestCount;
+    private ulong _selectedDoorId;
+    private Vector3 _selectedDoorPosition;
+    private Vector3 _preDoorPlayerPosition;
+    private DateTime _doorAnimStartedUtc = DateTime.MinValue;
+
+    // Death recovery transient tracking
+    private bool _returnHomeDispatched;
+    private DateTime _returnHomeDispatchedUtc = DateTime.MinValue;
+
+    public HuntStateMachine(
+        Configuration config,
+        IClientState clientState,
+        IObjectTable objectTable,
+        ICondition condition,
+        IDataManager dataManager,
+        ITargetManager targetManager,
+        IPluginLog log,
+        TreasureMapResolver mapResolver,
+        VnavmeshIpc vnavmesh,
+        LifestreamIpc lifestream,
+        CombatOrchestrator combat,
+        PluginDependencyChecker dependencyChecker,
+        InventoryService inventory,
+        GearsetService gearset,
+        GameInteractionService interaction,
+        NotificationService notification,
+        StatsService stats,
+        WatchdogService watchdog)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(clientState);
+        ArgumentNullException.ThrowIfNull(objectTable);
+        ArgumentNullException.ThrowIfNull(condition);
+        ArgumentNullException.ThrowIfNull(dataManager);
+        ArgumentNullException.ThrowIfNull(targetManager);
+        ArgumentNullException.ThrowIfNull(log);
+        ArgumentNullException.ThrowIfNull(mapResolver);
+        ArgumentNullException.ThrowIfNull(vnavmesh);
+        ArgumentNullException.ThrowIfNull(lifestream);
+        ArgumentNullException.ThrowIfNull(combat);
+        ArgumentNullException.ThrowIfNull(dependencyChecker);
+        ArgumentNullException.ThrowIfNull(inventory);
+        ArgumentNullException.ThrowIfNull(gearset);
+        ArgumentNullException.ThrowIfNull(interaction);
+        ArgumentNullException.ThrowIfNull(notification);
+        ArgumentNullException.ThrowIfNull(stats);
+        ArgumentNullException.ThrowIfNull(watchdog);
+
+        _config = config;
+        _clientState = clientState;
+        _objectTable = objectTable;
+        _condition = condition;
+        _dataManager = dataManager;
+        _targetManager = targetManager;
+        _log = log;
+        _mapResolver = mapResolver;
+        _vnavmesh = vnavmesh;
+        _lifestream = lifestream;
+        _combat = combat;
+        _dependencyChecker = dependencyChecker;
+        _inventory = inventory;
+        _gearset = gearset;
+        _interaction = interaction;
+        _notification = notification;
+        _stats = stats;
+        _watchdog = watchdog;
+    }
+
+    public HuntState CurrentState => _currentState;
+
+    public string LastPauseReason => _lastPauseReason;
+
+    public ResolvedMapTarget? ActiveTarget => _activeTarget;
+
+    public bool IsRunning => _currentState is not (HuntState.Idle or HuntState.Paused or HuntState.Stopped);
+
+    public bool IsPaused => _currentState == HuntState.Paused;
+
+    public void Start()
+    {
+        try
+        {
+            if (!_clientState.IsLoggedIn || _objectTable.LocalPlayer == null)
+            {
+                _lastPauseReason = "角色尚未登录或未加载完毕，无法启动。";
+                _stats.AddLog(_lastPauseReason);
+                return;
+            }
+
+            var missing = _dependencyChecker.GetMissingDependencies(_config);
+            if (missing.Count > 0)
+            {
+                _lastPauseReason = $"缺少必要联动插件：{string.Join("、", missing)}";
+                _stats.AddLog(_lastPauseReason);
+                _ = _notification.SendAlertAsync("启动失败：缺少依赖插件", _lastPauseReason);
+                return;
+            }
+
+            ResetTransientState();
+            _lastPauseReason = string.Empty;
+            _watchdog.Reset();
+            _stats.StartSession();
+
+            var inDungeon = _mapResolver.IsInTreasureDungeon(_clientState.TerritoryType);
+            var initialState = inDungeon ? HuntState.DungeonWaitZoneSettle : HuntState.PreCheckGearset;
+            _stats.AddLog(inDungeon
+                ? "检测到当前已在宝物库副本内，直接接管副本下底流程。"
+                : $"开始自动挖宝流程，目标宝图：{TreasureMapData.GetTierInfo(_config.SelectedMapTier).DisplayName}");
+            TransitionTo(initialState);
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, "HuntStateMachine.Start encountered an unexpected exception.");
+        }
+    }
+
+    public void Pause(string reason)
+    {
+        try
+        {
+            var normalizedReason = string.IsNullOrWhiteSpace(reason) ? "用户暂停" : reason.Trim();
+            _lastPauseReason = normalizedReason;
+
+            if (!IsRunning)
+            {
+                return;
+            }
+
+            _pausedFromState = _currentState == HuntState.GlobalCombatInterrupt
+                ? (_interruptedState ?? HuntState.PreCheckBagAndDurability)
+                : _currentState;
+
+            _interruptedState = null;
+            SafeHaltAllActions(abortLifestream: true);
+            _currentState = HuntState.Paused;
+            _watchdog.Reset();
+            _stats.StopSession();
+            _stats.AddLog($"流程已暂停：{normalizedReason}");
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, "HuntStateMachine.Pause failed.");
+        }
+    }
+
+    public void Resume()
+    {
+        try
+        {
+            if (_currentState != HuntState.Paused)
+            {
+                return;
+            }
+
+            var missing = _dependencyChecker.GetMissingDependencies(_config);
+            if (missing.Count > 0)
+            {
+                _lastPauseReason = $"缺少必要联动插件：{string.Join("、", missing)}";
+                _stats.AddLog(_lastPauseReason);
+                return;
+            }
+
+            _lastPauseReason = string.Empty;
+            _watchdog.Reset();
+            _stats.StartSession();
+
+            HuntState targetState;
+            if (_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+            {
+                targetState = _pausedFromState is >= HuntState.DungeonWaitZoneSettle and <= HuntState.DungeonLeaveDuty
+                    ? _pausedFromState.Value
+                    : HuntState.DungeonScanRoom;
+            }
+            else
+            {
+                targetState = _pausedFromState is not null and not (HuntState.Idle or HuntState.Paused or HuntState.Stopped)
+                    ? _pausedFromState.Value
+                    : HuntState.PreCheckBagAndDurability;
+
+                if (targetState is >= HuntState.DungeonWaitZoneSettle and <= HuntState.DungeonLeaveDuty)
+                {
+                    targetState = HuntState.PreCheckBagAndDurability;
+                }
+            }
+
+            _pausedFromState = null;
+            _lastMoveIssuedUtc = DateTime.MinValue;
+            _lastActionAttemptUtc = DateTime.MinValue;
+            _stats.AddLog($"从暂停状态恢复至：[{targetState.GetDisplayName()}]");
+            TransitionTo(targetState);
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, "HuntStateMachine.Resume failed.");
+        }
+    }
+
+    public void Stop(string reason)
+    {
+        StopInternal(reason, abortLifestream: true);
+    }
+
+    public void Tick()
+    {
+        if (!IsRunning)
+        {
+            return;
+        }
+
+        if (_tickThrottle.ElapsedMilliseconds < TickIntervalMs)
+        {
+            return;
+        }
+
+        _tickThrottle.Restart();
+
+        try
+        {
+            if (!_clientState.IsLoggedIn)
+            {
+                return;
+            }
+
+            // 1. Highest-priority Guard: Death / Wipe Detection
+            if (CheckAndTriggerDeathGuard())
+            {
+                return;
+            }
+
+            if (_currentState == HuntState.DeathRecoveryWaitZone)
+            {
+                TickDeathRecoveryWaitZone();
+                CheckWatchdogForCurrentState();
+                return;
+            }
+
+            if (_currentState == HuntState.DeathRecoveryReturnHome)
+            {
+                TickDeathRecoveryReturnHome();
+                CheckWatchdogForCurrentState();
+                return;
+            }
+
+            // If watchdog issued a short rescue nudge, let character move briefly before re-pathing.
+            if (DateTime.UtcNow < _rescueNudgeUntilUtc)
+            {
+                return;
+            }
+
+            var inDungeon = _mapResolver.IsInTreasureDungeon(_clientState.TerritoryType);
+
+            // 2. Global Guard: Overworld Stray Aggro Combat Interrupt
+            if (!inDungeon &&
+                !IsBetweenAreas() &&
+                _condition[ConditionFlag.InCombat] &&
+                _currentState is not (HuntState.FieldCombat or HuntState.DungeonCombat or HuntState.GlobalCombatInterrupt))
+            {
+                _interruptedState = _currentState;
+                _stats.AddLog($"野外遭遇敌袭，打断 [{_currentState.GetDisplayName()}] 进入迎战状态。");
+                _vnavmesh.Stop();
+                _lifestream.Abort();
+                if (IsMounted())
+                {
+                    _interaction.Dismount();
+                }
+
+                _combat.EngageCombat(_config.EnableBossModAi);
+                TransitionTo(HuntState.GlobalCombatInterrupt, resetWatchdogCounter: false);
+                return;
+            }
+
+            // 3. Watchdog Guard
+            if (CheckWatchdogForCurrentState())
+            {
+                return;
+            }
+
+            // 4. Execute State Handler
+            switch (_currentState)
+            {
+                case HuntState.PreCheckGearset:
+                    TickPreCheckGearset();
+                    break;
+                case HuntState.PreCheckBagAndDurability:
+                    TickPreCheckBagAndDurability();
+                    break;
+                case HuntState.PreCheckSelfRepair:
+                    TickPreCheckSelfRepair();
+                    break;
+                case HuntState.RestockCheck:
+                    TickRestockCheck();
+                    break;
+                case HuntState.RestockSaddlebagMove:
+                    TickRestockSaddlebagMove();
+                    break;
+                case HuntState.RestockSaddlebagWaitSync:
+                    TickRestockSaddlebagWaitSync();
+                    break;
+                case HuntState.RestockMailTeleport:
+                    TickRestockMailTeleport();
+                    break;
+                case HuntState.RestockMailNavToMoogle:
+                    TickRestockMailNavToMoogle();
+                    break;
+                case HuntState.RestockMailInteractMoogle:
+                    TickRestockMailInteractMoogle();
+                    break;
+                case HuntState.RestockMailPackFullLoad:
+                    TickRestockMailPackFullLoad();
+                    break;
+                case HuntState.DecipherMap:
+                    TickDecipherMap();
+                    break;
+                case HuntState.WaitMapSync:
+                    TickWaitMapSync();
+                    break;
+                case HuntState.ResolveMapCoords:
+                    TickResolveMapCoords();
+                    break;
+                case HuntState.FieldTeleportAetheryte:
+                    TickFieldTeleportAetheryte();
+                    break;
+                case HuntState.FieldWaitNavMesh:
+                    TickFieldWaitNavMesh();
+                    break;
+                case HuntState.FieldMoveToSpot:
+                    TickFieldMoveToSpot();
+                    break;
+                case HuntState.FieldLandAndDismount:
+                    TickFieldLandAndDismount();
+                    break;
+                case HuntState.FieldCheckChocobo:
+                    TickFieldCheckChocobo();
+                    break;
+                case HuntState.FieldDig:
+                    TickFieldDig();
+                    break;
+                case HuntState.FieldInteractChest:
+                    TickFieldInteractChest();
+                    break;
+                case HuntState.FieldCombat:
+                    TickFieldCombat();
+                    break;
+                case HuntState.FieldLootChest:
+                    TickFieldLootChest();
+                    break;
+                case HuntState.FieldWaitPortalScan:
+                    TickFieldWaitPortalScan();
+                    break;
+                case HuntState.FieldEnterPortal:
+                    TickFieldEnterPortal();
+                    break;
+                case HuntState.DungeonWaitZoneSettle:
+                    TickDungeonWaitZoneSettle();
+                    break;
+                case HuntState.DungeonScanRoom:
+                    TickDungeonScanRoom();
+                    break;
+                case HuntState.DungeonMoveToObjective:
+                    TickDungeonMoveToObjective();
+                    break;
+                case HuntState.DungeonInteractObjective:
+                    TickDungeonInteractObjective();
+                    break;
+                case HuntState.DungeonCombat:
+                    TickDungeonCombat();
+                    break;
+                case HuntState.DungeonLootAllChests:
+                    TickDungeonLootAllChests();
+                    break;
+                case HuntState.DungeonSelectDoor:
+                    TickDungeonSelectDoor();
+                    break;
+                case HuntState.DungeonWaitingDoorAnimation:
+                    TickDungeonWaitingDoorAnimation();
+                    break;
+                case HuntState.DungeonMoveCorridor:
+                    TickDungeonMoveCorridor();
+                    break;
+                case HuntState.DungeonLeaveDuty:
+                    TickDungeonLeaveDuty();
+                    break;
+                case HuntState.GlobalCombatInterrupt:
+                    TickGlobalCombatInterrupt();
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, $"Exception during HuntStateMachine.Tick in state {_currentState}.");
+        }
+    }
+
+    public void Dispose()
+    {
+        StopInternal("插件卸载，安全终止自动挖宝流程。", abortLifestream: true);
+    }
+
+    private void StopInternal(string reason, bool abortLifestream)
+    {
+        try
+        {
+            SafeHaltAllActions(abortLifestream);
+            ResetTransientState();
+            _pausedFromState = null;
+            _interruptedState = null;
+            _lastPauseReason = reason?.Trim() ?? string.Empty;
+            _currentState = HuntState.Stopped;
+            _watchdog.Reset();
+            _stats.StopSession();
+
+            if (!string.IsNullOrWhiteSpace(_lastPauseReason))
+            {
+                _stats.AddLog($"流程已停止：{_lastPauseReason}");
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, "HuntStateMachine.StopInternal failed.");
+        }
+    }
+
+    private void ResetTransientState()
+    {
+        _activeTarget = null;
+        _targetAetheryte = null;
+        _navDestination = Vector3.Zero;
+        _mailTeleportDispatched = false;
+        _mailPackStage = MailPackStage.ClaimForSaddlebag;
+        _fieldTeleportCompleted = false;
+        _chocoboSummonAttempts = 0;
+        _portalRecordedForCurrentMap = false;
+        _wasInDungeonCombat = false;
+        _dungeonObjectiveId = 0;
+        _dungeonObjectiveIsAltar = false;
+        _roomEmptySinceUtc = null;
+        _combatClearSinceUtc = null;
+        _lastKnownDungeonChestCount = 0;
+        _selectedDoorId = 0;
+        _returnHomeDispatched = false;
+        _rescueNudgeUntilUtc = DateTime.MinValue;
+    }
+
+    private void SafeHaltAllActions(bool abortLifestream)
+    {
+        try
+        {
+            _combat.DisengageCombat();
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "DisengageCombat ignored error during halt.");
+        }
+
+        try
+        {
+            _vnavmesh.Stop();
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "vnavmesh.Stop ignored error during halt.");
+        }
+
+        if (abortLifestream)
+        {
+            try
+            {
+                _lifestream.Abort();
+            }
+            catch (Exception ex)
+            {
+                _log.Debug(ex, "Lifestream.Abort ignored error during halt.");
+            }
+        }
+    }
+
+    private void TransitionTo(HuntState nextState, bool resetWatchdogCounter = true)
+    {
+        if (_currentState != nextState)
+        {
+            _log.Debug($"[HuntStateMachine] {_currentState} -> {nextState}");
+        }
+
+        _currentState = nextState;
+        _stateEnteredUtc = DateTime.UtcNow;
+        _lastActionAttemptUtc = DateTime.MinValue;
+        _lastMoveIssuedUtc = DateTime.MinValue;
+        _watchdog.OnStateChanged(nextState.ToString());
+
+        if (resetWatchdogCounter)
+        {
+            _watchdog.RecordRescueSuccess();
+        }
+    }
+
+    private void PauseAndAlert(string alertTitle, string reason)
+    {
+        Pause(reason);
+        _ = _notification.SendAlertAsync(alertTitle, reason);
+    }
+
+    private void StopAndAlert(string alertTitle, string reason, bool abortLifestream = true)
+    {
+        StopInternal(reason, abortLifestream);
+        _ = _notification.SendAlertAsync(alertTitle, reason);
+    }
+
+    // =========================================================================
+    // Global Guards: Death / Wipe & Watchdog
+    // =========================================================================
+
+    private bool CheckAndTriggerDeathGuard()
+    {
+        if (_currentState is HuntState.DeathRecoveryWaitZone or HuntState.DeathRecoveryReturnHome)
+        {
+            return false;
+        }
+
+        // Case 1: Ejected from dungeon directly during combat (solo wipe auto-kick).
+        if (_wasInDungeonCombat &&
+            !IsBetweenAreas() &&
+            !_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        {
+            _wasInDungeonCombat = false;
+            TriggerWipeRecovery("检测到宝物库战斗中阵亡被移出副本，启动翻车安全回城流程。");
+            return true;
+        }
+
+        if (IsBetweenAreas())
+        {
+            return false;
+        }
+
+        var player = _objectTable.LocalPlayer;
+        if (player == null || !player.IsValid())
+        {
+            return false;
+        }
+
+        // Case 2: Explicit character death / unconscious state in field or inside dungeon.
+        if (player.IsDead || _condition[ConditionFlag.Unconscious])
+        {
+            _wasInDungeonCombat = false;
+            TriggerWipeRecovery("检测到角色阵亡，立刻停止战斗与导航，执行自动复活与安全回城。");
+            return true;
+        }
+
+        return false;
+    }
+
+    private void TriggerWipeRecovery(string logMessage)
+    {
+        _stats.RecordWipe();
+        _stats.AddLog(logMessage);
+        SafeHaltAllActions(abortLifestream: true);
+        _interruptedState = null;
+        _returnHomeDispatched = false;
+        TransitionTo(HuntState.DeathRecoveryWaitZone);
+    }
+
+    private void TickDeathRecoveryWaitZone()
+    {
+        if (IsBetweenAreas() || IsInCutscene())
+        {
+            return;
+        }
+
+        var player = _objectTable.LocalPlayer;
+        if (player == null || !player.IsValid())
+        {
+            return;
+        }
+
+        if (player.IsDead || _condition[ConditionFlag.Unconscious])
+        {
+            if (CanAttemptAction(1.2))
+            {
+                _interaction.TryAcceptRevive();
+            }
+
+            return;
+        }
+
+        // If player died inside a treasure dungeon, wait until ejected to the overworld.
+        if (_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        {
+            if (CanAttemptAction(1.5))
+            {
+                if (!_interaction.TryAcceptRevive() && _interaction.CanLeaveDuty())
+                {
+                    _interaction.LeaveDuty();
+                }
+            }
+
+            return;
+        }
+
+        if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds < 2.0)
+        {
+            return;
+        }
+
+        _returnHomeDispatched = false;
+        TransitionTo(HuntState.DeathRecoveryReturnHome);
+    }
+
+    private void TickDeathRecoveryReturnHome()
+    {
+        if (IsBetweenAreas() || IsCasting())
+        {
+            return;
+        }
+
+        if (!_returnHomeDispatched)
+        {
+            if (!CanAttemptAction(1.5))
+            {
+                return;
+            }
+
+            _stats.AddLog($"正在执行翻车回城：{_config.FallbackDestination}");
+            _lifestream.GoToDestination(_config.FallbackDestination, _config.FallbackAetheryteId);
+            _returnHomeDispatched = true;
+            _returnHomeDispatchedUtc = DateTime.UtcNow;
+            return;
+        }
+
+        var elapsedSinceDispatch = (DateTime.UtcNow - _returnHomeDispatchedUtc).TotalSeconds;
+        if (elapsedSinceDispatch < 3.0 || (_lifestream.IsBusy() && elapsedSinceDispatch < 55.0))
+        {
+            return;
+        }
+
+        StopAndAlert(
+            "角色阵亡已安全回城",
+            "检测到挖宝或宝物库过程中发生阵亡翻车，已完成复活并安全返回预设地点，自动挖宝已停止。",
+            abortLifestream: false);
+    }
+
+    private bool CheckWatchdogForCurrentState()
+    {
+        var timeoutSeconds = GetWatchdogTimeout(_currentState);
+        var action = _watchdog.CheckTimeout(_currentState.ToString(), timeoutSeconds);
+
+        if (action == WatchdogAction.None)
+        {
+            return false;
+        }
+
+        if (action == WatchdogAction.Rescue)
+        {
+            PerformWatchdogRescue();
+            return true;
+        }
+
+        if (action == WatchdogAction.PauseAndNotify)
+        {
+            _interaction.CloseMailAddons();
+            PauseAndAlert(
+                "卡死看门狗暂停告警",
+                $"状态 [{_currentState.GetDisplayName()}] 连续 {WatchdogService.MaxRescueAttempts} 次超时自救未恢复，已自动暂停。");
+            return true;
+        }
+
+        return false;
+    }
+
+    private static double GetWatchdogTimeout(HuntState state) => state switch
+    {
+        HuntState.RestockMailNavToMoogle or
+        HuntState.FieldWaitNavMesh or
+        HuntState.FieldMoveToSpot or
+        HuntState.DungeonMoveToObjective or
+        HuntState.DungeonMoveCorridor => WatchdogService.PathfindingTimeoutSeconds,
+
+        HuntState.FieldLandAndDismount or
+        HuntState.FieldCheckChocobo or
+        HuntState.FieldDig or
+        HuntState.FieldInteractChest or
+        HuntState.FieldLootChest or
+        HuntState.FieldWaitPortalScan or
+        HuntState.FieldEnterPortal or
+        HuntState.DungeonScanRoom or
+        HuntState.DungeonInteractObjective or
+        HuntState.DungeonLootAllChests or
+        HuntState.DungeonSelectDoor or
+        HuntState.DungeonLeaveDuty => WatchdogService.InteractionTimeoutSeconds,
+
+        HuntState.RestockMailTeleport or
+        HuntState.RestockMailInteractMoogle or
+        HuntState.RestockMailPackFullLoad => WatchdogService.MailTimeoutSeconds,
+
+        HuntState.FieldCombat or
+        HuntState.DungeonCombat or
+        HuntState.GlobalCombatInterrupt => WatchdogService.CombatTimeoutSeconds,
+
+        HuntState.DungeonWaitingDoorAnimation or
+        HuntState.DeathRecoveryWaitZone or
+        HuntState.DeathRecoveryReturnHome => WatchdogService.DoorCutsceneTimeoutSeconds,
+
+        _ => WatchdogService.RestockAndDecipherTimeoutSeconds,
+    };
+
+    private void PerformWatchdogRescue()
+    {
+        var attempt = _watchdog.ConsecutiveRescueAttempts;
+        _stats.AddLog($"看门狗触发自救 ({attempt}/{WatchdogService.MaxRescueAttempts})：停止寻路 + 跳跃微移重算 [{_currentState.GetDisplayName()}]");
+
+        _vnavmesh.Stop();
+        TryUseJump();
+
+        var player = _objectTable.LocalPlayer;
+        if (player != null && player.IsValid() && !_condition[ConditionFlag.InCombat] && _vnavmesh.IsReady())
+        {
+            var angle = (float)(Random.Shared.NextDouble() * Math.PI * 2.0);
+            var offset = new Vector3(MathF.Cos(angle) * 2.5f, 0f, MathF.Sin(angle) * 2.5f);
+            var rawNudge = player.Position + offset;
+            var nudgeTarget = _vnavmesh.PointOnFloor(rawNudge, false, 4f) ?? rawNudge;
+            _vnavmesh.MoveTo(nudgeTarget, fly: _condition[ConditionFlag.InFlight]);
+            _rescueNudgeUntilUtc = DateTime.UtcNow.AddSeconds(1.2);
+        }
+
+        _lastMoveIssuedUtc = DateTime.MinValue;
+        _lastActionAttemptUtc = DateTime.MinValue;
+    }
+
+    private unsafe void TryUseJump()
+    {
+        try
+        {
+            if (IsBetweenAreas() || IsInCutscene() || IsCasting())
+            {
+                return;
+            }
+
+            var am = ActionManager.Instance();
+            if (am != null)
+            {
+                _ = am->UseAction(ActionType.GeneralAction, JumpGeneralActionId);
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "Watchdog jump attempt failed.");
+        }
+    }
+
+    // =========================================================================
+    // 1. Pre-Checks (Gearset, Bag Space, Durability & Self-Repair)
+    // =========================================================================
+
+    private void TickPreCheckGearset()
+    {
+        if (IsBetweenAreas() || IsInCutscene() || IsCasting())
+        {
+            return;
+        }
+
+        if (!_config.AutoSwitchGearset || _config.TargetGearsetId < 0)
+        {
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        if (_gearset.GetCurrentGearsetId() == _config.TargetGearsetId)
+        {
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        var validGearsets = _gearset.GetValidGearsets();
+        if (validGearsets.All(g => g.Id != _config.TargetGearsetId))
+        {
+            _stats.AddLog($"目标套装 ID #{_config.TargetGearsetId + 1} 不存在或无效，跳过自动切职业。");
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        if (IsMounted())
+        {
+            if (CanAttemptAction(0.8))
+            {
+                _interaction.Dismount();
+            }
+
+            return;
+        }
+
+        if (CanAttemptAction(1.0) && _gearset.TryEquipGearset(_config.TargetGearsetId))
+        {
+            var matched = validGearsets.FirstOrDefault(g => g.Id == _config.TargetGearsetId);
+            _stats.AddLog($"已自动切换至指定套装：{matched?.Name ?? $"#{_config.TargetGearsetId + 1}"}");
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+        }
+    }
+
+    private void TickPreCheckBagAndDurability()
+    {
+        if (IsBetweenAreas() || IsInCutscene())
+        {
+            return;
+        }
+
+        var emptySlots = _inventory.GetEmptyMainBagSlots();
+        if (emptySlots < _config.MinFreeBagSlots)
+        {
+            PauseAndAlert(
+                "背包剩余空间不足",
+                $"当前主背包剩余空格 ({emptySlots}) 低于预设安全阈值 ({_config.MinFreeBagSlots})，请清理背包后点击【继续】。");
+            return;
+        }
+
+        var lowestDurability = _inventory.GetLowestEquippedDurabilityPercent();
+        if (_config.EnableSelfRepair && lowestDurability <= _config.MinDurabilityPercent)
+        {
+            if (_inventory.HasDarkMatter())
+            {
+                _stats.AddLog($"检测到装备最低耐久 ({lowestDurability}%) <= {_config.MinDurabilityPercent}%，执行原地自我修理。");
+                TransitionTo(HuntState.PreCheckSelfRepair);
+                return;
+            }
+
+            _stats.AddLog($"装备最低耐久为 {lowestDurability}%，但主背包内未携带暗物质，跳过自我修理。");
+        }
+
+        TransitionTo(HuntState.RestockCheck);
+    }
+
+    private void TickPreCheckSelfRepair()
+    {
+        if (IsBetweenAreas() || IsCasting())
+        {
+            return;
+        }
+
+        if (IsMounted())
+        {
+            if (CanAttemptAction(0.8))
+            {
+                _interaction.Dismount();
+            }
+
+            return;
+        }
+
+        var lowestDurability = _inventory.GetLowestEquippedDurabilityPercent();
+        if (lowestDurability > _config.MinDurabilityPercent)
+        {
+            _stats.AddLog($"原地暗物质修理完成（当前最低耐久 {lowestDurability}%）。");
+            TransitionTo(HuntState.RestockCheck);
+            return;
+        }
+
+        if (!_inventory.HasDarkMatter())
+        {
+            _stats.AddLog("暗物质已耗尽，结束自我修理继续流程。");
+            TransitionTo(HuntState.RestockCheck);
+            return;
+        }
+
+        if (CanAttemptAction(0.9))
+        {
+            _inventory.TriggerSelfRepair();
+        }
+    }
+
+    // =========================================================================
+    // 2. Three-Tier Restock Funnel (Active Map -> Main Bag -> Saddlebag -> Mail)
+    // =========================================================================
+
+    private void TickRestockCheck()
+    {
+        if (IsBetweenAreas())
+        {
+            return;
+        }
+
+        // Priority 0: Already holding an active deciphered map
+        if (_mapResolver.GetActiveDecipheredMapRankId() != 0 || _mapResolver.TryResolveCurrentMap(out _))
+        {
+            _activeTarget = null;
+            _stats.AddLog("检测到已有已解读宝图，直接跳过补货前往藏宝点。");
+            TransitionTo(HuntState.ResolveMapCoords);
+            return;
+        }
+
+        var tierInfo = TreasureMapData.GetTierInfo(_config.SelectedMapTier);
+        var mapItemId = tierInfo.ItemId;
+
+        // Tier 1: Main Bag
+        if (_inventory.CountInMainBag(mapItemId) > 0)
+        {
+            _stats.AddLog($"主背包持有 [{tierInfo.DisplayName}]，开始解读。");
+            TransitionTo(HuntState.DecipherMap);
+            return;
+        }
+
+        // Tier 2: Chocobo Saddlebag
+        if (_config.EnableSaddlebagRestock && _inventory.CountInSaddlebag(mapItemId) > 0)
+        {
+            _stats.AddLog($"从陆行鸟鞍囊提取 [{tierInfo.DisplayName}] 至主背包...");
+            TransitionTo(HuntState.RestockSaddlebagMove);
+            return;
+        }
+
+        // Tier 3: Delivery Moogle Mail Full-Load Packing
+        if (_config.EnableMailRestock)
+        {
+            _mailTeleportDispatched = false;
+            _mailPackStage = MailPackStage.ClaimForSaddlebag;
+            _stats.AddLog($"主背包与鞍囊均无 [{tierInfo.DisplayName}]，前往莫古力邮箱执行满载补货。");
+            TransitionTo(HuntState.RestockMailTeleport);
+            return;
+        }
+
+        StopAndAlert(
+            "宝图库存耗尽",
+            $"所有已启用的补货渠道均已无 [{tierInfo.DisplayName}]，自动挖宝已完成全部任务并停机。");
+    }
+
+    private void TickRestockSaddlebagMove()
+    {
+        var mapItemId = TreasureMapData.GetTierInfo(_config.SelectedMapTier).ItemId;
+        if (_inventory.CountInMainBag(mapItemId) > 0)
+        {
+            TransitionTo(HuntState.DecipherMap);
+            return;
+        }
+
+        if (_inventory.CountInSaddlebag(mapItemId) <= 0)
+        {
+            TransitionTo(HuntState.RestockCheck);
+            return;
+        }
+
+        if (CanAttemptAction(1.0) && _inventory.TryMoveFromSaddlebagToMainBag(mapItemId))
+        {
+            TransitionTo(HuntState.RestockSaddlebagWaitSync);
+        }
+    }
+
+    private void TickRestockSaddlebagWaitSync()
+    {
+        var mapItemId = TreasureMapData.GetTierInfo(_config.SelectedMapTier).ItemId;
+        if (_inventory.CountInMainBag(mapItemId) > 0)
+        {
+            _stats.AddLog("陆行鸟鞍囊宝图已进入主背包，开始解读。");
+            TransitionTo(HuntState.DecipherMap);
+        }
+    }
+
+    private void TickRestockMailTeleport()
+    {
+        if (IsBetweenAreas() || _lifestream.IsBusy() || IsCasting())
+        {
+            return;
+        }
+
+        var nearbyMoogle = _interaction.FindDeliveryMoogle();
+        if (nearbyMoogle != null && Vector3.Distance(GetPlayerPosition(), nearbyMoogle.Position) <= 85f)
+        {
+            TransitionTo(HuntState.RestockMailNavToMoogle);
+            return;
+        }
+
+        var mailAetheryteId = _config.MailAetheryteId != 0
+            ? _config.MailAetheryteId
+            : TreasureMapData.LimsaLominsaAetheryteId;
+
+        var expectedTerritory = GetAetheryteTerritoryId(mailAetheryteId);
+        if (_mailTeleportDispatched && expectedTerritory != 0 && _clientState.TerritoryType == expectedTerritory)
+        {
+            if (nearbyMoogle != null)
+            {
+                TransitionTo(HuntState.RestockMailNavToMoogle);
+                return;
+            }
+
+            // Give ObjectTable a brief moment after zone load to populate the Delivery Moogle.
+            if ((DateTime.UtcNow - _lastActionAttemptUtc).TotalSeconds < 4.0)
+            {
+                return;
+            }
+        }
+
+        if (CanAttemptAction(5.0))
+        {
+            _stats.AddLog($"传送前往取信大水晶 (Aetheryte #{mailAetheryteId})...");
+            _lifestream.TeleportToAetheryte(mailAetheryteId);
+            _mailTeleportDispatched = true;
+        }
+    }
+
+    private void TickRestockMailNavToMoogle()
+    {
+        if (IsBetweenAreas() || !_vnavmesh.IsReady())
+        {
+            return;
+        }
+
+        var moogle = _interaction.FindDeliveryMoogle();
+        if (moogle == null)
+        {
+            return;
+        }
+
+        var dist = Vector3.Distance(GetPlayerPosition(), moogle.Position);
+        if (dist <= 3.4f)
+        {
+            _vnavmesh.Stop();
+            if (IsMounted())
+            {
+                if (CanAttemptAction(0.8))
+                {
+                    _interaction.Dismount();
+                }
+
+                return;
+            }
+
+            TransitionTo(HuntState.RestockMailInteractMoogle);
+            return;
+        }
+
+        if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 3.0)
+        {
+            var dest = _vnavmesh.PointOnFloor(moogle.Position, false, 3.5f) ?? moogle.Position;
+            _vnavmesh.MoveTo(dest, fly: false);
+            _lastMoveIssuedUtc = DateTime.UtcNow;
+        }
+    }
+
+    private void TickRestockMailInteractMoogle()
+    {
+        if (_interaction.IsMailWindowOpen())
+        {
+            _mailWindowOpenedUtc = DateTime.UtcNow;
+            SetMailPackStage(MailPackStage.ClaimForSaddlebag);
+            TransitionTo(HuntState.RestockMailPackFullLoad);
+            return;
+        }
+
+        var moogle = _interaction.FindDeliveryMoogle();
+        if (moogle == null)
+        {
+            TransitionTo(HuntState.RestockMailNavToMoogle);
+            return;
+        }
+
+        if (Vector3.Distance(GetPlayerPosition(), moogle.Position) > 4.0f)
+        {
+            TransitionTo(HuntState.RestockMailNavToMoogle);
+            return;
+        }
+
+        if (CanAttemptAction(1.2))
+        {
+            _interaction.InteractWithObject(moogle);
+        }
+    }
+
+    private void TickRestockMailPackFullLoad()
+    {
+        var tierInfo = TreasureMapData.GetTierInfo(_config.SelectedMapTier);
+        var mapItemId = tierInfo.ItemId;
+
+        // Allow InfoProxyLetter 1.0s after window opens to populate mail list.
+        if (_interaction.IsMailWindowOpen() && (DateTime.UtcNow - _mailWindowOpenedUtc).TotalSeconds < 1.0)
+        {
+            return;
+        }
+
+        switch (_mailPackStage)
+        {
+            case MailPackStage.ClaimForSaddlebag:
+            {
+                var canPackSaddlebag = _config.EnableSaddlebagRestock &&
+                                       _inventory.IsSaddlebagLoaded() &&
+                                       _inventory.CountInSaddlebag(mapItemId) == 0 &&
+                                       _inventory.FindFirstEmptySaddlebagSlot() != null;
+
+                if (!canPackSaddlebag)
+                {
+                    SetMailPackStage(MailPackStage.ClaimForDecipher);
+                    return;
+                }
+
+                if (_inventory.CountInMainBag(mapItemId) > 0)
+                {
+                    SetMailPackStage(MailPackStage.MoveClaimedToSaddlebag);
+                    return;
+                }
+
+                var mailMatch = _interaction.FindMailWithItem(mapItemId);
+                if (mailMatch == null)
+                {
+                    _interaction.CloseMailAddons();
+                    StopAndAlert("邮箱无目标宝图", $"莫古力邮箱内未找到 [{tierInfo.DisplayName}]，已关闭邮箱并停止运行。");
+                    return;
+                }
+
+                if (CanAttemptAction(1.4))
+                {
+                    _interaction.TakeMailAttachment(mailMatch.Value.LetterIndex, mailMatch.Value.AttachmentSlot);
+                    SetMailPackStage(MailPackStage.MoveClaimedToSaddlebag);
+                }
+
+                break;
+            }
+
+            case MailPackStage.MoveClaimedToSaddlebag:
+            {
+                if (_inventory.CountInSaddlebag(mapItemId) > 0 && _inventory.CountInMainBag(mapItemId) == 0)
+                {
+                    SetMailPackStage(MailPackStage.ClaimForDecipher);
+                    return;
+                }
+
+                if (_inventory.CountInMainBag(mapItemId) == 0)
+                {
+                    if ((DateTime.UtcNow - _mailStageEnteredUtc).TotalSeconds > 4.0)
+                    {
+                        SetMailPackStage(MailPackStage.ClaimForSaddlebag);
+                    }
+
+                    return;
+                }
+
+                if (CanAttemptAction(1.0))
+                {
+                    if (_inventory.TryMoveFromMainBagToSaddlebag(mapItemId))
+                    {
+                        _stats.AddLog($"邮箱满载打包 [1/3]：已将 1 张 [{tierInfo.DisplayName}] 存入陆行鸟鞍囊。");
+                        SetMailPackStage(MailPackStage.ClaimForDecipher);
+                    }
+                    else if ((DateTime.UtcNow - _mailStageEnteredUtc).TotalSeconds > 3.5)
+                    {
+                        // Saddlebag rejected move while mailbox open; decipher this map directly.
+                        SetMailPackStage(MailPackStage.CloseMailToDecipher);
+                    }
+                }
+
+                break;
+            }
+
+            case MailPackStage.ClaimForDecipher:
+            {
+                if (_mapResolver.GetActiveDecipheredMapRankId() != 0 || _mapResolver.TryResolveCurrentMap(out _))
+                {
+                    SetMailPackStage(MailPackStage.ClaimForMainBag);
+                    return;
+                }
+
+                if (_inventory.CountInMainBag(mapItemId) > 0)
+                {
+                    SetMailPackStage(MailPackStage.CloseMailToDecipher);
+                    return;
+                }
+
+                var mailMatch = _interaction.FindMailWithItem(mapItemId);
+                if (mailMatch == null)
+                {
+                    _interaction.CloseMailAddons();
+                    if (_inventory.CountInSaddlebag(mapItemId) > 0)
+                    {
+                        _stats.AddLog("邮箱仅剩 1 张宝图（已入鞍囊），关闭邮箱转入鞍囊取图解读。");
+                        TransitionTo(HuntState.RestockSaddlebagMove);
+                        return;
+                    }
+
+                    StopAndAlert("邮箱无目标宝图", $"莫古力邮箱内未找到 [{tierInfo.DisplayName}]，已关闭邮箱并停止运行。");
+                    return;
+                }
+
+                if (CanAttemptAction(1.4))
+                {
+                    _interaction.TakeMailAttachment(mailMatch.Value.LetterIndex, mailMatch.Value.AttachmentSlot);
+                }
+
+                break;
+            }
+
+            case MailPackStage.CloseMailToDecipher:
+            {
+                if (_interaction.IsMailWindowOpen())
+                {
+                    if (CanAttemptAction(0.8))
+                    {
+                        _interaction.CloseMailAddons();
+                    }
+
+                    return;
+                }
+
+                if (_condition[ConditionFlag.OccupiedInEvent] || _condition[ConditionFlag.Occupied33] || IsCasting())
+                {
+                    return;
+                }
+
+                if (_mapResolver.GetActiveDecipheredMapRankId() != 0 || _mapResolver.TryResolveCurrentMap(out _))
+                {
+                    _interaction.TryCloseMapPopup();
+                    _stats.AddLog($"邮箱满载打包 [2/3]：已原地解读第 2 张 [{tierInfo.DisplayName}]。");
+                    SetMailPackStage(MailPackStage.ReopenMailForMainBag);
+                    return;
+                }
+
+                _interaction.TryConfirmSelectYesno();
+                if (CanAttemptAction(1.2))
+                {
+                    _interaction.UseDecipher(mapItemId);
+                }
+
+                break;
+            }
+
+            case MailPackStage.ReopenMailForMainBag:
+            {
+                _interaction.TryCloseMapPopup();
+                if (_inventory.CountInMainBag(mapItemId) > 0)
+                {
+                    _interaction.CloseMailAddons();
+                    TransitionTo(HuntState.ResolveMapCoords);
+                    return;
+                }
+
+                if (_interaction.IsMailWindowOpen())
+                {
+                    _mailWindowOpenedUtc = DateTime.UtcNow;
+                    SetMailPackStage(MailPackStage.ClaimForMainBag);
+                    return;
+                }
+
+                var moogle = _interaction.FindDeliveryMoogle();
+                if (moogle == null)
+                {
+                    _stats.AddLog("未找到附近邮差续领第 3 张宝图，直接携带已解读宝图出发。");
+                    TransitionTo(HuntState.ResolveMapCoords);
+                    return;
+                }
+
+                if (CanAttemptAction(1.2))
+                {
+                    _interaction.InteractWithObject(moogle);
+                }
+
+                break;
+            }
+
+            case MailPackStage.ClaimForMainBag:
+            {
+                if (_inventory.CountInMainBag(mapItemId) > 0)
+                {
+                    _interaction.CloseMailAddons();
+                    _stats.AddLog($"邮箱满载打包 [3/3]：已再领 1 张 [{tierInfo.DisplayName}] 放入主背包，满载出发！");
+                    TransitionTo(HuntState.ResolveMapCoords);
+                    return;
+                }
+
+                var mailMatch = _interaction.FindMailWithItem(mapItemId);
+                if (mailMatch == null)
+                {
+                    _interaction.CloseMailAddons();
+                    _stats.AddLog("邮箱内剩余目标宝图已领完，携带当前已解读宝图出发。");
+                    TransitionTo(HuntState.ResolveMapCoords);
+                    return;
+                }
+
+                if (CanAttemptAction(1.4))
+                {
+                    _interaction.TakeMailAttachment(mailMatch.Value.LetterIndex, mailMatch.Value.AttachmentSlot);
+                }
+
+                break;
+            }
+        }
+    }
+
+    private void SetMailPackStage(MailPackStage stage)
+    {
+        _mailPackStage = stage;
+        _mailStageEnteredUtc = DateTime.UtcNow;
+        _watchdog.RecordRescueSuccess();
+    }
+
+    private void TickDecipherMap()
+    {
+        if (IsBetweenAreas())
+        {
+            return;
+        }
+
+        if (_mapResolver.TryResolveCurrentMap(out var existing) && existing != null)
+        {
+            _activeTarget = existing;
+            _interaction.TryCloseMapPopup();
+            TransitionTo(HuntState.ResolveMapCoords);
+            return;
+        }
+
+        if (IsMounted())
+        {
+            if (CanAttemptAction(0.8))
+            {
+                _interaction.Dismount();
+            }
+
+            return;
+        }
+
+        if (IsCasting())
+        {
+            TransitionTo(HuntState.WaitMapSync);
+            return;
+        }
+
+        _interaction.TryConfirmSelectYesno();
+
+        var mapItemId = TreasureMapData.GetTierInfo(_config.SelectedMapTier).ItemId;
+        if (_inventory.CountInMainBag(mapItemId) <= 0)
+        {
+            TransitionTo(HuntState.RestockCheck);
+            return;
+        }
+
+        if (CanAttemptAction(1.3) && _interaction.UseDecipher(mapItemId))
+        {
+            TransitionTo(HuntState.WaitMapSync);
+        }
+    }
+
+    private void TickWaitMapSync()
+    {
+        _interaction.TryConfirmSelectYesno();
+
+        if (IsCasting())
+        {
+            return;
+        }
+
+        if (_mapResolver.TryResolveCurrentMap(out var resolved) && resolved != null)
+        {
+            _activeTarget = resolved;
+            _interaction.TryCloseMapPopup();
+            _stats.AddLog($"宝图解读完成：{resolved.ZoneName} ({resolved.WorldPosition.X:F1}, {resolved.WorldPosition.Z:F1})");
+            TransitionTo(HuntState.ResolveMapCoords);
+            return;
+        }
+
+        if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 5.0)
+        {
+            TransitionTo(HuntState.DecipherMap, resetWatchdogCounter: false);
+        }
+    }
+
+    // =========================================================================
+    // 3. Field Treasure Hunt Flow
+    // =========================================================================
+
+    private void TickResolveMapCoords()
+    {
+        _interaction.TryCloseMapPopup();
+
+        if (_activeTarget == null)
+        {
+            if (!_mapResolver.TryResolveCurrentMap(out var resolved) || resolved == null)
+            {
+                TransitionTo(HuntState.RestockCheck);
+                return;
+            }
+
+            _activeTarget = resolved;
+        }
+
+        _targetAetheryte = _mapResolver.FindNearestAetheryte(_activeTarget.TerritoryId, _activeTarget.WorldPosition);
+        _fieldTeleportCompleted = false;
+        _stats.AddLog(
+            $"目标坐标：{_activeTarget.ZoneName} ({_activeTarget.WorldPosition.X:F1}, {_activeTarget.WorldPosition.Z:F1})" +
+            (_targetAetheryte != null ? $"，最近大水晶：{_targetAetheryte.Name}" : "（无直达大水晶）"));
+
+        TransitionTo(HuntState.FieldTeleportAetheryte);
+    }
+
+    private void TickFieldTeleportAetheryte()
+    {
+        _interaction.TryCloseMapPopup();
+
+        if (_activeTarget == null)
+        {
+            TransitionTo(HuntState.ResolveMapCoords);
+            return;
+        }
+
+        if (IsBetweenAreas() || _lifestream.IsBusy() || IsCasting())
+        {
+            return;
+        }
+
+        if (_clientState.TerritoryType == _activeTarget.TerritoryId)
+        {
+            var distToSpot = Vector2.Distance(
+                new Vector2(GetPlayerPosition().X, GetPlayerPosition().Z),
+                new Vector2(_activeTarget.WorldPosition.X, _activeTarget.WorldPosition.Z));
+
+            if (_fieldTeleportCompleted ||
+                _targetAetheryte == null ||
+                distToSpot <= _targetAetheryte.Distance + 45f)
+            {
+                TransitionTo(HuntState.FieldWaitNavMesh);
+                return;
+            }
+        }
+
+        if (_targetAetheryte == null)
+        {
+            PauseAndAlert(
+                "目标区域无直传大水晶",
+                $"目标地图 [{_activeTarget.ZoneName}] 无可用以太之光，请手动进入该地图后点击【继续】。");
+            return;
+        }
+
+        if (CanAttemptAction(5.0))
+        {
+            _lifestream.TeleportToAetheryte(_targetAetheryte.AetheryteId);
+            _fieldTeleportCompleted = true;
+        }
+    }
+
+    private void TickFieldWaitNavMesh()
+    {
+        if (IsBetweenAreas() || _lifestream.IsBusy())
+        {
+            return;
+        }
+
+        if (_activeTarget == null)
+        {
+            TransitionTo(HuntState.ResolveMapCoords);
+            return;
+        }
+
+        if (_clientState.TerritoryType != _activeTarget.TerritoryId)
+        {
+            _fieldTeleportCompleted = false;
+            TransitionTo(HuntState.FieldTeleportAetheryte);
+            return;
+        }
+
+        if (!_vnavmesh.IsReady())
+        {
+            return;
+        }
+
+        var rawPos = _activeTarget.WorldPosition;
+        var floorPos = MathF.Abs(rawPos.Y) > 0.01f
+            ? _vnavmesh.PointOnFloor(rawPos, false, 8f)
+            : null;
+
+        _navDestination = floorPos ?? rawPos;
+        TransitionTo(HuntState.FieldMoveToSpot);
+    }
+
+    private void TickFieldMoveToSpot()
+    {
+        if (_activeTarget == null)
+        {
+            TransitionTo(HuntState.ResolveMapCoords);
+            return;
+        }
+
+        var playerPos = GetPlayerPosition();
+        var planarDist = Vector2.Distance(
+            new Vector2(playerPos.X, playerPos.Z),
+            new Vector2(_navDestination.X, _navDestination.Z));
+
+        if (planarDist < 65f && MathF.Abs(_navDestination.Y) < 0.01f)
+        {
+            var snapped = _vnavmesh.PointOnFloor(
+                new Vector3(_navDestination.X, playerPos.Y + 25f, _navDestination.Z),
+                false,
+                60f);
+            if (snapped.HasValue)
+            {
+                _navDestination = snapped.Value;
+            }
+        }
+
+        var verticalOk = MathF.Abs(_navDestination.Y) < 0.01f || MathF.Abs(playerPos.Y - _navDestination.Y) <= 5.5f;
+        if (planarDist <= 3.5f && verticalOk)
+        {
+            _vnavmesh.Stop();
+            TransitionTo(HuntState.FieldLandAndDismount);
+            return;
+        }
+
+        var dist3D = MathF.Abs(_navDestination.Y) < 0.01f
+            ? planarDist
+            : Vector3.Distance(playerPos, _navDestination);
+
+        // Distance > 30m: mount up and force flying navigation.
+        if (dist3D > 30f && !IsMounted() && !_condition[ConditionFlag.InCombat])
+        {
+            if (_vnavmesh.IsRunning())
+            {
+                _vnavmesh.Stop();
+            }
+
+            if (!IsCasting() && CanAttemptAction(1.2))
+            {
+                _interaction.MountUp();
+            }
+
+            return;
+        }
+
+        var useFly = dist3D > 30f || IsMounted() || _condition[ConditionFlag.InFlight];
+        if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 4.0)
+        {
+            _vnavmesh.MoveTo(_navDestination, fly: useFly);
+            _lastMoveIssuedUtc = DateTime.UtcNow;
+        }
+    }
+
+    private void TickFieldLandAndDismount()
+    {
+        if (_condition[ConditionFlag.InFlight])
+        {
+            var playerPos = GetPlayerPosition();
+            var ground = _vnavmesh.PointOnFloor(playerPos, false, 35f);
+            if (ground.HasValue && playerPos.Y - ground.Value.Y > 3.5f)
+            {
+                if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+                {
+                    _vnavmesh.MoveTo(ground.Value, fly: true);
+                    _lastMoveIssuedUtc = DateTime.UtcNow;
+                }
+
+                return;
+            }
+        }
+
+        if (_vnavmesh.IsRunning())
+        {
+            _vnavmesh.Stop();
+        }
+
+        if (IsMounted() || _condition[ConditionFlag.InFlight])
+        {
+            if (CanAttemptAction(0.8))
+            {
+                _interaction.Dismount();
+            }
+
+            return;
+        }
+
+        _chocoboSummonAttempts = 0;
+        TransitionTo(HuntState.FieldCheckChocobo);
+    }
+
+    private void TickFieldCheckChocobo()
+    {
+        if (IsCasting())
+        {
+            return;
+        }
+
+        if (_interaction.GetChocoboTimeLeftSeconds() >= 60f ||
+            !_inventory.HasGysahlGreens() ||
+            _chocoboSummonAttempts >= 2)
+        {
+            TransitionTo(HuntState.FieldDig);
+            return;
+        }
+
+        if (CanAttemptAction(1.6))
+        {
+            _chocoboSummonAttempts++;
+            _stats.AddLog("正在使用基萨尔野菜召唤陆行鸟搭档助战...");
+            _interaction.SummonChocobo();
+        }
+    }
+
+    private void TickFieldDig()
+    {
+        var chest = _interaction.FindFieldTreasureChest();
+        if (chest != null && Vector3.Distance(GetPlayerPosition(), chest.Position) <= 30f)
+        {
+            _activeTarget = null;
+            _stats.AddLog($"已挖出宝箱：{chest.Name.TextValue}");
+            TransitionTo(HuntState.FieldInteractChest);
+            return;
+        }
+
+        if (IsCasting() || _condition[ConditionFlag.OccupiedInEvent])
+        {
+            return;
+        }
+
+        if (IsMounted())
+        {
+            if (CanAttemptAction(0.8))
+            {
+                _interaction.Dismount();
+            }
+
+            return;
+        }
+
+        if (CanAttemptAction(1.5))
+        {
+            _interaction.UseDig();
+        }
+    }
+
+    private void TickFieldInteractChest()
+    {
+        if (_condition[ConditionFlag.InCombat])
+        {
+            _vnavmesh.Stop();
+            _combat.EngageCombat(_config.EnableBossModAi);
+            TransitionTo(HuntState.FieldCombat);
+            return;
+        }
+
+        var chest = _interaction.FindFieldTreasureChest();
+        if (chest == null)
+        {
+            if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 3.5)
+            {
+                _portalScanStartedUtc = DateTime.UtcNow;
+                _portalRecordedForCurrentMap = false;
+                TransitionTo(HuntState.FieldWaitPortalScan);
+            }
+
+            return;
+        }
+
+        var dist = Vector3.Distance(GetPlayerPosition(), chest.Position);
+        if (dist > 3.2f)
+        {
+            if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+            {
+                var dest = _vnavmesh.PointOnFloor(chest.Position, false, 3f) ?? chest.Position;
+                _vnavmesh.MoveTo(dest, fly: false);
+                _lastMoveIssuedUtc = DateTime.UtcNow;
+            }
+
+            return;
+        }
+
+        _vnavmesh.Stop();
+        _interaction.TryConfirmSelectYesno();
+
+        if (CanAttemptAction(1.0))
+        {
+            _interaction.InteractWithObject(chest);
+        }
+    }
+
+    private void TickFieldCombat()
+    {
+        // Strict movement exclusivity: vnavmesh MUST stop so BossMod AI controls dodging cleanly.
+        if (_vnavmesh.IsRunning())
+        {
+            _vnavmesh.Stop();
+        }
+
+        if (IsMounted())
+        {
+            if (CanAttemptAction(0.8))
+            {
+                _interaction.Dismount();
+            }
+
+            return;
+        }
+
+        var enemy = _interaction.FindNearbyHostileEnemy(45f);
+        if (enemy != null && (_targetManager.Target == null || _targetManager.Target.IsDead || !_targetManager.Target.IsTargetable))
+        {
+            _targetManager.Target = enemy;
+        }
+
+        if (_condition[ConditionFlag.InCombat] || enemy != null)
+        {
+            _combatClearSinceUtc = null;
+            if (CanAttemptAction(3.0))
+            {
+                _combat.EngageCombat(_config.EnableBossModAi);
+            }
+
+            return;
+        }
+
+        _combatClearSinceUtc ??= DateTime.UtcNow;
+        if ((DateTime.UtcNow - _combatClearSinceUtc.Value).TotalSeconds < 1.0)
+        {
+            return;
+        }
+
+        _combatClearSinceUtc = null;
+        _combat.DisengageCombat();
+        _stats.AddLog("野外宝箱守卫已全部清理，上前开启宝箱拾取掉落。");
+        TransitionTo(HuntState.FieldLootChest);
+    }
+
+    private void TickFieldLootChest()
+    {
+        var chest = _interaction.FindFieldTreasureChest();
+        if (chest == null)
+        {
+            _vnavmesh.Stop();
+            _stats.RecordMapDug();
+            _portalScanStartedUtc = DateTime.UtcNow;
+            _portalRecordedForCurrentMap = false;
+            TransitionTo(HuntState.FieldWaitPortalScan);
+            return;
+        }
+
+        if (_inventory.GetEmptyMainBagSlots() <= 0)
+        {
+            _vnavmesh.Stop();
+            PauseAndAlert(
+                "背包已满 (0格)",
+                "拾取野外宝箱时检测到主背包剩余空格为 0，已原地暂停（清理背包后点击【继续】即可拾取）。");
+            return;
+        }
+
+        if (Vector3.Distance(GetPlayerPosition(), chest.Position) > 3.2f)
+        {
+            if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+            {
+                var dest = _vnavmesh.PointOnFloor(chest.Position, false, 3f) ?? chest.Position;
+                _vnavmesh.MoveTo(dest, fly: false);
+                _lastMoveIssuedUtc = DateTime.UtcNow;
+            }
+
+            return;
+        }
+
+        _vnavmesh.Stop();
+        if (CanAttemptAction(1.0))
+        {
+            _interaction.InteractWithObject(chest);
+        }
+    }
+
+    private void TickFieldWaitPortalScan()
+    {
+        var portal = _interaction.FindTransferPortal();
+        if (portal != null)
+        {
+            if (!_portalRecordedForCurrentMap)
+            {
+                _portalRecordedForCurrentMap = true;
+                _stats.RecordPortalSpawned();
+            }
+
+            TransitionTo(HuntState.FieldEnterPortal);
+            return;
+        }
+
+        if ((DateTime.UtcNow - _portalScanStartedUtc).TotalSeconds >= 4.0)
+        {
+            _stats.AddLog("原地扫描 4 秒未发现传送魔纹，进入下一轮挖宝循环。");
+            _fieldTeleportCompleted = false;
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+        }
+    }
+
+    private void TickFieldEnterPortal()
+    {
+        if (_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        {
+            TransitionTo(HuntState.DungeonWaitZoneSettle);
+            return;
+        }
+
+        if (IsBetweenAreas())
+        {
+            return;
+        }
+
+        if (_interaction.TryConfirmSelectYesno())
+        {
+            return;
+        }
+
+        var portal = _interaction.FindTransferPortal();
+        if (portal == null)
+        {
+            if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 4.0)
+            {
+                TransitionTo(HuntState.PreCheckBagAndDurability);
+            }
+
+            return;
+        }
+
+        if (Vector3.Distance(GetPlayerPosition(), portal.Position) > 3.2f)
+        {
+            if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+            {
+                var dest = _vnavmesh.PointOnFloor(portal.Position, false, 3f) ?? portal.Position;
+                _vnavmesh.MoveTo(dest, fly: false);
+                _lastMoveIssuedUtc = DateTime.UtcNow;
+            }
+
+            return;
+        }
+
+        _vnavmesh.Stop();
+        if (CanAttemptAction(1.0))
+        {
+            _interaction.InteractWithObject(portal);
+        }
+    }
+
+    // =========================================================================
+    // 4. Treasure Dungeon Full-Clear Flow (Door & Roulette Compatible)
+    // =========================================================================
+
+    private void TickDungeonWaitZoneSettle()
+    {
+        _wasInDungeonCombat = false;
+        _selectedDoorId = 0;
+        _roomEmptySinceUtc = null;
+
+        if (IsBetweenAreas() || IsInCutscene())
+        {
+            return;
+        }
+
+        if (!_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        {
+            _fieldTeleportCompleted = false;
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        if (!_vnavmesh.IsReady() || (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds < 1.5)
+        {
+            return;
+        }
+
+        _stats.AddLog($"宝物库场景 [{_mapResolver.GetZoneName(_clientState.TerritoryType)}] 已就绪，开始扫描房间。");
+        TransitionTo(HuntState.DungeonScanRoom);
+    }
+
+    private void TickDungeonScanRoom()
+    {
+        if (IsBetweenAreas())
+        {
+            return;
+        }
+
+        if (!_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        {
+            _stats.AddLog("已被移出宝物库，切回野外继续下一轮挖宝。");
+            _fieldTeleportCompleted = false;
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        if (IsInCutscene())
+        {
+            _roomEmptySinceUtc = null;
+            return;
+        }
+
+        if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(40f) != null)
+        {
+            _roomEmptySinceUtc = null;
+            _vnavmesh.Stop();
+            _combat.EngageCombat(_config.EnableBossModAi);
+            TransitionTo(HuntState.DungeonCombat);
+            return;
+        }
+
+        var chests = _interaction.FindAllLootChests();
+        if (chests.Count > 0)
+        {
+            _roomEmptySinceUtc = null;
+            _dungeonObjectiveId = chests[0].GameObjectId;
+            _dungeonObjectiveIsAltar = false;
+            TransitionTo(HuntState.DungeonMoveToObjective);
+            return;
+        }
+
+        var altar = _interaction.FindDungeonSummoningAltar();
+        if (altar != null)
+        {
+            _roomEmptySinceUtc = null;
+            _dungeonObjectiveId = altar.GameObjectId;
+            _dungeonObjectiveIsAltar = true;
+            TransitionTo(HuntState.DungeonMoveToObjective);
+            return;
+        }
+
+        var doors = _interaction.FindDungeonDoors();
+        if (doors.Count > 0)
+        {
+            _roomEmptySinceUtc = null;
+            _selectedDoorId = 0;
+            TransitionTo(HuntState.DungeonSelectDoor);
+            return;
+        }
+
+        // No enemies, chests, summoning wheel, or doors: wait 4.5s to ensure final floor animations settled.
+        _roomEmptySinceUtc ??= DateTime.UtcNow;
+        if ((DateTime.UtcNow - _roomEmptySinceUtc.Value).TotalSeconds >= 4.5)
+        {
+            _roomEmptySinceUtc = null;
+            _stats.RecordFullClear();
+            TransitionTo(HuntState.DungeonLeaveDuty);
+        }
+    }
+
+    private void TickDungeonMoveToObjective()
+    {
+        if (!IsBetweenAreas() && !_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        {
+            _fieldTeleportCompleted = false;
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(35f) != null)
+        {
+            _vnavmesh.Stop();
+            _combat.EngageCombat(_config.EnableBossModAi);
+            TransitionTo(HuntState.DungeonCombat);
+            return;
+        }
+
+        var targetObj = ResolveCurrentDungeonObjective();
+        if (targetObj == null || !targetObj.IsValid() || !targetObj.IsTargetable)
+        {
+            _vnavmesh.Stop();
+            TransitionTo(HuntState.DungeonScanRoom);
+            return;
+        }
+
+        if (Vector3.Distance(GetPlayerPosition(), targetObj.Position) <= 3.2f)
+        {
+            _vnavmesh.Stop();
+            TransitionTo(HuntState.DungeonInteractObjective);
+            return;
+        }
+
+        if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.5)
+        {
+            var dest = _vnavmesh.PointOnFloor(targetObj.Position, false, 3.5f) ?? targetObj.Position;
+            _vnavmesh.MoveTo(dest, fly: false);
+            _lastMoveIssuedUtc = DateTime.UtcNow;
+        }
+    }
+
+    private void TickDungeonInteractObjective()
+    {
+        if (!IsBetweenAreas() && !_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        {
+            _stats.AddLog("转盘/机关触发驱逐退场，切回野外继续下一轮挖宝。");
+            _fieldTeleportCompleted = false;
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(40f) != null)
+        {
+            _vnavmesh.Stop();
+            _combat.EngageCombat(_config.EnableBossModAi);
+            TransitionTo(HuntState.DungeonCombat);
+            return;
+        }
+
+        if (_interaction.TryConfirmSelectYesno())
+        {
+            return;
+        }
+
+        if (IsInCutscene() || IsBetweenAreas())
+        {
+            return;
+        }
+
+        var targetObj = ResolveCurrentDungeonObjective();
+        if (targetObj == null || !targetObj.IsValid() || !targetObj.IsTargetable)
+        {
+            // For roulette summoning altar, wait briefly while wheel finishes spinning and spawns monsters/atomos.
+            if (_dungeonObjectiveIsAltar && (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds < 6.0)
+            {
+                return;
+            }
+
+            TransitionTo(HuntState.DungeonScanRoom);
+            return;
+        }
+
+        if (!_dungeonObjectiveIsAltar && _inventory.GetEmptyMainBagSlots() <= 0)
+        {
+            _vnavmesh.Stop();
+            PauseAndAlert(
+                "背包已满 (0格)",
+                "副本内交互宝箱时检测到主背包剩余空格为 0，已原地暂停（清理背包后点击【继续】即可恢复）。");
+            return;
+        }
+
+        if (Vector3.Distance(GetPlayerPosition(), targetObj.Position) > 3.5f)
+        {
+            TransitionTo(HuntState.DungeonMoveToObjective);
+            return;
+        }
+
+        if (CanAttemptAction(1.0))
+        {
+            _interaction.InteractWithObject(targetObj);
+        }
+    }
+
+    private IGameObject? ResolveCurrentDungeonObjective()
+    {
+        if (_dungeonObjectiveId != 0)
+        {
+            var byId = _objectTable.SearchById(_dungeonObjectiveId);
+            if (byId != null && byId.IsValid() && byId.IsTargetable)
+            {
+                return byId;
+            }
+        }
+
+        return _dungeonObjectiveIsAltar
+            ? _interaction.FindDungeonSummoningAltar()
+            : _interaction.FindFieldTreasureChest();
+    }
+
+    private void TickDungeonCombat()
+    {
+        _wasInDungeonCombat = true;
+
+        // Strict movement exclusivity: prevent vnavmesh from fighting BossMod AI dodging.
+        if (_vnavmesh.IsRunning())
+        {
+            _vnavmesh.Stop();
+        }
+
+        var enemy = _interaction.FindNearbyHostileEnemy(45f);
+        if (enemy != null && (_targetManager.Target == null || _targetManager.Target.IsDead || !_targetManager.Target.IsTargetable))
+        {
+            _targetManager.Target = enemy;
+        }
+
+        if (_condition[ConditionFlag.InCombat] || enemy != null)
+        {
+            _combatClearSinceUtc = null;
+            if (CanAttemptAction(3.0))
+            {
+                _combat.EngageCombat(_config.EnableBossModAi);
+            }
+
+            return;
+        }
+
+        _combatClearSinceUtc ??= DateTime.UtcNow;
+        if ((DateTime.UtcNow - _combatClearSinceUtc.Value).TotalSeconds < 1.3)
+        {
+            return;
+        }
+
+        _combatClearSinceUtc = null;
+        _wasInDungeonCombat = false;
+        _combat.DisengageCombat();
+        _lastKnownDungeonChestCount = _interaction.FindAllLootChests().Count;
+        _stats.AddLog($"房间怪物已清完，检测到 {_lastKnownDungeonChestCount} 个战利品宝箱待拾取。");
+        TransitionTo(HuntState.DungeonLootAllChests);
+    }
+
+    private void TickDungeonLootAllChests()
+    {
+        if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(35f) != null)
+        {
+            _vnavmesh.Stop();
+            _combat.EngageCombat(_config.EnableBossModAi);
+            TransitionTo(HuntState.DungeonCombat);
+            return;
+        }
+
+        var chests = _interaction.FindAllLootChests();
+        if (chests.Count == 0)
+        {
+            _vnavmesh.Stop();
+            _stats.AddLog("当前层战利品宝箱已全部清空。");
+            TransitionTo(HuntState.DungeonScanRoom);
+            return;
+        }
+
+        if (chests.Count < _lastKnownDungeonChestCount)
+        {
+            _lastKnownDungeonChestCount = chests.Count;
+            _watchdog.RecordRescueSuccess();
+        }
+
+        if (_inventory.GetEmptyMainBagSlots() <= 0)
+        {
+            _vnavmesh.Stop();
+            PauseAndAlert(
+                "背包已满 (0格)",
+                $"副本内尚有 {chests.Count} 个宝箱未拾取，但主背包剩余空格为 0，已原地暂停（清理背包后点击【继续】即可恢复）。");
+            return;
+        }
+
+        var nearestChest = chests[0];
+        if (Vector3.Distance(GetPlayerPosition(), nearestChest.Position) > 3.2f)
+        {
+            if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+            {
+                var dest = _vnavmesh.PointOnFloor(nearestChest.Position, false, 3f) ?? nearestChest.Position;
+                _vnavmesh.MoveTo(dest, fly: false);
+                _lastMoveIssuedUtc = DateTime.UtcNow;
+            }
+
+            return;
+        }
+
+        _vnavmesh.Stop();
+        if (CanAttemptAction(0.9))
+        {
+            _interaction.InteractWithObject(nearestChest);
+        }
+    }
+
+    private void TickDungeonSelectDoor()
+    {
+        if (_condition[ConditionFlag.InCombat])
+        {
+            _vnavmesh.Stop();
+            _combat.EngageCombat(_config.EnableBossModAi);
+            TransitionTo(HuntState.DungeonCombat);
+            return;
+        }
+
+        IGameObject? door = _selectedDoorId != 0 ? _objectTable.SearchById(_selectedDoorId) : null;
+        if (door == null || !door.IsValid())
+        {
+            var chosen = _interaction.SelectDungeonDoor(_config.DoorPreference);
+            if (chosen == null)
+            {
+                TransitionTo(HuntState.DungeonScanRoom);
+                return;
+            }
+
+            door = chosen;
+            _selectedDoorId = door.GameObjectId;
+            _selectedDoorPosition = door.Position;
+            _preDoorPlayerPosition = GetPlayerPosition();
+            _stats.AddLog($"按选门策略 [{_config.DoorPreference}] 锁定目标门：{door.Name.TextValue}");
+        }
+
+        if (!door.IsTargetable)
+        {
+            _vnavmesh.Stop();
+            _selectedDoorId = 0;
+            _doorAnimStartedUtc = DateTime.UtcNow;
+            TransitionTo(HuntState.DungeonWaitingDoorAnimation);
+            return;
+        }
+
+        if (Vector3.Distance(GetPlayerPosition(), door.Position) > 3.2f)
+        {
+            if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+            {
+                var dest = _vnavmesh.PointOnFloor(door.Position, false, 3f) ?? door.Position;
+                _vnavmesh.MoveTo(dest, fly: false);
+                _lastMoveIssuedUtc = DateTime.UtcNow;
+            }
+
+            return;
+        }
+
+        _vnavmesh.Stop();
+        _selectedDoorPosition = door.Position;
+
+        if (_interaction.TryConfirmSelectYesno())
+        {
+            _selectedDoorId = 0;
+            _doorAnimStartedUtc = DateTime.UtcNow;
+            TransitionTo(HuntState.DungeonWaitingDoorAnimation);
+            return;
+        }
+
+        if (CanAttemptAction(1.0))
+        {
+            _interaction.InteractWithObject(door);
+        }
+    }
+
+    private void TickDungeonWaitingDoorAnimation()
+    {
+        _interaction.TryConfirmSelectYesno();
+
+        // Wait patiently through dramatic door opening, black-screen fade, and rainbow-door fake-out revival.
+        if (IsBetweenAreas() || IsInCutscene())
+        {
+            return;
+        }
+
+        if ((DateTime.UtcNow - _doorAnimStartedUtc).TotalSeconds < 2.8)
+        {
+            return;
+        }
+
+        if (!_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        {
+            _stats.AddLog("选门未命中，已被传送出宝物库，准备开启下一张宝图。");
+            _fieldTeleportCompleted = false;
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        _stats.AddLog("大门已成功开启（或触发彩虹门逆转），沿走廊前往下一层房间！");
+        TransitionTo(HuntState.DungeonMoveCorridor);
+    }
+
+    private void TickDungeonMoveCorridor()
+    {
+        if (IsBetweenAreas())
+        {
+            return;
+        }
+
+        if (!_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        {
+            _fieldTeleportCompleted = false;
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(35f) != null)
+        {
+            _vnavmesh.Stop();
+            _combat.EngageCombat(_config.EnableBossModAi);
+            TransitionTo(HuntState.DungeonCombat);
+            return;
+        }
+
+        var chests = _interaction.FindAllLootChests();
+        var altar = _interaction.FindDungeonSummoningAltar();
+        if (chests.Count > 0 || altar != null)
+        {
+            _vnavmesh.Stop();
+            TransitionTo(HuntState.DungeonScanRoom);
+            return;
+        }
+
+        var playerPos = GetPlayerPosition();
+        var forward = _selectedDoorPosition - _preDoorPlayerPosition;
+        forward.Y = 0f;
+
+        if (forward.LengthSquared() < 0.25f)
+        {
+            var rot = _objectTable.LocalPlayer?.Rotation ?? 0f;
+            forward = new Vector3(MathF.Sin(rot), 0f, MathF.Cos(rot));
+        }
+
+        forward = Vector3.Normalize(forward);
+
+        Vector3? corridorTarget = null;
+        ReadOnlySpan<float> probeDistances = [36f, 26f, 18f, 10f];
+        foreach (var dist in probeDistances)
+        {
+            var candidate = _selectedDoorPosition + (forward * dist);
+            var snapped = _vnavmesh.PointOnFloor(candidate, false, 8f);
+            if (snapped.HasValue)
+            {
+                corridorTarget = snapped.Value;
+                break;
+            }
+        }
+
+        var destination = corridorTarget ?? (_selectedDoorPosition + (forward * 14f));
+        if (Vector3.Distance(playerPos, destination) <= 3.5f)
+        {
+            _preDoorPlayerPosition = _selectedDoorPosition;
+            _selectedDoorPosition = destination;
+            return;
+        }
+
+        if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.5)
+        {
+            _vnavmesh.MoveTo(destination, fly: false);
+            _lastMoveIssuedUtc = DateTime.UtcNow;
+        }
+    }
+
+    private void TickDungeonLeaveDuty()
+    {
+        _wasInDungeonCombat = false;
+
+        if (!IsBetweenAreas() && !_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        {
+            _stats.AddLog("宝物库下底通关退本完成，切回野外继续下一张宝图。");
+            _fieldTeleportCompleted = false;
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        if (IsBetweenAreas())
+        {
+            return;
+        }
+
+        if (_interaction.TryConfirmSelectYesno())
+        {
+            return;
+        }
+
+        if (CanAttemptAction(1.5) && _interaction.CanLeaveDuty())
+        {
+            _interaction.LeaveDuty();
+        }
+    }
+
+    // =========================================================================
+    // 5. Global Field Combat Interrupt Handler
+    // =========================================================================
+
+    private void TickGlobalCombatInterrupt()
+    {
+        if (_vnavmesh.IsRunning())
+        {
+            _vnavmesh.Stop();
+        }
+
+        if (IsMounted())
+        {
+            if (CanAttemptAction(0.8))
+            {
+                _interaction.Dismount();
+            }
+
+            return;
+        }
+
+        if (_condition[ConditionFlag.InCombat])
+        {
+            var enemy = _interaction.FindNearbyHostileEnemy(40f);
+            if (enemy != null && (_targetManager.Target == null || _targetManager.Target.IsDead || !_targetManager.Target.IsTargetable))
+            {
+                _targetManager.Target = enemy;
+            }
+
+            if (CanAttemptAction(3.0))
+            {
+                _combat.EngageCombat(_config.EnableBossModAi);
+            }
+
+            return;
+        }
+
+        _combat.DisengageCombat();
+        var resumeTarget = _interruptedState ?? HuntState.PreCheckBagAndDurability;
+        _interruptedState = null;
+        _stats.AddLog($"野外遇敌已解决，恢复执行 [{resumeTarget.GetDisplayName()}]。");
+        TransitionTo(resumeTarget);
+    }
+
+    // =========================================================================
+    // Helpers
+    // =========================================================================
+
+    private Vector3 GetPlayerPosition() => _objectTable.LocalPlayer?.Position ?? Vector3.Zero;
+
+    private bool IsMounted() =>
+        _condition[ConditionFlag.Mounted] || _condition[ConditionFlag.RidingPillion];
+
+    private bool IsCasting() =>
+        _condition[ConditionFlag.Casting] || _condition[ConditionFlag.Casting87];
+
+    private bool IsBetweenAreas() =>
+        _condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51];
+
+    private bool IsInCutscene() =>
+        _condition[ConditionFlag.OccupiedInCutSceneEvent] ||
+        _condition[ConditionFlag.WatchingCutscene] ||
+        _condition[ConditionFlag.WatchingCutscene78] ||
+        _condition[ConditionFlag.Occupied38] ||
+        _condition[ConditionFlag.Occupied39];
+
+    private bool CanAttemptAction(double cooldownSeconds)
+    {
+        if ((DateTime.UtcNow - _lastActionAttemptUtc).TotalSeconds < cooldownSeconds)
+        {
+            return false;
+        }
+
+        _lastActionAttemptUtc = DateTime.UtcNow;
+        return true;
+    }
+
+    private uint GetAetheryteTerritoryId(uint aetheryteId)
+    {
+        try
+        {
+            var sheet = _dataManager.GetExcelSheet<Aetheryte>();
+            if (sheet != null && sheet.TryGetRow(aetheryteId, out var row))
+            {
+                return row.Territory.RowId;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"Failed to resolve TerritoryId for AetheryteId={aetheryteId}.");
+        }
+
+        return 0;
+    }
+}
