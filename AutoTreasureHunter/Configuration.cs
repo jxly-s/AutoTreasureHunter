@@ -39,6 +39,10 @@ public sealed class Configuration : IPluginConfiguration
 
     public uint FallbackAetheryteId { get; set; } = TreasureMapData.LimsaLominsaAetheryteId;
 
+    public int ActionDelayMs { get; set; } = 800;
+
+    public int ActionDelayRandomJitterMs { get; set; } = 300;
+
     public bool EnableSystemBeep { get; set; } = true;
 
     public bool EnableTelegramPush { get; set; } = false;
@@ -89,6 +93,20 @@ public sealed class Configuration : IPluginConfiguration
                 TreasureMapData.UldahAetheryteId => TreasureRestockDestination.Uldah,
                 _ => TreasureRestockDestination.LimsaLominsa,
             };
+            needsSave = true;
+        }
+
+        var clampedDelay = Math.Clamp(config.ActionDelayMs, 0, 5000);
+        if (clampedDelay != config.ActionDelayMs)
+        {
+            config.ActionDelayMs = clampedDelay;
+            needsSave = true;
+        }
+
+        var clampedJitter = Math.Clamp(config.ActionDelayRandomJitterMs, 0, 2000);
+        if (clampedJitter != config.ActionDelayRandomJitterMs)
+        {
+            config.ActionDelayRandomJitterMs = clampedJitter;
             needsSave = true;
         }
 

@@ -60,9 +60,12 @@ public sealed class HuntStateMachine : IDisposable
     private DateTime _lastActionAttemptUtc = DateTime.MinValue;
     private DateTime _lastMoveIssuedUtc = DateTime.MinValue;
     private DateTime _rescueNudgeUntilUtc = DateTime.MinValue;
+    private DateTime _nextActionAllowedAtUtc = DateTime.MinValue;
 
     // Mail restock transient tracking
-    private bool _mailTeleportDispatched;
+    private bool _mailTeleportIssued;
+    private DateTime _mailTeleportIssuedUtc = DateTime.MinValue;
+    private uint _mailTeleportOriginTerritoryId;
     private DateTime _mailWindowOpenedUtc = DateTime.MinValue;
     private DateTime _mailStageEnteredUtc = DateTime.UtcNow;
     private MailPackStage _mailPackStage = MailPackStage.ClaimForSaddlebag;
@@ -75,9 +78,11 @@ public sealed class HuntStateMachine : IDisposable
 
     // Dungeon transient tracking
     private bool _wasInDungeonCombat;
+    private int _dungeonRoomsCleared;
+    private bool _dungeonDiagLogged;
     private ulong _dungeonObjectiveId;
     private bool _dungeonObjectiveIsAltar;
-    private DateTime? _roomEmptySinceUtc;
+    private DateTime? _dungeonEmptyScanSince;
     private DateTime? _combatClearSinceUtc;
     private int _lastKnownDungeonChestCount;
     private ulong _selectedDoorId;
@@ -333,10 +338,17 @@ public sealed class HuntStateMachine : IDisposable
             var inDungeon = _mapResolver.IsInTreasureDungeon(_clientState.TerritoryType);
 
             // 2. Global Guard: Overworld Stray Aggro Combat Interrupt
+            // Exclude FieldInteractChest / FieldLootChest / combat states so chest guardian combat
+            // transitions cleanly through FieldCombat -> FieldLootChest -> RecordMapDug.
             if (!inDungeon &&
                 !IsBetweenAreas() &&
                 _condition[ConditionFlag.InCombat] &&
-                _currentState is not (HuntState.FieldCombat or HuntState.DungeonCombat or HuntState.GlobalCombatInterrupt))
+                _currentState is not (
+                    HuntState.FieldInteractChest or
+                    HuntState.FieldLootChest or
+                    HuntState.FieldCombat or
+                    HuntState.DungeonCombat or
+                    HuntState.GlobalCombatInterrupt))
             {
                 _interruptedState = _currentState;
                 _stats.AddLog($"野外遭遇敌袭，打断 [{_currentState.GetDisplayName()}] 进入迎战状态。");
@@ -348,12 +360,19 @@ public sealed class HuntStateMachine : IDisposable
                 }
 
                 _combat.EngageCombat(_config.EnableBossModAi);
-                TransitionTo(HuntState.GlobalCombatInterrupt, resetWatchdogCounter: false);
+                TransitionTo(HuntState.GlobalCombatInterrupt, resetWatchdogCounter: false, applyActionDelay: false);
                 return;
             }
 
             // 3. Watchdog Guard
             if (CheckWatchdogForCurrentState())
+            {
+                return;
+            }
+
+            // 3.5 Configurable Step Action Delay Gate (keeps combat reactions immediate)
+            if (IsActionDelayActive() &&
+                _currentState is not (HuntState.FieldCombat or HuntState.DungeonCombat or HuntState.GlobalCombatInterrupt))
             {
                 return;
             }
@@ -508,20 +527,25 @@ public sealed class HuntStateMachine : IDisposable
         _activeTarget = null;
         _targetAetheryte = null;
         _navDestination = Vector3.Zero;
-        _mailTeleportDispatched = false;
+        _mailTeleportIssued = false;
+        _mailTeleportIssuedUtc = DateTime.MinValue;
+        _mailTeleportOriginTerritoryId = 0;
         _mailPackStage = MailPackStage.ClaimForSaddlebag;
         _fieldTeleportCompleted = false;
         _chocoboSummonAttempts = 0;
         _portalRecordedForCurrentMap = false;
         _wasInDungeonCombat = false;
+        _dungeonRoomsCleared = 0;
+        _dungeonDiagLogged = false;
         _dungeonObjectiveId = 0;
         _dungeonObjectiveIsAltar = false;
-        _roomEmptySinceUtc = null;
+        _dungeonEmptyScanSince = null;
         _combatClearSinceUtc = null;
         _lastKnownDungeonChestCount = 0;
         _selectedDoorId = 0;
         _returnHomeDispatched = false;
         _rescueNudgeUntilUtc = DateTime.MinValue;
+        _nextActionAllowedAtUtc = DateTime.MinValue;
     }
 
     private void SafeHaltAllActions(bool abortLifestream)
@@ -557,9 +581,10 @@ public sealed class HuntStateMachine : IDisposable
         }
     }
 
-    private void TransitionTo(HuntState nextState, bool resetWatchdogCounter = true)
+    private void TransitionTo(HuntState nextState, bool resetWatchdogCounter = true, bool applyActionDelay = true)
     {
-        if (_currentState != nextState)
+        var changed = _currentState != nextState;
+        if (changed)
         {
             _log.Debug($"[HuntStateMachine] {_currentState} -> {nextState}");
         }
@@ -573,6 +598,17 @@ public sealed class HuntStateMachine : IDisposable
         if (resetWatchdogCounter)
         {
             _watchdog.RecordRescueSuccess();
+        }
+
+        if (applyActionDelay &&
+            changed &&
+            nextState is not (
+                HuntState.FieldCombat or
+                HuntState.DungeonCombat or
+                HuntState.GlobalCombatInterrupt or
+                HuntState.DeathRecoveryWaitZone))
+        {
+            ScheduleActionDelay();
         }
     }
 
@@ -997,7 +1033,9 @@ public sealed class HuntStateMachine : IDisposable
         // Tier 3: Delivery Moogle Mail Full-Load Packing
         if (_config.EnableMailRestock)
         {
-            _mailTeleportDispatched = false;
+            _mailTeleportIssued = false;
+            _mailTeleportIssuedUtc = DateTime.MinValue;
+            _mailTeleportOriginTerritoryId = _clientState.TerritoryType;
             _mailPackStage = MailPackStage.ClaimForSaddlebag;
             _stats.AddLog($"主背包与鞍囊均无 [{tierInfo.DisplayName}]，前往 [{_config.MailRestockDestination.GetDisplayName()}] 找莫古力邮箱取藏宝图。");
             TransitionTo(HuntState.RestockMailTeleport);
@@ -1047,55 +1085,42 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
+        var destination = _config.MailRestockDestination;
+        var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(destination);
         var nearbyMoogle = _interaction.FindDeliveryMoogle();
-        if (nearbyMoogle != null && Vector3.Distance(GetPlayerPosition(), nearbyMoogle.Position) <= 85f)
+
+        // Already at destination city or a Delivery Moogle is already nearby: NEVER re-issue teleport.
+        if (nearbyMoogle != null || (targetTerritoryId != 0 && _clientState.TerritoryType == targetTerritoryId))
         {
+            _mailTeleportIssued = false;
             TransitionTo(HuntState.RestockMailNavToMoogle);
             return;
         }
 
-        var destination = _config.MailRestockDestination;
-        var hasTargetAetheryte = destination.TryGetAetheryteId(out var targetAetheryteId);
-
-        if (_mailTeleportDispatched)
+        if (_mailTeleportIssued)
         {
-            if (hasTargetAetheryte)
+            // Housing destinations (/li home or /li fc) do not have a fixed static TerritoryId.
+            // Once Lifestream finishes and we are out of loading screens, proceed directly to locate the Moogle.
+            if (targetTerritoryId == 0)
             {
-                var expectedTerritory = GetAetheryteTerritoryId(targetAetheryteId);
-                if (expectedTerritory != 0 && _clientState.TerritoryType == expectedTerritory)
+                var elapsed = (DateTime.UtcNow - _mailTeleportIssuedUtc).TotalSeconds;
+                if (elapsed >= 3.0 || (_mailTeleportOriginTerritoryId != 0 && _clientState.TerritoryType != _mailTeleportOriginTerritoryId))
                 {
-                    if (nearbyMoogle != null)
-                    {
-                        TransitionTo(HuntState.RestockMailNavToMoogle);
-                        return;
-                    }
-
-                    // Give ObjectTable a brief moment after zone load to populate the Delivery Moogle.
-                    if ((DateTime.UtcNow - _lastActionAttemptUtc).TotalSeconds < 4.0)
-                    {
-                        return;
-                    }
-                }
-            }
-            else
-            {
-                // Housing destination (/li home or /li fc): allow Lifestream startup window, then scan for yard Moogle.
-                if ((DateTime.UtcNow - _lastActionAttemptUtc).TotalSeconds < 4.0)
-                {
-                    return;
-                }
-
-                if (nearbyMoogle != null)
-                {
+                    _mailTeleportIssued = false;
                     TransitionTo(HuntState.RestockMailNavToMoogle);
-                    return;
                 }
+
+                return;
             }
+
+            // Still waiting for zone transition to target city; do not spam teleport every 6s.
+            return;
         }
 
-        if (CanAttemptAction(6.0))
+        if (CanAttemptAction(2.0))
         {
             _stats.AddLog($"传送前往取藏宝图目的地：{destination.GetDisplayName()}...");
+            _mailTeleportOriginTerritoryId = _clientState.TerritoryType;
             var dispatched = destination switch
             {
                 TreasureRestockDestination.PersonalHouse =>
@@ -1114,7 +1139,9 @@ public sealed class HuntStateMachine : IDisposable
 
             if (dispatched)
             {
-                _mailTeleportDispatched = true;
+                _mailTeleportIssued = true;
+                _mailTeleportIssuedUtc = DateTime.UtcNow;
+                ScheduleActionDelay();
             }
         }
     }
@@ -1333,10 +1360,27 @@ public sealed class HuntStateMachine : IDisposable
                     return;
                 }
 
-                _interaction.TryConfirmSelectYesno();
+                if (_interaction.IsSelectIconStringOpen())
+                {
+                    if (CanAttemptAction(0.8) && _interaction.TrySelectIconStringByName(tierInfo.Name))
+                    {
+                        _stats.AddLog($"解读列表自动选择目标宝图：{tierInfo.Name}");
+                        ScheduleActionDelay();
+                    }
+
+                    return;
+                }
+
+                if (_interaction.TryConfirmSelectYesno())
+                {
+                    ScheduleActionDelay();
+                    return;
+                }
+
                 if (CanAttemptAction(1.2))
                 {
                     _interaction.UseDecipher(mapItemId);
+                    ScheduleActionDelay();
                 }
 
                 break;
@@ -1431,6 +1475,7 @@ public sealed class HuntStateMachine : IDisposable
             if (CanAttemptAction(0.8))
             {
                 _interaction.Dismount();
+                ScheduleActionDelay();
             }
 
             return;
@@ -1438,13 +1483,31 @@ public sealed class HuntStateMachine : IDisposable
 
         if (IsCasting())
         {
-            TransitionTo(HuntState.WaitMapSync);
+            TransitionTo(HuntState.WaitMapSync, applyActionDelay: false);
             return;
         }
 
-        _interaction.TryConfirmSelectYesno();
+        var tierInfo = TreasureMapData.GetInfo(_config.SelectedMapTier);
 
-        var mapItemId = TreasureMapData.GetTierInfo(_config.SelectedMapTier).ItemId;
+        if (_interaction.IsSelectIconStringOpen())
+        {
+            if (CanAttemptAction(0.8) && _interaction.TrySelectIconStringByName(tierInfo.Name))
+            {
+                _stats.AddLog($"解读选择框已自动选中目标宝图：{tierInfo.Name}");
+                ScheduleActionDelay();
+                TransitionTo(HuntState.WaitMapSync);
+            }
+
+            return;
+        }
+
+        if (_interaction.TryConfirmSelectYesno())
+        {
+            ScheduleActionDelay();
+            return;
+        }
+
+        var mapItemId = tierInfo.ItemId;
         if (_inventory.CountInMainBag(mapItemId) <= 0)
         {
             TransitionTo(HuntState.RestockCheck);
@@ -1453,13 +1516,32 @@ public sealed class HuntStateMachine : IDisposable
 
         if (CanAttemptAction(1.3) && _interaction.UseDecipher(mapItemId))
         {
+            ScheduleActionDelay();
             TransitionTo(HuntState.WaitMapSync);
         }
     }
 
     private void TickWaitMapSync()
     {
-        _interaction.TryConfirmSelectYesno();
+        var tierInfo = TreasureMapData.GetInfo(_config.SelectedMapTier);
+
+        if (_interaction.IsSelectIconStringOpen())
+        {
+            if (CanAttemptAction(0.8) && _interaction.TrySelectIconStringByName(tierInfo.Name))
+            {
+                _stats.AddLog($"解读选择框已自动选中目标宝图：{tierInfo.Name}");
+                _stateEnteredUtc = DateTime.UtcNow;
+                ScheduleActionDelay();
+            }
+
+            return;
+        }
+
+        if (_interaction.TryConfirmSelectYesno())
+        {
+            ScheduleActionDelay();
+            return;
+        }
 
         if (IsCasting())
         {
@@ -1475,7 +1557,7 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 5.0)
+        if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 6.0)
         {
             TransitionTo(HuntState.DecipherMap, resetWatchdogCounter: false);
         }
@@ -1551,6 +1633,7 @@ public sealed class HuntStateMachine : IDisposable
         {
             _lifestream.TeleportToAetheryte(_targetAetheryte.AetheryteId);
             _fieldTeleportCompleted = true;
+            ScheduleActionDelay();
         }
     }
 
@@ -1738,6 +1821,7 @@ public sealed class HuntStateMachine : IDisposable
         if (CanAttemptAction(1.5))
         {
             _interaction.UseDig();
+            ScheduleActionDelay();
         }
     }
 
@@ -1746,8 +1830,37 @@ public sealed class HuntStateMachine : IDisposable
         if (_condition[ConditionFlag.InCombat])
         {
             _vnavmesh.Stop();
+            if (IsMounted())
+            {
+                _interaction.Dismount();
+            }
+
+            _stats.AddLog("宝箱守卫已刷出，进入野外宝箱战斗！");
             _combat.EngageCombat(_config.EnableBossModAi);
-            TransitionTo(HuntState.FieldCombat);
+            TransitionTo(HuntState.FieldCombat, applyActionDelay: false);
+            return;
+        }
+
+        if (IsBetweenAreas() || IsCasting())
+        {
+            return;
+        }
+
+        if (IsMounted() || _condition[ConditionFlag.InFlight])
+        {
+            if (CanAttemptAction(0.8))
+            {
+                _interaction.Dismount();
+                ScheduleActionDelay();
+            }
+
+            return;
+        }
+
+        if (_interaction.TryConfirmSelectYesno())
+        {
+            _stats.AddLog("已确认开启宝箱弹窗。");
+            ScheduleActionDelay();
             return;
         }
 
@@ -1765,11 +1878,12 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         var dist = Vector3.Distance(GetPlayerPosition(), chest.Position);
-        if (dist > 3.2f)
+        if (dist > 2.8f)
         {
             if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
             {
                 var dest = _vnavmesh.PointOnFloor(chest.Position, false, 3f) ?? chest.Position;
+                _stats.AddLog($"靠近野外宝箱：{chest.Name.TextValue} (当前距离 {dist:F1}m > 2.8m)");
                 _vnavmesh.MoveTo(dest, fly: false);
                 _lastMoveIssuedUtc = DateTime.UtcNow;
             }
@@ -1777,12 +1891,15 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        _vnavmesh.Stop();
-        _interaction.TryConfirmSelectYesno();
-
-        if (CanAttemptAction(1.0))
+        if (dist <= 3.0f)
         {
-            _interaction.InteractWithObject(chest);
+            _vnavmesh.Stop();
+            if (CanAttemptAction(1.2))
+            {
+                var ok = _interaction.InteractWithObject(chest);
+                _stats.AddLog($"尝试开启野外宝箱：{chest.Name.TextValue} (距离:{dist:F1}m, IsTargetable:{chest.IsTargetable}, 交互结果:{ok})");
+                ScheduleActionDelay();
+            }
         }
     }
 
@@ -1830,11 +1947,31 @@ public sealed class HuntStateMachine : IDisposable
         _combatClearSinceUtc = null;
         _combat.DisengageCombat();
         _stats.AddLog("野外宝箱守卫已全部清理，上前开启宝箱拾取掉落。");
+        ScheduleActionDelay();
         TransitionTo(HuntState.FieldLootChest);
     }
 
     private void TickFieldLootChest()
     {
+        if (_condition[ConditionFlag.InCombat])
+        {
+            _vnavmesh.Stop();
+            _combat.EngageCombat(_config.EnableBossModAi);
+            TransitionTo(HuntState.FieldCombat, applyActionDelay: false);
+            return;
+        }
+
+        if (IsBetweenAreas() || IsCasting())
+        {
+            return;
+        }
+
+        if (_interaction.TryConfirmSelectYesno())
+        {
+            ScheduleActionDelay();
+            return;
+        }
+
         var chest = _interaction.FindFieldTreasureChest();
         if (chest == null)
         {
@@ -1842,6 +1979,7 @@ public sealed class HuntStateMachine : IDisposable
             _stats.RecordMapDug();
             _portalScanStartedUtc = DateTime.UtcNow;
             _portalRecordedForCurrentMap = false;
+            ScheduleActionDelay();
             TransitionTo(HuntState.FieldWaitPortalScan);
             return;
         }
@@ -1855,7 +1993,8 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (Vector3.Distance(GetPlayerPosition(), chest.Position) > 3.2f)
+        var dist = Vector3.Distance(GetPlayerPosition(), chest.Position);
+        if (dist > 2.8f)
         {
             if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
             {
@@ -1870,7 +2009,9 @@ public sealed class HuntStateMachine : IDisposable
         _vnavmesh.Stop();
         if (CanAttemptAction(1.0))
         {
-            _interaction.InteractWithObject(chest);
+            var ok = _interaction.InteractWithObject(chest);
+            _stats.AddLog($"尝试拾取野外宝箱：{chest.Name.TextValue} (距离:{dist:F1}m, IsTargetable:{chest.IsTargetable}, 交互结果:{ok})");
+            ScheduleActionDelay();
         }
     }
 
@@ -1921,6 +2062,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_interaction.TryConfirmSelectYesno())
         {
+            ScheduleActionDelay();
             return;
         }
 
@@ -1951,6 +2093,7 @@ public sealed class HuntStateMachine : IDisposable
         if (CanAttemptAction(1.0))
         {
             _interaction.InteractWithObject(portal);
+            ScheduleActionDelay();
         }
     }
 
@@ -1961,8 +2104,10 @@ public sealed class HuntStateMachine : IDisposable
     private void TickDungeonWaitZoneSettle()
     {
         _wasInDungeonCombat = false;
+        _dungeonRoomsCleared = 0;
+        _dungeonDiagLogged = false;
         _selectedDoorId = 0;
-        _roomEmptySinceUtc = null;
+        _dungeonEmptyScanSince = null;
 
         if (IsBetweenAreas() || IsInCutscene())
         {
@@ -2002,54 +2147,72 @@ public sealed class HuntStateMachine : IDisposable
 
         if (IsInCutscene())
         {
-            _roomEmptySinceUtc = null;
+            _dungeonEmptyScanSince = null;
             return;
         }
 
-        if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(40f) != null)
+        if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(GameInteractionService.DungeonScanRadius) != null)
         {
-            _roomEmptySinceUtc = null;
+            _dungeonEmptyScanSince = null;
+            _dungeonDiagLogged = false;
             _vnavmesh.Stop();
             _combat.EngageCombat(_config.EnableBossModAi);
-            TransitionTo(HuntState.DungeonCombat);
+            TransitionTo(HuntState.DungeonCombat, applyActionDelay: false);
             return;
         }
 
-        var chests = _interaction.FindAllLootChests();
+        var chests = _interaction.FindAllLootChests(GameInteractionService.DungeonScanRadius);
         if (chests.Count > 0)
         {
-            _roomEmptySinceUtc = null;
+            _dungeonEmptyScanSince = null;
+            _dungeonDiagLogged = false;
             _dungeonObjectiveId = chests[0].GameObjectId;
             _dungeonObjectiveIsAltar = false;
             TransitionTo(HuntState.DungeonMoveToObjective);
             return;
         }
 
-        var altar = _interaction.FindDungeonSummoningAltar();
+        var altar = _interaction.FindDungeonSummoningAltar(GameInteractionService.DungeonScanRadius);
         if (altar != null)
         {
-            _roomEmptySinceUtc = null;
+            _dungeonEmptyScanSince = null;
+            _dungeonDiagLogged = false;
             _dungeonObjectiveId = altar.GameObjectId;
             _dungeonObjectiveIsAltar = true;
             TransitionTo(HuntState.DungeonMoveToObjective);
             return;
         }
 
-        var doors = _interaction.FindDungeonDoors();
+        var doors = _interaction.FindDungeonDoors(GameInteractionService.DungeonScanRadius);
         if (doors.Count > 0)
         {
-            _roomEmptySinceUtc = null;
+            _dungeonEmptyScanSince = null;
+            _dungeonDiagLogged = false;
             _selectedDoorId = 0;
             TransitionTo(HuntState.DungeonSelectDoor);
             return;
         }
 
-        // No enemies, chests, summoning wheel, or doors: wait 4.5s to ensure final floor animations settled.
-        _roomEmptySinceUtc ??= DateTime.UtcNow;
-        if ((DateTime.UtcNow - _roomEmptySinceUtc.Value).TotalSeconds >= 4.5)
+        // STRICT GUARD: Never judge full clear or leave duty before clearing at least 1 room!
+        if (_dungeonRoomsCleared == 0)
         {
-            _roomEmptySinceUtc = null;
+            _dungeonEmptyScanSince = null;
+            if (!_dungeonDiagLogged && (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds >= 3.0)
+            {
+                _dungeonDiagLogged = true;
+                _stats.AddLog($"宝物库首层暂未匹配到可交互目标，保持等待（严禁退本）。附近对象：{_interaction.DescribeNearbyDungeonObjects(GameInteractionService.DungeonScanRadius)}");
+            }
+
+            return;
+        }
+
+        // Only allow leaving duty after >= 1 room cleared AND >= 10 seconds with no chests/altars/doors/enemies.
+        _dungeonEmptyScanSince ??= DateTime.UtcNow;
+        if ((DateTime.UtcNow - _dungeonEmptyScanSince.Value).TotalSeconds >= 10.0)
+        {
+            _dungeonEmptyScanSince = null;
             _stats.RecordFullClear();
+            ScheduleActionDelay();
             TransitionTo(HuntState.DungeonLeaveDuty);
         }
     }
@@ -2114,6 +2277,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_interaction.TryConfirmSelectYesno())
         {
+            ScheduleActionDelay();
             return;
         }
 
@@ -2129,6 +2293,11 @@ public sealed class HuntStateMachine : IDisposable
             if (_dungeonObjectiveIsAltar && (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds < 6.0)
             {
                 return;
+            }
+
+            if (!_dungeonObjectiveIsAltar)
+            {
+                _dungeonRoomsCleared++;
             }
 
             TransitionTo(HuntState.DungeonScanRoom);
@@ -2153,6 +2322,7 @@ public sealed class HuntStateMachine : IDisposable
         if (CanAttemptAction(1.0))
         {
             _interaction.InteractWithObject(targetObj);
+            ScheduleActionDelay();
         }
     }
 
@@ -2223,11 +2393,13 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        var chests = _interaction.FindAllLootChests();
+        var chests = _interaction.FindAllLootChests(GameInteractionService.DungeonScanRadius);
         if (chests.Count == 0)
         {
             _vnavmesh.Stop();
-            _stats.AddLog("当前层战利品宝箱已全部清空。");
+            _dungeonRoomsCleared++;
+            _stats.AddLog($"当前层战利品宝箱已全部清空（已通关房间数：{_dungeonRoomsCleared}）。");
+            ScheduleActionDelay();
             TransitionTo(HuntState.DungeonScanRoom);
             return;
         }
@@ -2264,6 +2436,7 @@ public sealed class HuntStateMachine : IDisposable
         if (CanAttemptAction(0.9))
         {
             _interaction.InteractWithObject(nearestChest);
+            ScheduleActionDelay();
         }
     }
 
@@ -2322,6 +2495,7 @@ public sealed class HuntStateMachine : IDisposable
         {
             _selectedDoorId = 0;
             _doorAnimStartedUtc = DateTime.UtcNow;
+            ScheduleActionDelay();
             TransitionTo(HuntState.DungeonWaitingDoorAnimation);
             return;
         }
@@ -2329,6 +2503,7 @@ public sealed class HuntStateMachine : IDisposable
         if (CanAttemptAction(1.0))
         {
             _interaction.InteractWithObject(door);
+            ScheduleActionDelay();
         }
     }
 
@@ -2355,6 +2530,7 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
+        _dungeonRoomsCleared++;
         _stats.AddLog("大门已成功开启（或触发彩虹门逆转），沿走廊前往下一层房间！");
         TransitionTo(HuntState.DungeonMoveCorridor);
     }
@@ -2449,12 +2625,14 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_interaction.TryConfirmSelectYesno())
         {
+            ScheduleActionDelay();
             return;
         }
 
         if (CanAttemptAction(1.5) && _interaction.CanLeaveDuty())
         {
             _interaction.LeaveDuty();
+            ScheduleActionDelay();
         }
     }
 
@@ -2524,8 +2702,40 @@ public sealed class HuntStateMachine : IDisposable
         _condition[ConditionFlag.Occupied38] ||
         _condition[ConditionFlag.Occupied39];
 
+    private bool IsActionDelayActive() => DateTime.UtcNow < _nextActionAllowedAtUtc;
+
+    private void ScheduleActionDelay(double? overrideMs = null)
+    {
+        double delayMs;
+        if (overrideMs.HasValue)
+        {
+            delayMs = Math.Max(0.0, overrideMs.Value);
+        }
+        else
+        {
+            var baseMs = Math.Clamp(_config.ActionDelayMs, 0, 5000);
+            var jitterMax = Math.Clamp(_config.ActionDelayRandomJitterMs, 0, 2000);
+            var jitterMs = jitterMax > 0 ? Random.Shared.Next(0, jitterMax + 1) : 0;
+            delayMs = baseMs + jitterMs;
+        }
+
+        if (delayMs > 0.0)
+        {
+            var targetTime = DateTime.UtcNow.AddMilliseconds(delayMs);
+            if (targetTime > _nextActionAllowedAtUtc)
+            {
+                _nextActionAllowedAtUtc = targetTime;
+            }
+        }
+    }
+
     private bool CanAttemptAction(double cooldownSeconds)
     {
+        if (IsActionDelayActive())
+        {
+            return false;
+        }
+
         if ((DateTime.UtcNow - _lastActionAttemptUtc).TotalSeconds < cooldownSeconds)
         {
             return false;

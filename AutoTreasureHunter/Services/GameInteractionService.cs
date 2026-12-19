@@ -15,6 +15,7 @@ using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Info;
 using FFXIVClientStructs.FFXIV.Component.GUI;
+using InteropGenerator.Runtime;
 using CsGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 
 namespace AutoTreasureHunter.Services;
@@ -34,6 +35,8 @@ public sealed record DungeonDoorCandidate(
 
 public sealed unsafe class GameInteractionService
 {
+    public const float DungeonScanRadius = 120f;
+
     private const uint AutoAttackActionId = 7;
     private const uint DismountGeneralActionId = 23;
     private const uint UseInventoryItemExtraParam = 65535;
@@ -50,9 +53,13 @@ public sealed unsafe class GameInteractionService
         "宝箱",
         "财宝箱",
         "奖励宝箱",
+        "宝藏",
+        "秘宝",
+        "宝物",
         "Treasure Coffer",
         "Coffer",
         "Treasure Chest",
+        "Chest",
     ];
 
     private static readonly string[] PortalKeywords =
@@ -70,25 +77,57 @@ public sealed unsafe class GameInteractionService
         "召唤",
         "祭坛",
         "转盘",
+        "开关",
+        "转移",
+        "魔纹",
         "Invocation",
         "Altar",
         "Wheel",
+        "Crux",
+        "Portal",
+    ];
+
+    private static readonly string[] FieldPortalExcludeKeywords =
+    [
+        "召唤",
+        "祭坛",
+        "转盘",
+        "Invocation",
+        "Altar",
+        "Wheel",
+        "Crux",
     ];
 
     private static readonly string[] DoorKeywords =
     [
+        "大门",
+        "门扉",
+        "扉",
         "门",
         "Door",
         "Gate",
+    ];
+
+    private static readonly string[] ExitKeywords =
+    [
+        "离开",
+        "出口",
+        "退场",
+        "Exit",
     ];
 
     private static readonly string[] DoorExcludeKeywords =
     [
         "魔纹",
         "宝箱",
+        "宝藏",
+        "秘宝",
+        "宝物",
         "召唤",
         "祭坛",
         "转盘",
+        "开关",
+        "转移",
         "离开",
         "出口",
         "退场",
@@ -97,6 +136,7 @@ public sealed unsafe class GameInteractionService
         "Chest",
         "Altar",
         "Invocation",
+        "Crux",
         "Exit",
     ];
 
@@ -328,6 +368,76 @@ public sealed unsafe class GameInteractionService
             _log.Error(ex, "SummonChocobo failed.");
             return false;
         }
+    }
+
+    public bool IsSelectIconStringOpen() => IsAddonOpen("SelectIconString");
+
+    public bool TrySelectIconStringByName(string exactItemName)
+    {
+        if (string.IsNullOrWhiteSpace(exactItemName))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!GenericHelpers.TryGetAddonByName<AddonSelectIconString>("SelectIconString", out var addon) ||
+                addon == null ||
+                !GenericHelpers.IsAddonReady(&addon->AtkUnitBase) ||
+                !addon->AtkUnitBase.IsVisible)
+            {
+                return false;
+            }
+
+            var targetName = exactItemName.Trim();
+            var popupMenu = &addon->PopupMenu.PopupMenu;
+            var entryCount = popupMenu->EntryCount;
+            if (entryCount <= 0 && popupMenu->List != null)
+            {
+                entryCount = popupMenu->List->ListLength;
+            }
+
+            if (entryCount <= 0)
+            {
+                return false;
+            }
+
+            var fallbackContainsIndex = -1;
+
+            for (var i = 0; i < entryCount; i++)
+            {
+                var entryText = ReadPopupMenuEntryText(popupMenu, i);
+                if (string.IsNullOrWhiteSpace(entryText))
+                {
+                    continue;
+                }
+
+                var trimmed = entryText.Trim();
+                if (string.Equals(trimmed, targetName, StringComparison.Ordinal))
+                {
+                    Callback.Fire(&addon->AtkUnitBase, true, i);
+                    return true;
+                }
+
+                if (fallbackContainsIndex < 0 &&
+                    trimmed.Contains(targetName, StringComparison.Ordinal))
+                {
+                    fallbackContainsIndex = i;
+                }
+            }
+
+            if (fallbackContainsIndex >= 0)
+            {
+                Callback.Fire(&addon->AtkUnitBase, true, fallbackContainsIndex);
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, $"TrySelectIconStringByName failed for '{exactItemName}'.");
+        }
+
+        return false;
     }
 
     public bool TryConfirmSelectYesno(params string[]? expectedSubstrings)
@@ -562,11 +672,11 @@ public sealed unsafe class GameInteractionService
 
     public IGameObject? FindFieldTreasureChest()
     {
-        var chests = FindAllLootChests();
+        var chests = FindAllLootChests(DungeonScanRadius);
         return chests.Count > 0 ? chests[0] : null;
     }
 
-    public IReadOnlyList<IGameObject> FindAllLootChests()
+    public IReadOnlyList<IGameObject> FindAllLootChests(float maxRange = DungeonScanRadius)
     {
         var playerPos = GetPlayerPosition();
         var candidates = new List<(IGameObject Obj, float Distance)>();
@@ -580,11 +690,17 @@ public sealed unsafe class GameInteractionService
                     continue;
                 }
 
+                var dist = Vector3.Distance(playerPos, obj.Position);
+                if (dist > maxRange)
+                {
+                    continue;
+                }
+
                 var isTreasure = obj.ObjectKind == ObjectKind.Treasure;
                 if (!isTreasure && obj.ObjectKind == ObjectKind.EventObj)
                 {
                     var name = obj.Name.TextValue;
-                    isTreasure = ContainsAnyKeyword(name, ChestKeywords);
+                    isTreasure = ContainsAnyKeyword(name, ChestKeywords) && !ContainsAnyKeyword(name, ExitKeywords);
                 }
 
                 if (!isTreasure)
@@ -592,7 +708,6 @@ public sealed unsafe class GameInteractionService
                     continue;
                 }
 
-                var dist = Vector3.Distance(playerPos, obj.Position);
                 candidates.Add((obj, dist));
             }
         }
@@ -605,7 +720,7 @@ public sealed unsafe class GameInteractionService
         return candidates.Select(static c => c.Obj).ToList();
     }
 
-    public IGameObject? FindTransferPortal()
+    public IGameObject? FindTransferPortal(float maxRange = DungeonScanRadius)
     {
         var playerPos = GetPlayerPosition();
         IGameObject? best = null;
@@ -626,13 +741,13 @@ public sealed unsafe class GameInteractionService
                     continue;
                 }
 
-                if (ContainsAnyKeyword(name, AltarKeywords))
+                if (ContainsAnyKeyword(name, FieldPortalExcludeKeywords) || ContainsAnyKeyword(name, ExitKeywords))
                 {
                     continue;
                 }
 
                 var dist = Vector3.Distance(playerPos, obj.Position);
-                if (dist < bestDist)
+                if (dist <= maxRange && dist < bestDist)
                 {
                     bestDist = dist;
                     best = obj;
@@ -647,7 +762,7 @@ public sealed unsafe class GameInteractionService
         return best;
     }
 
-    public IReadOnlyList<DungeonDoorCandidate> FindDungeonDoors()
+    public IReadOnlyList<DungeonDoorCandidate> FindDungeonDoors(float maxRange = DungeonScanRadius)
     {
         var rawDoors = new List<(IGameObject Obj, float Distance)>();
         var localPlayer = _objectTable.LocalPlayer;
@@ -663,6 +778,12 @@ public sealed unsafe class GameInteractionService
                     continue;
                 }
 
+                var dist = Vector3.Distance(playerPos, obj.Position);
+                if (dist > maxRange)
+                {
+                    continue;
+                }
+
                 var name = obj.Name.TextValue;
                 if (string.IsNullOrWhiteSpace(name))
                 {
@@ -674,7 +795,6 @@ public sealed unsafe class GameInteractionService
                     continue;
                 }
 
-                var dist = Vector3.Distance(playerPos, obj.Position);
                 rawDoors.Add((obj, dist));
             }
         }
@@ -774,7 +894,7 @@ public sealed unsafe class GameInteractionService
         };
     }
 
-    public IGameObject? FindDungeonSummoningAltar()
+    public IGameObject? FindDungeonSummoningAltar(float maxRange = DungeonScanRadius)
     {
         var playerPos = GetPlayerPosition();
         IGameObject? best = null;
@@ -790,13 +910,13 @@ public sealed unsafe class GameInteractionService
                 }
 
                 var name = obj.Name.TextValue;
-                if (!ContainsAnyKeyword(name, AltarKeywords))
+                if (!ContainsAnyKeyword(name, AltarKeywords) || ContainsAnyKeyword(name, ExitKeywords))
                 {
                     continue;
                 }
 
                 var dist = Vector3.Distance(playerPos, obj.Position);
-                if (dist < bestDist)
+                if (dist <= maxRange && dist < bestDist)
                 {
                     bestDist = dist;
                     best = obj;
@@ -809,6 +929,49 @@ public sealed unsafe class GameInteractionService
         }
 
         return best;
+    }
+
+    public string DescribeNearbyDungeonObjects(float maxRange = DungeonScanRadius)
+    {
+        var playerPos = GetPlayerPosition();
+        var items = new List<(string Label, float Distance)>();
+
+        try
+        {
+            foreach (var obj in _objectTable)
+            {
+                if (obj == null || !obj.IsValid())
+                {
+                    continue;
+                }
+
+                if (obj.ObjectKind is not (ObjectKind.Treasure or ObjectKind.EventObj))
+                {
+                    continue;
+                }
+
+                var dist = Vector3.Distance(playerPos, obj.Position);
+                if (dist > maxRange)
+                {
+                    continue;
+                }
+
+                var name = string.IsNullOrWhiteSpace(obj.Name.TextValue) ? "(无名)" : obj.Name.TextValue;
+                items.Add(($"{name}[{obj.ObjectKind},{(obj.IsTargetable ? "可交互" : "不可交互")},{dist:F1}m]", dist));
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "DescribeNearbyDungeonObjects failed.");
+        }
+
+        if (items.Count == 0)
+        {
+            return "无任何 Treasure/EventObj 对象";
+        }
+
+        items.Sort(static (a, b) => a.Distance.CompareTo(b.Distance));
+        return string.Join("；", items.Take(8).Select(static i => i.Label));
     }
 
     public IBattleChara? FindNearbyHostileEnemy(float maxRange = 50f)
@@ -887,6 +1050,41 @@ public sealed unsafe class GameInteractionService
     }
 
     private Vector3 GetPlayerPosition() => _objectTable.LocalPlayer?.Position ?? Vector3.Zero;
+
+    private static string ReadPopupMenuEntryText(PopupMenu* popupMenu, int index)
+    {
+        if (popupMenu == null || index < 0)
+        {
+            return string.Empty;
+        }
+
+        if (popupMenu->EntryNames != null && index < popupMenu->EntryCount)
+        {
+            var text = ReadCString(popupMenu->EntryNames[index]);
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                return text;
+            }
+        }
+
+        var list = popupMenu->List;
+        if (list != null && list->ItemRendererList != null && index < list->ListLength)
+        {
+            var renderer = list->ItemRendererList[index].AtkComponentListItemRenderer;
+            if (renderer != null && renderer->AtkComponentButton.ButtonTextNode != null)
+            {
+                return ReadCString(renderer->AtkComponentButton.ButtonTextNode->NodeText.StringPtr);
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static string ReadCString(byte* ptr) =>
+        ptr == null ? string.Empty : MemoryHelper.ReadSeStringNullTerminated((nint)ptr).TextValue;
+
+    private static string ReadCString(CStringPointer ptr) =>
+        ptr.Value == null ? string.Empty : MemoryHelper.ReadSeStringNullTerminated((nint)ptr.Value).TextValue;
 
     private static string ReadSelectYesnoPromptText(AddonSelectYesno* addon)
     {

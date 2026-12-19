@@ -639,6 +639,26 @@ public sealed class MainWindow : Window
         }
 
         ImGui.EndDisabled();
+
+        ImGui.Separator();
+
+        var actionDelayMs = _config.ActionDelayMs;
+        ImGui.SetNextItemWidth(240f);
+        if (ImGui.SliderInt("步骤动作延迟 (毫秒)", ref actionDelayMs, 0, 5000))
+        {
+            _config.ActionDelayMs = Math.Clamp(actionDelayMs, 0, 5000);
+            SaveConfig();
+        }
+
+        var jitterMs = _config.ActionDelayRandomJitterMs;
+        ImGui.SetNextItemWidth(240f);
+        if (ImGui.SliderInt("随机浮动延迟 (毫秒)", ref jitterMs, 0, 2000))
+        {
+            _config.ActionDelayRandomJitterMs = Math.Clamp(jitterMs, 0, 2000);
+            SaveConfig();
+        }
+
+        DrawColoredText(ColorGray, "防止各步骤瞬间秒触发，推荐 800ms + 300ms 随机浮动");
     }
 
     private void DrawNotificationSection()

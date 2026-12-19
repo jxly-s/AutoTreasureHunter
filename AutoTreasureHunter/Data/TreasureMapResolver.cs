@@ -187,6 +187,55 @@ public sealed class TreasureMapResolver
         return TryFindActiveKeyItemMap(out _, out _, out var rankId) ? rankId : 0;
     }
 
+    public uint GetAetheryteTerritoryId(uint aetheryteId)
+    {
+        if (aetheryteId == 0)
+        {
+            return 0;
+        }
+
+        try
+        {
+            var sheet = _dataManager.GetExcelSheet<Aetheryte>();
+            if (sheet != null && sheet.TryGetRow(aetheryteId, out var row) && row.Territory.RowId != 0)
+            {
+                return row.Territory.RowId;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"GetAetheryteTerritoryId failed for AetheryteId={aetheryteId}.");
+        }
+
+        return aetheryteId switch
+        {
+            TreasureMapData.LimsaLominsaAetheryteId => 129,
+            TreasureMapData.GridaniaAetheryteId => 132,
+            TreasureMapData.UldahAetheryteId => 130,
+            _ => 0,
+        };
+    }
+
+    public uint GetRestockDestinationTerritoryId(TreasureRestockDestination destination)
+    {
+        if (destination.TryGetAetheryteId(out var aetheryteId))
+        {
+            var resolved = GetAetheryteTerritoryId(aetheryteId);
+            if (resolved != 0)
+            {
+                return resolved;
+            }
+        }
+
+        return destination switch
+        {
+            TreasureRestockDestination.LimsaLominsa => 129,
+            TreasureRestockDestination.Gridania => 132,
+            TreasureRestockDestination.Uldah => 130,
+            _ => 0,
+        };
+    }
+
     public string GetZoneName(uint territoryId)
     {
         if (territoryId == 0)
