@@ -19,6 +19,8 @@ public sealed class Configuration : IPluginConfiguration
 
     public bool EnableMailRestock { get; set; } = true;
 
+    public TreasureRestockDestination MailRestockDestination { get; set; } = TreasureRestockDestination.LimsaLominsa;
+
     public uint MailAetheryteId { get; set; } = TreasureMapData.LimsaLominsaAetheryteId;
 
     public CombatPluginType CombatPlugin { get; set; } = CombatPluginType.RSR;
@@ -52,7 +54,24 @@ public sealed class Configuration : IPluginConfiguration
     public static Configuration Load(IDalamudPluginInterface pluginInterface)
     {
         ArgumentNullException.ThrowIfNull(pluginInterface);
-        return pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        var config = pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+
+        if (!Enum.IsDefined(config.SelectedMapTier))
+        {
+            config.SelectedMapTier = MapTier.G14;
+        }
+
+        if (!Enum.IsDefined(config.MailRestockDestination))
+        {
+            config.MailRestockDestination = config.MailAetheryteId switch
+            {
+                TreasureMapData.GridaniaAetheryteId => TreasureRestockDestination.Gridania,
+                TreasureMapData.UldahAetheryteId => TreasureRestockDestination.Uldah,
+                _ => TreasureRestockDestination.LimsaLominsa,
+            };
+        }
+
+        return config;
     }
 
     public void Save(IDalamudPluginInterface pluginInterface)

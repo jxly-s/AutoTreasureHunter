@@ -969,6 +969,14 @@ public sealed class HuntStateMachine : IDisposable
         var tierInfo = TreasureMapData.GetTierInfo(_config.SelectedMapTier);
         var mapItemId = tierInfo.ItemId;
 
+        if (mapItemId == 0)
+        {
+            StopAndAlert(
+                "未解析到宝图物品 ID",
+                $"当前客户端数据表中未找到 [{tierInfo.DisplayName}] 的物品数据，请在配置中切换其他宝图档位。");
+            return;
+        }
+
         // Tier 1: Main Bag
         if (_inventory.CountInMainBag(mapItemId) > 0)
         {
@@ -990,7 +998,7 @@ public sealed class HuntStateMachine : IDisposable
         {
             _mailTeleportDispatched = false;
             _mailPackStage = MailPackStage.ClaimForSaddlebag;
-            _stats.AddLog($"主背包与鞍囊均无 [{tierInfo.DisplayName}]，前往莫古力邮箱执行满载补货。");
+            _stats.AddLog($"主背包与鞍囊均无 [{tierInfo.DisplayName}]，前往 [{_config.MailRestockDestination.GetDisplayName()}] 找莫古力邮箱取藏宝图。");
             TransitionTo(HuntState.RestockMailTeleport);
             return;
         }
@@ -1045,31 +1053,68 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        var mailAetheryteId = _config.MailAetheryteId != 0
-            ? _config.MailAetheryteId
-            : TreasureMapData.LimsaLominsaAetheryteId;
+        var destination = _config.MailRestockDestination;
+        var hasTargetAetheryte = destination.TryGetAetheryteId(out var targetAetheryteId);
 
-        var expectedTerritory = GetAetheryteTerritoryId(mailAetheryteId);
-        if (_mailTeleportDispatched && expectedTerritory != 0 && _clientState.TerritoryType == expectedTerritory)
+        if (_mailTeleportDispatched)
         {
-            if (nearbyMoogle != null)
+            if (hasTargetAetheryte)
             {
-                TransitionTo(HuntState.RestockMailNavToMoogle);
-                return;
-            }
+                var expectedTerritory = GetAetheryteTerritoryId(targetAetheryteId);
+                if (expectedTerritory != 0 && _clientState.TerritoryType == expectedTerritory)
+                {
+                    if (nearbyMoogle != null)
+                    {
+                        TransitionTo(HuntState.RestockMailNavToMoogle);
+                        return;
+                    }
 
-            // Give ObjectTable a brief moment after zone load to populate the Delivery Moogle.
-            if ((DateTime.UtcNow - _lastActionAttemptUtc).TotalSeconds < 4.0)
+                    // Give ObjectTable a brief moment after zone load to populate the Delivery Moogle.
+                    if ((DateTime.UtcNow - _lastActionAttemptUtc).TotalSeconds < 4.0)
+                    {
+                        return;
+                    }
+                }
+            }
+            else
             {
-                return;
+                // Housing destination (/li home or /li fc): allow Lifestream startup window, then scan for yard Moogle.
+                if ((DateTime.UtcNow - _lastActionAttemptUtc).TotalSeconds < 4.0)
+                {
+                    return;
+                }
+
+                if (nearbyMoogle != null)
+                {
+                    TransitionTo(HuntState.RestockMailNavToMoogle);
+                    return;
+                }
             }
         }
 
-        if (CanAttemptAction(5.0))
+        if (CanAttemptAction(6.0))
         {
-            _stats.AddLog($"传送前往取信大水晶 (Aetheryte #{mailAetheryteId})...");
-            _lifestream.TeleportToAetheryte(mailAetheryteId);
-            _mailTeleportDispatched = true;
+            _stats.AddLog($"传送前往取藏宝图目的地：{destination.GetDisplayName()}...");
+            var dispatched = destination switch
+            {
+                TreasureRestockDestination.PersonalHouse =>
+                    _lifestream.GoToDestination(FallbackDestination.PersonalHouse, TreasureMapData.LimsaLominsaAetheryteId),
+                TreasureRestockDestination.FreeCompanyHouse =>
+                    _lifestream.GoToDestination(FallbackDestination.FreeCompanyHouse, TreasureMapData.LimsaLominsaAetheryteId),
+                TreasureRestockDestination.LimsaLominsa =>
+                    _lifestream.TeleportToAetheryte(TreasureMapData.LimsaLominsaAetheryteId),
+                TreasureRestockDestination.Gridania =>
+                    _lifestream.TeleportToAetheryte(TreasureMapData.GridaniaAetheryteId),
+                TreasureRestockDestination.Uldah =>
+                    _lifestream.TeleportToAetheryte(TreasureMapData.UldahAetheryteId),
+                _ =>
+                    _lifestream.TeleportToAetheryte(TreasureMapData.LimsaLominsaAetheryteId),
+            };
+
+            if (dispatched)
+            {
+                _mailTeleportDispatched = true;
+            }
         }
     }
 
@@ -1840,6 +1885,15 @@ public sealed class HuntStateMachine : IDisposable
             }
 
             TransitionTo(HuntState.FieldEnterPortal);
+            return;
+        }
+
+        var tierInfo = TreasureMapData.GetTierInfo(_config.SelectedMapTier);
+        if (tierInfo.PortalDungeonType == PortalDungeonType.None)
+        {
+            _stats.AddLog($"[{tierInfo.DisplayName}] 无宝物库魔纹机制，直接进入下一轮挖宝循环。");
+            _fieldTeleportCompleted = false;
+            TransitionTo(HuntState.PreCheckBagAndDurability);
             return;
         }
 

@@ -45,7 +45,6 @@ public sealed class Plugin : IDalamudPlugin
 
     public WindowSystem WindowSystem { get; }
     public MainWindow MainWindow { get; }
-    public ConfigWindow ConfigWindow { get; }
 
     public Plugin(
         IDalamudPluginInterface pluginInterface,
@@ -75,6 +74,7 @@ public sealed class Plugin : IDalamudPlugin
         Log = log;
 
         ECommonsMain.Init(pluginInterface, this, Module.DalamudReflector);
+        TreasureMapData.InitializeFromLumina(dataManager);
 
         Configuration = Configuration.Load(pluginInterface);
 
@@ -112,10 +112,16 @@ public sealed class Plugin : IDalamudPlugin
             Watchdog);
 
         WindowSystem = new WindowSystem(PluginName);
-        ConfigWindow = new ConfigWindow(pluginInterface, Configuration, dataManager, Gearset, Notification);
-        MainWindow = new MainWindow(Configuration, StateMachine, DependencyChecker, Stats, OpenConfigUi);
+        MainWindow = new MainWindow(
+            pluginInterface,
+            Configuration,
+            dataManager,
+            StateMachine,
+            DependencyChecker,
+            Gearset,
+            Notification,
+            Stats);
         WindowSystem.AddWindow(MainWindow);
-        WindowSystem.AddWindow(ConfigWindow);
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
@@ -225,7 +231,8 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OpenConfigUi()
     {
-        ConfigWindow.IsOpen = true;
+        MainWindow.IsOpen = true;
+        MainWindow.SelectConfigTab();
     }
 
     private void OpenMainUi()
@@ -243,7 +250,7 @@ public sealed class Plugin : IDalamudPlugin
                 case "config":
                 case "cfg":
                 case "settings":
-                    ConfigWindow.Toggle();
+                    OpenConfigUi();
                     break;
                 case "start":
                     MainWindow.IsOpen = true;
