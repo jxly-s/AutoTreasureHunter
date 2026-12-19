@@ -1,0 +1,11 @@
+bin/
+obj/
+.vs/
+.vscode/
+.mcp-trash/
+dist/
+*.user
+*.suo
+*.log
+*.nupkg
+*.snupkg
