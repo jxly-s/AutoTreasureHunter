@@ -217,6 +217,51 @@ public sealed unsafe class GameInteractionService
         "home point",
     ];
 
+    private static readonly string[] SaddlebagStorePrimaryKeywords =
+    [
+        "放入陆行鸟鞍囊",
+        "存入陆行鸟鞍囊",
+        "Store in Saddlebag",
+        "Add to Saddlebag",
+    ];
+
+    private static readonly string[] SaddlebagStoreFallbackKeywords =
+    [
+        "陆行鸟鞍囊",
+        "Saddlebag",
+    ];
+
+    private static readonly string[] SaddlebagRetrievePrimaryKeywords =
+    [
+        "放回背包",
+        "取出",
+        "移至物品栏",
+        "放入背包",
+        "Place in Inventory",
+        "Return to Inventory",
+        "Retrieve",
+    ];
+
+    private static readonly string[] SaddlebagRetrieveFallbackKeywords =
+    [
+        "Inventory",
+    ];
+
+    private static readonly string[] ContextMenuExcludeKeywords =
+    [
+        "舍弃",
+        "丢弃",
+        "整理",
+        "染色",
+        "投影",
+        "降低品质",
+        "Discard",
+        "Sort",
+        "Dye",
+        "Glamour",
+        "Lower Quality",
+    ];
+
     private readonly IObjectTable _objectTable;
     private readonly ITargetManager _targetManager;
     private readonly ICondition _condition;
@@ -1215,6 +1260,7 @@ public sealed unsafe class GameInteractionService
         var closed = false;
         try
         {
+            closed |= TryCloseAddonByName("ContextMenu");
             closed |= TryCloseAddonByName("InventoryBuddy2");
             closed |= TryCloseAddonByName("InventoryBuddy");
         }
@@ -1224,6 +1270,212 @@ public sealed unsafe class GameInteractionService
         }
 
         return closed;
+    }
+
+    public bool IsContextMenuOpen() => IsAddonVisibleAndReady("ContextMenu");
+
+    public bool CloseContextMenu() => TryCloseAddonByName("ContextMenu");
+
+    public bool TryMoveItemBetweenBagAndSaddlebagViaContext(
+        InventoryType srcContainer,
+        ushort srcSlot,
+        bool toSaddlebag,
+        out bool menuClicked,
+        out string diag)
+    {
+        menuClicked = false;
+        diag = string.Empty;
+
+        try
+        {
+            // 1. If ContextMenu is open and ready, scan entries via PopupMenu (with UldManager/AtkValues fallback) and fire callback.
+            if (GenericHelpers.TryGetAddonByName<AddonContextMenu>("ContextMenu", out var ctx) &&
+                ctx != null &&
+                ctx->AtkUnitBase.IsVisible &&
+                GenericHelpers.IsAddonReady(&ctx->AtkUnitBase))
+            {
+                var entries = ReadContextMenuEntries(ctx);
+                if (entries.Count == 0 || entries.All(static e => string.IsNullOrWhiteSpace(e)))
+                {
+                    diag = "ContextMenu 已打开但菜单项文本尚未填充";
+                    return false;
+                }
+
+                var primaryKeywords = toSaddlebag ? SaddlebagStorePrimaryKeywords : SaddlebagRetrievePrimaryKeywords;
+                var fallbackKeywords = toSaddlebag ? SaddlebagStoreFallbackKeywords : SaddlebagRetrieveFallbackKeywords;
+
+                var matchedIndex = -1;
+                for (var i = 0; i < entries.Count; i++)
+                {
+                    var text = entries[i];
+                    if (string.IsNullOrWhiteSpace(text) || ContainsAnyKeyword(text, ContextMenuExcludeKeywords))
+                    {
+                        continue;
+                    }
+
+                    if (ContainsAnyKeyword(text, primaryKeywords))
+                    {
+                        matchedIndex = i;
+                        break;
+                    }
+                }
+
+                if (matchedIndex < 0)
+                {
+                    for (var i = 0; i < entries.Count; i++)
+                    {
+                        var text = entries[i];
+                        if (string.IsNullOrWhiteSpace(text) || ContainsAnyKeyword(text, ContextMenuExcludeKeywords))
+                        {
+                            continue;
+                        }
+
+                        if (ContainsAnyKeyword(text, fallbackKeywords))
+                        {
+                            matchedIndex = i;
+                            break;
+                        }
+                    }
+                }
+
+                var formattedEntries = string.Join(" | ", entries.Select(static (t, idx) => $"#{idx}:{t}"));
+                if (matchedIndex >= 0)
+                {
+                    var matchedText = entries[matchedIndex];
+                    Callback.Fire(&ctx->AtkUnitBase, true, 0, matchedIndex, 0u, 0, 0);
+                    menuClicked = true;
+                    diag = $"已点击右键菜单 #{matchedIndex} [{matchedText}] (container={srcContainer}, slot={srcSlot})";
+                    _log.Information($"[SaddlebagContext] {diag}; entries=[{formattedEntries}]");
+                    return true;
+                }
+
+                diag = $"右键菜单未匹配到{(toSaddlebag ? "放入陆行鸟鞍囊" : "放回背包")}项 (container={srcContainer}, slot={srcSlot}, entries=[{formattedEntries}])";
+                _log.Warning($"[SaddlebagContext] {diag}");
+                ctx->AtkUnitBase.Close(true);
+                return false;
+            }
+
+            // If ContextMenu is visible but still finishing transition/readiness, wait until next tick.
+            if (IsAddonOpen("ContextMenu"))
+            {
+                diag = "ContextMenu 正在加载中";
+                return true;
+            }
+
+            // 2. ContextMenu is not open -> open it for the target slot via official AgentInventoryContext.
+            var agent = AgentInventoryContext.Instance();
+            if (agent == null)
+            {
+                diag = "AgentInventoryContext.Instance() 为空";
+                return false;
+            }
+
+            var addonId = ResolveInventoryContextAddonId(srcContainer);
+            agent->OpenForItemSlot(srcContainer, srcSlot, 0, addonId);
+            diag = $"已打开槽位右键菜单 (container={srcContainer}, slot={srcSlot}, addonId={addonId})";
+            _log.Debug($"[SaddlebagContext] {diag}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, $"TryMoveItemBetweenBagAndSaddlebagViaContext failed (container={srcContainer}, slot={srcSlot}, toSaddlebag={toSaddlebag}).");
+            diag = $"右键菜单异常: {ex.Message}";
+            TryCloseAddonByName("ContextMenu");
+            return false;
+        }
+    }
+
+    private static ushort ResolveInventoryContextAddonId(InventoryType srcContainer)
+    {
+        ReadOnlySpan<string> addonPriority = srcContainer is InventoryType.SaddleBag2 or InventoryType.PremiumSaddleBag2
+            ? ["InventoryBuddy2", "InventoryBuddy", "InventoryLarge", "InventoryExpansion", "Inventory"]
+            : ["InventoryBuddy", "InventoryBuddy2", "InventoryLarge", "InventoryExpansion", "Inventory"];
+
+        foreach (var addonName in addonPriority)
+        {
+            try
+            {
+                if (GenericHelpers.TryGetAddonByName<AtkUnitBase>(addonName, out var addon) &&
+                    addon != null &&
+                    addon->IsVisible &&
+                    GenericHelpers.IsAddonReady(addon) &&
+                    addon->Id != 0)
+                {
+                    return addon->Id;
+                }
+            }
+            catch
+            {
+                // Continue probing fallback addons.
+            }
+        }
+
+        return 0;
+    }
+
+    private static List<string> ReadContextMenuEntries(AddonContextMenu* ctx)
+    {
+        var entries = new List<string>();
+        if (ctx == null)
+        {
+            return entries;
+        }
+
+        var unitBase = &ctx->AtkUnitBase;
+        if (unitBase->UldManager.NodeList != null)
+        {
+            var nodeCount = unitBase->UldManager.NodeListCount;
+            for (var n = 0; n < nodeCount; n++)
+            {
+                var node = unitBase->UldManager.NodeList[n];
+                if (node == null || !node->IsVisible() || (int)node->Type < 1000)
+                {
+                    continue;
+                }
+
+                var compNode = (AtkComponentNode*)node;
+                if (compNode->Component == null || compNode->Component->GetComponentType() != ComponentType.List)
+                {
+                    continue;
+                }
+
+                var list = (AtkComponentList*)compNode->Component;
+                if (list->ListLength <= 0 || list->ItemRendererList == null)
+                {
+                    continue;
+                }
+
+                var cap = Math.Min(list->ListLength, 32);
+                for (var i = 0; i < cap; i++)
+                {
+                    var text = string.Empty;
+                    var renderer = list->ItemRendererList[i].AtkComponentListItemRenderer;
+                    if (renderer != null)
+                    {
+                        if (renderer->AtkComponentButton.ButtonTextNode != null)
+                        {
+                            text = ReadCString(renderer->AtkComponentButton.ButtonTextNode->NodeText.StringPtr).Trim();
+                        }
+
+                        if (string.IsNullOrWhiteSpace(text))
+                        {
+                            text = ExtractAllTextFromComponent(&renderer->AtkComponentButton.AtkComponentBase, maxDepth: 3).Trim();
+                        }
+                    }
+
+                    entries.Add(text);
+                }
+
+                if (entries.Any(static s => !string.IsNullOrWhiteSpace(s)))
+                {
+                    return entries;
+                }
+
+                entries.Clear();
+            }
+        }
+
+        return entries;
     }
 
     private bool TryOpenSaddlebagViaMainCommand()

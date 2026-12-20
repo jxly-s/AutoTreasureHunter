@@ -16,6 +16,8 @@ public sealed class VnavmeshIpc
     private readonly ICallGateSubscriber<bool> _navIsReady;
     private readonly ICallGateSubscriber<float> _navBuildProgress;
     private readonly ICallGateSubscriber<Vector3, bool, bool> _pathfindAndMoveTo;
+    private readonly ICallGateSubscriber<bool> _pathfindInProgress;
+    private readonly ICallGateSubscriber<List<Vector3>, bool, object> _pathMoveTo;
     private readonly ICallGateSubscriber<bool> _pathIsRunning;
     private readonly ICallGateSubscriber<object> _pathStop;
     private readonly ICallGateSubscriber<Vector3, bool, float, Vector3?> _pointOnFloor;
@@ -36,6 +38,8 @@ public sealed class VnavmeshIpc
         _navIsReady = _pluginInterface.GetIpcSubscriber<bool>("vnavmesh.Nav.IsReady");
         _navBuildProgress = _pluginInterface.GetIpcSubscriber<float>("vnavmesh.Nav.BuildProgress");
         _pathfindAndMoveTo = _pluginInterface.GetIpcSubscriber<Vector3, bool, bool>("vnavmesh.SimpleMove.PathfindAndMoveTo");
+        _pathfindInProgress = _pluginInterface.GetIpcSubscriber<bool>("vnavmesh.SimpleMove.PathfindInProgress");
+        _pathMoveTo = _pluginInterface.GetIpcSubscriber<List<Vector3>, bool, object>("vnavmesh.Path.MoveTo");
         _pathIsRunning = _pluginInterface.GetIpcSubscriber<bool>("vnavmesh.Path.IsRunning");
         _pathStop = _pluginInterface.GetIpcSubscriber<object>("vnavmesh.Path.Stop");
         _pointOnFloor = _pluginInterface.GetIpcSubscriber<Vector3, bool, float, Vector3?>("vnavmesh.Query.Mesh.PointOnFloor");
@@ -118,6 +122,44 @@ public sealed class VnavmeshIpc
         }
     }
 
+    public bool MoveDirect(Vector3 dest, bool fly)
+    {
+        try
+        {
+            if (!IsPluginLoaded())
+            {
+                _log.Warning("Cannot call MoveDirect: vnavmesh is not loaded.");
+                return false;
+            }
+
+            _pathMoveTo.InvokeAction(new List<Vector3> { dest }, fly);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log.Warning(ex, $"vnavmesh.Path.MoveTo direct move failed for dest={dest}, fly={fly}.");
+            return false;
+        }
+    }
+
+    public bool IsPathfinding()
+    {
+        try
+        {
+            if (!IsPluginLoaded())
+            {
+                return false;
+            }
+
+            return _pathfindInProgress.InvokeFunc();
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "vnavmesh.SimpleMove.PathfindInProgress IPC call failed.");
+            return false;
+        }
+    }
+
     public bool IsRunning()
     {
         try
@@ -136,11 +178,13 @@ public sealed class VnavmeshIpc
         }
     }
 
+    public bool IsMovingOrPathfinding() => IsRunning() || IsPathfinding();
+
     public void Stop()
     {
         try
         {
-            if (!IsPluginLoaded() || !IsRunning())
+            if (!IsPluginLoaded() || (!IsRunning() && !IsPathfinding()))
             {
                 return;
             }

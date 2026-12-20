@@ -124,8 +124,19 @@ public sealed class HuntStateMachine : IDisposable
     // Saddlebag window & item sync transient tracking
     private DateTime _saddlebagWindowOpenedUtc = DateTime.MinValue;
     private DateTime _saddlebagOperationStartedUtc = DateTime.MinValue;
+    private DateTime _saddlebagMenuClickedUtc = DateTime.MinValue;
+    private DateTime _saddlebagSyncConfirmedUtc = DateTime.MinValue;
     private int _saddlebagOpenAttempts;
+    private int _saddlebagContextMismatchCount;
+    private int _saddlebagWithdrawFailCount;
     private bool _saddlebagMoveDispatched;
+    private string _lastSaddlebagContextDiag = string.Empty;
+
+    // Safe approach progress / stall fallback tracking
+    private ulong _approachTargetObjectId;
+    private Vector3 _approachLastCheckPlayerPos;
+    private DateTime _approachLastMoveCheckUtc = DateTime.MinValue;
+    private int _approachStallCount;
 
     // Field hunt transient tracking
     private bool _fieldTeleportCompleted;
@@ -628,6 +639,8 @@ public sealed class HuntStateMachine : IDisposable
         ResetMarketSearchTracking();
         ResetMarketResultTracking();
         ResetSaddlebagTracking();
+        _saddlebagWithdrawFailCount = 0;
+        ResetApproachTracking();
         _fieldTeleportCompleted = false;
         _chocoboSummonAttempts = 0;
         _portalRecordedForCurrentMap = false;
@@ -694,6 +707,7 @@ public sealed class HuntStateMachine : IDisposable
                 _currentState is HuntState.RestockSaddlebagMove or HuntState.RestockSaddlebagWaitSync &&
                 nextState is HuntState.RestockSaddlebagMove or HuntState.RestockSaddlebagWaitSync;
             ResetSaddlebagTracking(preserveOpenWindowTimestamp: keepSaddlebagWindowTimestamp);
+            ResetApproachTracking();
         }
 
         _currentState = nextState;
@@ -881,10 +895,12 @@ public sealed class HuntStateMachine : IDisposable
 
         if (action == WatchdogAction.PauseAndNotify)
         {
+            _interaction.CloseContextMenu();
             _interaction.CloseMailAddons();
             _interaction.CloseMarketAddons();
             _interaction.CloseSaddlebagWindow();
             ResetSaddlebagTracking();
+            ResetApproachTracking();
             PauseAndAlert(
                 "卡死看门狗暂停告警",
                 $"状态 [{_currentState.GetDisplayName()}] 连续 {WatchdogService.MaxRescueAttempts} 次超时自救未恢复，已自动暂停。");
@@ -1221,6 +1237,12 @@ public sealed class HuntStateMachine : IDisposable
         var mapItemId = TreasureMapData.GetTierInfo(_config.SelectedMapTier).ItemId;
         if (_inventory.CountInMainBag(mapItemId) > 0)
         {
+            if (_interaction.IsSaddlebagWindowOpen())
+            {
+                TransitionTo(HuntState.RestockSaddlebagWaitSync, applyActionDelay: false);
+                return;
+            }
+
             _interaction.CloseSaddlebagWindow();
             TransitionTo(HuntState.DecipherMap);
             return;
@@ -1248,11 +1270,37 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (_condition[ConditionFlag.InCombat] ||
-            _condition[ConditionFlag.OccupiedInEvent] ||
-            _condition[ConditionFlag.Occupied33] ||
-            IsCasting())
+        if (!_interaction.IsContextMenuOpen() &&
+            (_condition[ConditionFlag.InCombat] ||
+             _condition[ConditionFlag.OccupiedInEvent] ||
+             _condition[ConditionFlag.Occupied33] ||
+             IsCasting()))
         {
+            return;
+        }
+
+        if (_saddlebagOperationStartedUtc == DateTime.MinValue)
+        {
+            _saddlebagOperationStartedUtc = DateTime.UtcNow;
+        }
+
+        if ((DateTime.UtcNow - _saddlebagOperationStartedUtc).TotalSeconds > 10.0 ||
+            _saddlebagContextMismatchCount >= 3)
+        {
+            _interaction.CloseContextMenu();
+            _interaction.CloseSaddlebagWindow();
+            _saddlebagWithdrawFailCount++;
+            var diagInfo = string.IsNullOrWhiteSpace(_lastSaddlebagContextDiag) ? "无附加诊断" : _lastSaddlebagContextDiag;
+            if (_saddlebagWithdrawFailCount >= 3)
+            {
+                PauseAndAlert(
+                    "陆行鸟鞍囊取图失败",
+                    $"连续 3 次通过右键菜单从陆行鸟鞍囊取出宝图均未完成同步（{diagInfo}），已暂停以便检查。");
+                return;
+            }
+
+            _stats.AddLog($"陆行鸟鞍囊右键取图操作超时/未匹配（第 {_saddlebagWithdrawFailCount}/3 次，{diagInfo}），重新打开鞍囊重试...");
+            ResetSaddlebagTracking();
             return;
         }
 
@@ -1285,14 +1333,52 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_inventory.CountInSaddlebag(mapItemId) <= 0)
         {
+            _interaction.CloseContextMenu();
             _interaction.CloseSaddlebagWindow();
             TransitionTo(HuntState.RestockCheck);
             return;
         }
 
-        if (CanAttemptAction(1.0) && _inventory.TryMoveFromSaddlebagToMainBag(mapItemId))
+        if (_inventory.FindFirstEmptyMainBagSlot() == null)
         {
-            TransitionTo(HuntState.RestockSaddlebagWaitSync);
+            _interaction.CloseContextMenu();
+            _interaction.CloseSaddlebagWindow();
+            PauseAndAlert(
+                "背包已满 (0格)",
+                "从陆行鸟鞍囊取出宝图时检测到主背包剩余空格为 0，请清理背包后点击【继续】。");
+            return;
+        }
+
+        var srcSlot = _inventory.FindItemSlot(InventoryService.SaddlebagContainers, mapItemId);
+        if (srcSlot == null)
+        {
+            _interaction.CloseContextMenu();
+            _interaction.CloseSaddlebagWindow();
+            TransitionTo(HuntState.RestockCheck);
+            return;
+        }
+
+        var contextOpen = _interaction.IsContextMenuOpen();
+        if (CanAttemptAction(contextOpen ? 0.35 : 0.9))
+        {
+            var ok = _interaction.TryMoveItemBetweenBagAndSaddlebagViaContext(
+                srcSlot.Value.Container,
+                srcSlot.Value.Slot,
+                toSaddlebag: false,
+                out var menuClicked,
+                out var diag);
+            _lastSaddlebagContextDiag = diag;
+
+            if (menuClicked)
+            {
+                _saddlebagMoveDispatched = true;
+                _saddlebagMenuClickedUtc = DateTime.UtcNow;
+                TransitionTo(HuntState.RestockSaddlebagWaitSync, applyActionDelay: false);
+            }
+            else if (!ok)
+            {
+                _saddlebagContextMismatchCount++;
+            }
         }
     }
 
@@ -1301,24 +1387,41 @@ public sealed class HuntStateMachine : IDisposable
         var mapItemId = TreasureMapData.GetTierInfo(_config.SelectedMapTier).ItemId;
         if (_inventory.CountInMainBag(mapItemId) > 0)
         {
-            if (_interaction.IsSaddlebagWindowOpen() && (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds < 4.0)
+            _saddlebagWithdrawFailCount = 0;
+            if (_saddlebagSyncConfirmedUtc == DateTime.MinValue)
             {
-                if (CanAttemptAction(0.5))
-                {
-                    _interaction.CloseSaddlebagWindow();
-                }
+                _saddlebagSyncConfirmedUtc = DateTime.UtcNow;
+                _interaction.CloseContextMenu();
+                _watchdog.RecordRescueSuccess();
+            }
 
+            if ((DateTime.UtcNow - _saddlebagSyncConfirmedUtc).TotalSeconds < 0.6)
+            {
                 return;
             }
 
+            _interaction.CloseContextMenu();
             _interaction.CloseSaddlebagWindow();
-            _stats.AddLog("陆行鸟鞍囊宝图已进入主背包，已关闭鞍囊并开始解读。");
+            _stats.AddLog("陆行鸟鞍囊宝图已通过右键菜单取回主背包并确认同步，已关闭鞍囊并开始解读。");
             TransitionTo(HuntState.DecipherMap);
             return;
         }
 
-        if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 2.5)
+        if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 4.0)
         {
+            _interaction.CloseContextMenu();
+            _saddlebagWithdrawFailCount++;
+            var diagInfo = string.IsNullOrWhiteSpace(_lastSaddlebagContextDiag) ? "无附加诊断" : _lastSaddlebagContextDiag;
+            if (_saddlebagWithdrawFailCount >= 3)
+            {
+                _interaction.CloseSaddlebagWindow();
+                PauseAndAlert(
+                    "鞍囊取图超时未同步",
+                    $"连续 3 次通过右键菜单从陆行鸟鞍囊取出宝图后均未收到服务端同步确认（{diagInfo}），已暂停以便检查。");
+                return;
+            }
+
+            _stats.AddLog($"等待陆行鸟鞍囊取图服务端同步超时 (4s，第 {_saddlebagWithdrawFailCount}/3 次，{diagInfo})，重试右键取出...");
             TransitionTo(HuntState.RestockSaddlebagMove, resetWatchdogCounter: false);
         }
     }
@@ -1407,7 +1510,7 @@ public sealed class HuntStateMachine : IDisposable
             if (CityMoogleAnchors.TryGetValue(_clientState.TerritoryType, out var anchor) &&
                 Vector3.Distance(GetPlayerPosition(), anchor) > 8.0f)
             {
-                if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 3.0)
+                if (ShouldIssueGroundMove(1.5, 3.5))
                 {
                     var dest = _vnavmesh.PointOnFloor(anchor, false, 6f) ?? anchor;
                     _vnavmesh.MoveTo(dest, fly: false);
@@ -1446,7 +1549,7 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 3.0)
+        if (ShouldIssueGroundMove(1.5, 3.5))
         {
             var dest = _vnavmesh.PointOnFloor(moogle.Position, false, 3.5f) ?? moogle.Position;
             _vnavmesh.MoveTo(dest, fly: false);
@@ -1575,10 +1678,23 @@ public sealed class HuntStateMachine : IDisposable
             {
                 if (_inventory.CountInSaddlebag(mapItemId) > 0 && _inventory.CountInMainBag(mapItemId) == 0)
                 {
+                    if (_saddlebagSyncConfirmedUtc == DateTime.MinValue)
+                    {
+                        _saddlebagSyncConfirmedUtc = DateTime.UtcNow;
+                        _interaction.CloseContextMenu();
+                        _watchdog.RecordRescueSuccess();
+                    }
+
+                    if ((DateTime.UtcNow - _saddlebagSyncConfirmedUtc).TotalSeconds < 0.6)
+                    {
+                        return;
+                    }
+
+                    _interaction.CloseContextMenu();
                     _interaction.CloseSaddlebagWindow();
                     if (_saddlebagMoveDispatched)
                     {
-                        _stats.AddLog($"邮箱满载打包 [1/3]：已将 1 张 [{tierInfo.DisplayName}] 存入陆行鸟鞍囊。");
+                        _stats.AddLog($"邮箱满载打包 [1/3]：已通过右键菜单将 1 张 [{tierInfo.DisplayName}] 存入陆行鸟鞍囊并确认同步。");
                     }
 
                     ScheduleActionDelay();
@@ -1607,10 +1723,11 @@ public sealed class HuntStateMachine : IDisposable
                     return;
                 }
 
-                if (_condition[ConditionFlag.InCombat] ||
-                    _condition[ConditionFlag.OccupiedInEvent] ||
-                    _condition[ConditionFlag.Occupied33] ||
-                    IsCasting())
+                if (!_interaction.IsContextMenuOpen() &&
+                    (_condition[ConditionFlag.InCombat] ||
+                     _condition[ConditionFlag.OccupiedInEvent] ||
+                     _condition[ConditionFlag.Occupied33] ||
+                     IsCasting()))
                 {
                     return;
                 }
@@ -1667,7 +1784,7 @@ public sealed class HuntStateMachine : IDisposable
 
                     if (Vector3.Distance(GetPlayerPosition(), moogle.Position) > 4.0f)
                     {
-                        if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+                        if (ShouldIssueGroundMove(1.5, 3.0))
                         {
                             var dest = _vnavmesh.PointOnFloor(moogle.Position, false, 3.5f) ?? moogle.Position;
                             _vnavmesh.MoveTo(dest, fly: false);
@@ -1939,7 +2056,7 @@ public sealed class HuntStateMachine : IDisposable
             if (CityMarketBoardAnchors.TryGetValue(_clientState.TerritoryType, out var anchor) &&
                 Vector3.Distance(GetPlayerPosition(), anchor) > 8.0f)
             {
-                if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 3.0)
+                if (ShouldIssueGroundMove(1.5, 3.5))
                 {
                     var dest = _vnavmesh.PointOnFloor(anchor, false, 6f) ?? anchor;
                     _vnavmesh.MoveTo(dest, fly: false);
@@ -1978,7 +2095,7 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 3.0)
+        if (ShouldIssueGroundMove(1.5, 3.5))
         {
             var dest = _vnavmesh.PointOnFloor(board.Position, false, 3.5f) ?? board.Position;
             _vnavmesh.MoveTo(dest, fly: false);
@@ -2082,10 +2199,23 @@ public sealed class HuntStateMachine : IDisposable
             {
                 if (_inventory.CountInSaddlebag(mapItemId) > 0 && _inventory.CountInMainBag(mapItemId) == 0)
                 {
+                    if (_saddlebagSyncConfirmedUtc == DateTime.MinValue)
+                    {
+                        _saddlebagSyncConfirmedUtc = DateTime.UtcNow;
+                        _interaction.CloseContextMenu();
+                        _watchdog.RecordRescueSuccess();
+                    }
+
+                    if ((DateTime.UtcNow - _saddlebagSyncConfirmedUtc).TotalSeconds < 0.6)
+                    {
+                        return;
+                    }
+
+                    _interaction.CloseContextMenu();
                     _interaction.CloseSaddlebagWindow();
                     if (_saddlebagMoveDispatched)
                     {
-                        _stats.AddLog($"市场满载买图 [1/3]：已购买并将 1 张 [{tierInfo.DisplayName}] 放入陆行鸟鞍囊。");
+                        _stats.AddLog($"市场满载买图 [1/3]：已购买并通过右键菜单将 1 张 [{tierInfo.DisplayName}] 放入陆行鸟鞍囊（已确认服务端同步）。");
                     }
 
                     ScheduleActionDelay();
@@ -2114,10 +2244,11 @@ public sealed class HuntStateMachine : IDisposable
                     return;
                 }
 
-                if (_condition[ConditionFlag.InCombat] ||
-                    _condition[ConditionFlag.OccupiedInEvent] ||
-                    _condition[ConditionFlag.Occupied33] ||
-                    IsCasting())
+                if (!_interaction.IsContextMenuOpen() &&
+                    (_condition[ConditionFlag.InCombat] ||
+                     _condition[ConditionFlag.OccupiedInEvent] ||
+                     _condition[ConditionFlag.Occupied33] ||
+                     IsCasting()))
                 {
                     return;
                 }
@@ -2259,7 +2390,7 @@ public sealed class HuntStateMachine : IDisposable
 
                 if (Vector3.Distance(GetPlayerPosition(), board.Position) > 3.8f)
                 {
-                    if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+                    if (ShouldIssueGroundMove(1.5, 3.0))
                     {
                         var dest = _vnavmesh.PointOnFloor(board.Position, false, 3.5f) ?? board.Position;
                         _vnavmesh.MoveTo(dest, fly: false);
@@ -2541,8 +2672,16 @@ public sealed class HuntStateMachine : IDisposable
             _saddlebagWindowOpenedUtc = DateTime.MinValue;
         }
 
+        if (!preserveOpenWindowTimestamp)
+        {
+            _lastSaddlebagContextDiag = string.Empty;
+        }
+
         _saddlebagOperationStartedUtc = DateTime.MinValue;
+        _saddlebagMenuClickedUtc = DateTime.MinValue;
+        _saddlebagSyncConfirmedUtc = DateTime.MinValue;
         _saddlebagOpenAttempts = 0;
+        _saddlebagContextMismatchCount = 0;
         _saddlebagMoveDispatched = false;
     }
 
@@ -2555,10 +2694,15 @@ public sealed class HuntStateMachine : IDisposable
             _saddlebagOperationStartedUtc = DateTime.UtcNow;
         }
 
-        if ((DateTime.UtcNow - _saddlebagOperationStartedUtc).TotalSeconds > 8.0)
+        if ((DateTime.UtcNow - _saddlebagOperationStartedUtc).TotalSeconds > 10.0 ||
+            _saddlebagContextMismatchCount >= 3)
         {
+            _interaction.CloseContextMenu();
             _interaction.CloseSaddlebagWindow();
-            _stats.AddLog($"放入陆行鸟鞍囊超时未确认（8s），关闭鞍囊改为直接解读主背包 [{tierInfo.DisplayName}]。");
+            var diagSuffix = string.IsNullOrWhiteSpace(_lastSaddlebagContextDiag)
+                ? string.Empty
+                : $"（诊断: {_lastSaddlebagContextDiag}）";
+            _stats.AddLog($"通过右键菜单放入陆行鸟鞍囊未完成服务端同步{diagSuffix}，关闭鞍囊改为直接解读主背包 [{tierInfo.DisplayName}]。");
             return SaddlebagDepositOutcome.FallbackToDirectDecipher;
         }
 
@@ -2593,6 +2737,7 @@ public sealed class HuntStateMachine : IDisposable
         {
             if (_inventory.CountInSaddlebag(mapItemId) > 0)
             {
+                _interaction.CloseContextMenu();
                 _interaction.CloseSaddlebagWindow();
                 _stats.AddLog($"打开陆行鸟鞍囊后检测到鞍囊内已有 [{tierInfo.DisplayName}]，关闭鞍囊改为直接解读主背包宝图。");
                 return SaddlebagDepositOutcome.FallbackToDirectDecipher;
@@ -2600,18 +2745,44 @@ public sealed class HuntStateMachine : IDisposable
 
             if (_inventory.FindFirstEmptySaddlebagSlot() == null)
             {
+                _interaction.CloseContextMenu();
                 _interaction.CloseSaddlebagWindow();
                 _stats.AddLog("打开陆行鸟鞍囊后检测到鞍囊已无空位，关闭鞍囊改为直接解读主背包宝图。");
                 return SaddlebagDepositOutcome.FallbackToDirectDecipher;
             }
         }
 
-        if (_inventory.CountInMainBag(mapItemId) > 0 && CanAttemptAction(1.5))
+        // Wait up to 2.5s after clicking the context menu item for the server inventory packet before retrying.
+        if (_saddlebagMoveDispatched &&
+            (DateTime.UtcNow - _saddlebagMenuClickedUtc).TotalSeconds < 2.5)
         {
-            if (_inventory.TryMoveFromMainBagToSaddlebag(mapItemId))
+            return SaddlebagDepositOutcome.Pending;
+        }
+
+        var srcSlot = _inventory.FindItemSlot(InventoryService.MainBagContainers, mapItemId);
+        if (srcSlot != null)
+        {
+            var contextOpen = _interaction.IsContextMenuOpen();
+            if (CanAttemptAction(contextOpen ? 0.35 : 0.9))
             {
-                _saddlebagMoveDispatched = true;
-                _watchdog.RecordRescueSuccess();
+                var ok = _interaction.TryMoveItemBetweenBagAndSaddlebagViaContext(
+                    srcSlot.Value.Container,
+                    srcSlot.Value.Slot,
+                    toSaddlebag: true,
+                    out var menuClicked,
+                    out var diag);
+                _lastSaddlebagContextDiag = diag;
+
+                if (menuClicked)
+                {
+                    _saddlebagMoveDispatched = true;
+                    _saddlebagMenuClickedUtc = DateTime.UtcNow;
+                    _watchdog.RecordRescueSuccess();
+                }
+                else if (!ok)
+                {
+                    _saddlebagContextMismatchCount++;
+                }
             }
         }
 
@@ -2874,7 +3045,7 @@ public sealed class HuntStateMachine : IDisposable
         // Distance > 30m: mount up and force flying navigation.
         if (dist3D > 30f && !IsMounted() && !_condition[ConditionFlag.InCombat])
         {
-            if (_vnavmesh.IsRunning())
+            if (_vnavmesh.IsMovingOrPathfinding())
             {
                 _vnavmesh.Stop();
             }
@@ -2888,7 +3059,7 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         var useFly = dist3D > 30f || IsMounted() || _condition[ConditionFlag.InFlight];
-        if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 4.0)
+        if (ShouldIssueGroundMove(1.5, 4.0))
         {
             _vnavmesh.MoveTo(_navDestination, fly: useFly);
             _lastMoveIssuedUtc = DateTime.UtcNow;
@@ -2903,7 +3074,7 @@ public sealed class HuntStateMachine : IDisposable
             var ground = _vnavmesh.PointOnFloor(playerPos, false, 35f);
             if (ground.HasValue && playerPos.Y - ground.Value.Y > 3.5f)
             {
-                if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+                if (ShouldIssueGroundMove(1.5, 2.5))
                 {
                     _vnavmesh.MoveTo(ground.Value, fly: true);
                     _lastMoveIssuedUtc = DateTime.UtcNow;
@@ -2913,7 +3084,7 @@ public sealed class HuntStateMachine : IDisposable
             }
         }
 
-        if (_vnavmesh.IsRunning())
+        if (_vnavmesh.IsMovingOrPathfinding())
         {
             _vnavmesh.Stop();
         }
@@ -3040,22 +3211,22 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        var dist = Vector3.Distance(GetPlayerPosition(), chest.Position);
+        var playerPos = GetPlayerPosition();
+        var dist = Vector3.Distance(playerPos, chest.Position);
         if (dist > 2.8f)
         {
-            if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
-            {
-                var dest = _vnavmesh.PointOnFloor(chest.Position, false, 3f) ?? chest.Position;
-                _stats.AddLog($"靠近野外宝箱：{chest.Name.TextValue} (当前距离 {dist:F1}m > 2.8m)");
-                _vnavmesh.MoveTo(dest, fly: false);
-                _lastMoveIssuedUtc = DateTime.UtcNow;
-            }
-
+            IssueSafeApproachToTarget(
+                chest,
+                playerPos,
+                dist,
+                interactRange: 2.8f,
+                initialLogMessage: $"靠近野外宝箱：{chest.Name.TextValue} (当前距离 {dist:F1}m > 2.8m)");
             return;
         }
 
         if (dist <= 3.0f)
         {
+            ResetApproachTracking();
             _vnavmesh.Stop();
             if (CanAttemptAction(1.2))
             {
@@ -3069,7 +3240,7 @@ public sealed class HuntStateMachine : IDisposable
     private void TickFieldCombat()
     {
         // Strict movement exclusivity: vnavmesh MUST stop so BossMod AI controls dodging cleanly.
-        if (_vnavmesh.IsRunning())
+        if (_vnavmesh.IsMovingOrPathfinding())
         {
             _vnavmesh.Stop();
         }
@@ -3191,19 +3362,20 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        var dist = Vector3.Distance(GetPlayerPosition(), chest.Position);
+        var playerPos = GetPlayerPosition();
+        var dist = Vector3.Distance(playerPos, chest.Position);
         if (dist > 2.8f)
         {
-            if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
-            {
-                var dest = _vnavmesh.PointOnFloor(chest.Position, false, 3f) ?? chest.Position;
-                _vnavmesh.MoveTo(dest, fly: false);
-                _lastMoveIssuedUtc = DateTime.UtcNow;
-            }
-
+            IssueSafeApproachToTarget(
+                chest,
+                playerPos,
+                dist,
+                interactRange: 2.8f,
+                initialLogMessage: $"上前拾取野外宝箱：{chest.Name.TextValue} (当前距离 {dist:F1}m > 2.8m)");
             return;
         }
 
+        ResetApproachTracking();
         _vnavmesh.Stop();
         if (CanAttemptAction(1.0))
         {
@@ -3288,7 +3460,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (Vector3.Distance(GetPlayerPosition(), portal.Position) > 3.2f)
         {
-            if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+            if (ShouldIssueGroundMove(1.5, 3.0))
             {
                 var dest = _vnavmesh.PointOnFloor(portal.Position, false, 3f) ?? portal.Position;
                 _vnavmesh.MoveTo(dest, fly: false);
@@ -3298,7 +3470,7 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (_vnavmesh.IsRunning())
+        if (_vnavmesh.IsMovingOrPathfinding())
         {
             _vnavmesh.Stop();
         }
@@ -3573,8 +3745,11 @@ public sealed class HuntStateMachine : IDisposable
                     playerXz,
                     new Vector2(_dungeonActiveAdvanceTargetPos.X, _dungeonActiveAdvanceTargetPos.Z));
 
+                var probeElapsed = (DateTime.UtcNow - _dungeonLastForwardProbeUtc).TotalSeconds;
                 if (distToTargetXz > 0.8f &&
-                    (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _dungeonLastForwardProbeUtc).TotalSeconds >= 2.5))
+                    probeElapsed >= 1.5 &&
+                    !_vnavmesh.IsPathfinding() &&
+                    (!_vnavmesh.IsRunning() || probeElapsed >= 3.0))
                 {
                     if (_dungeonLastForwardProbeUtc == DateTime.MinValue)
                     {
@@ -3898,19 +4073,22 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (Vector3.Distance(GetPlayerPosition(), targetObj.Position) <= 3.2f)
+        var playerPos = GetPlayerPosition();
+        var dist = Vector3.Distance(playerPos, targetObj.Position);
+        if (dist <= 3.2f)
         {
+            ResetApproachTracking();
             _vnavmesh.Stop();
             TransitionTo(HuntState.DungeonInteractObjective);
             return;
         }
 
-        if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.5)
-        {
-            var dest = _vnavmesh.PointOnFloor(targetObj.Position, false, 3.5f) ?? targetObj.Position;
-            _vnavmesh.MoveTo(dest, fly: false);
-            _lastMoveIssuedUtc = DateTime.UtcNow;
-        }
+        IssueSafeApproachToTarget(
+            targetObj,
+            playerPos,
+            dist,
+            interactRange: 3.2f,
+            initialLogMessage: null);
     }
 
     private void TickDungeonInteractObjective()
@@ -4003,7 +4181,7 @@ public sealed class HuntStateMachine : IDisposable
         _wasInDungeonCombat = true;
 
         // Strict movement exclusivity: prevent vnavmesh from fighting BossMod AI dodging.
-        if (_vnavmesh.IsRunning())
+        if (_vnavmesh.IsMovingOrPathfinding())
         {
             _vnavmesh.Stop();
         }
@@ -4089,18 +4267,20 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         var nearestChest = chests[0];
-        if (Vector3.Distance(GetPlayerPosition(), nearestChest.Position) > 3.2f)
+        var playerPos = GetPlayerPosition();
+        var dist = Vector3.Distance(playerPos, nearestChest.Position);
+        if (dist > 3.2f)
         {
-            if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
-            {
-                var dest = _vnavmesh.PointOnFloor(nearestChest.Position, false, 3f) ?? nearestChest.Position;
-                _vnavmesh.MoveTo(dest, fly: false);
-                _lastMoveIssuedUtc = DateTime.UtcNow;
-            }
-
+            IssueSafeApproachToTarget(
+                nearestChest,
+                playerPos,
+                dist,
+                interactRange: 3.2f,
+                initialLogMessage: null);
             return;
         }
 
+        ResetApproachTracking();
         _vnavmesh.Stop();
         if (CanAttemptAction(0.9))
         {
@@ -4147,7 +4327,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (Vector3.Distance(GetPlayerPosition(), door.Position) > 3.2f)
         {
-            if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+            if (ShouldIssueGroundMove(1.5, 3.0))
             {
                 var dest = _vnavmesh.PointOnFloor(door.Position, false, 3f) ?? door.Position;
                 _vnavmesh.MoveTo(dest, fly: false);
@@ -4330,7 +4510,7 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         _corridorEndReachedUtc = null;
-        if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+        if (ShouldIssueGroundMove(1.5, 2.5))
         {
             _vnavmesh.MoveTo(corridorTarget.Value, fly: false);
             _lastMoveIssuedUtc = DateTime.UtcNow;
@@ -4400,7 +4580,7 @@ public sealed class HuntStateMachine : IDisposable
             _dungeonExitObjectId = exitObj.GameObjectId;
             if (Vector3.Distance(GetPlayerPosition(), exitObj.Position) > 3.2f)
             {
-                if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+                if (ShouldIssueGroundMove(1.5, 3.0))
                 {
                     var dest = _vnavmesh.PointOnFloor(exitObj.Position, false, 3.5f) ?? exitObj.Position;
                     _vnavmesh.MoveTo(dest, fly: false);
@@ -4460,7 +4640,7 @@ public sealed class HuntStateMachine : IDisposable
 
     private void TickGlobalCombatInterrupt()
     {
-        if (_vnavmesh.IsRunning())
+        if (_vnavmesh.IsMovingOrPathfinding())
         {
             _vnavmesh.Stop();
         }
@@ -4526,6 +4706,134 @@ public sealed class HuntStateMachine : IDisposable
         _condition[ConditionFlag.OccupiedInEvent] ||
         _condition[ConditionFlag.Occupied33] ||
         _condition[ConditionFlag.Occupied39];
+
+    private bool ShouldIssueGroundMove(double minCooldownSec = 1.5, double refreshIntervalSec = 3.5)
+    {
+        var elapsed = (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds;
+        if (elapsed < minCooldownSec)
+        {
+            return false;
+        }
+
+        if (_vnavmesh.IsPathfinding())
+        {
+            return false;
+        }
+
+        return !_vnavmesh.IsRunning() || elapsed >= refreshIntervalSec;
+    }
+
+    private void ResetApproachTracking()
+    {
+        _approachTargetObjectId = 0;
+        _approachLastCheckPlayerPos = Vector3.Zero;
+        _approachLastMoveCheckUtc = DateTime.MinValue;
+        _approachStallCount = 0;
+    }
+
+    private void IssueSafeApproachToTarget(
+        IGameObject targetObj,
+        Vector3 playerPos,
+        float currentDist,
+        float interactRange,
+        string? initialLogMessage)
+    {
+        var now = DateTime.UtcNow;
+        if (_approachTargetObjectId != targetObj.GameObjectId)
+        {
+            ResetApproachTracking();
+            _approachTargetObjectId = targetObj.GameObjectId;
+        }
+
+        var stallTriggered = false;
+        if (_approachLastMoveCheckUtc != DateTime.MinValue)
+        {
+            var moved = Vector3.Distance(playerPos, _approachLastCheckPlayerPos);
+            if (moved >= 0.5f)
+            {
+                _approachLastCheckPlayerPos = playerPos;
+                _approachLastMoveCheckUtc = now;
+                _approachStallCount = 0;
+            }
+            else if (!_vnavmesh.IsPathfinding() &&
+                     (now - _approachLastMoveCheckUtc).TotalSeconds >= 2.0)
+            {
+                _approachStallCount++;
+                _approachLastCheckPlayerPos = playerPos;
+                _approachLastMoveCheckUtc = now;
+                stallTriggered = true;
+            }
+        }
+
+        if (!stallTriggered && !ShouldIssueGroundMove(minCooldownSec: 1.8, refreshIntervalSec: 3.5))
+        {
+            return;
+        }
+
+        var targetPos = targetObj.Position;
+        var directFloor = _vnavmesh.PointOnFloor(targetPos, false, 3f);
+        var useOffsetPoint = !directFloor.HasValue || _approachStallCount >= 1;
+
+        Vector3 dest;
+        if (!useOffsetPoint)
+        {
+            dest = directFloor!.Value;
+        }
+        else
+        {
+            var toPlayerXz = new Vector3(playerPos.X - targetPos.X, 0f, playerPos.Z - targetPos.Z);
+            Vector3 dirToPlayer;
+            if (toPlayerXz.LengthSquared() > 0.001f)
+            {
+                dirToPlayer = Vector3.Normalize(toPlayerXz);
+            }
+            else
+            {
+                var rot = _objectTable.LocalPlayer?.Rotation ?? 0f;
+                dirToPlayer = new Vector3(-MathF.Sin(rot), 0f, -MathF.Cos(rot));
+            }
+
+            var offsetCandidate = targetPos + (dirToPlayer * 1.6f);
+            var offsetFloor = _vnavmesh.PointOnFloor(offsetCandidate, false, 5f);
+            dest = offsetFloor ?? offsetCandidate;
+
+            var maxAllowedDist = MathF.Max(1.8f, interactRange - 0.25f);
+            if (Vector3.Distance(dest, targetPos) > maxAllowedDist)
+            {
+                dest = new Vector3(offsetCandidate.X, dest.Y, offsetCandidate.Z);
+            }
+        }
+
+        if (_approachLastMoveCheckUtc == DateTime.MinValue)
+        {
+            _approachLastCheckPlayerPos = playerPos;
+            _approachLastMoveCheckUtc = now;
+            if (!string.IsNullOrWhiteSpace(initialLogMessage))
+            {
+                _stats.AddLog(initialLogMessage);
+            }
+        }
+
+        var useDirectFallback = currentDist <= 15f && _approachStallCount >= 2;
+        if (useDirectFallback)
+        {
+            _vnavmesh.Stop();
+            if (_vnavmesh.MoveDirect(dest, fly: false))
+            {
+                _stats.AddLog($"靠近 [{targetObj.Name.TextValue}] 网格寻路连续无位移，已回退短距直走 (距离 {currentDist:F1}m)。");
+                _lastMoveIssuedUtc = now;
+                return;
+            }
+        }
+
+        var started = _vnavmesh.MoveTo(dest, fly: false);
+        if (!started && currentDist <= 15f)
+        {
+            _vnavmesh.MoveDirect(dest, fly: false);
+        }
+
+        _lastMoveIssuedUtc = now;
+    }
 
     private bool IsActionDelayActive() => DateTime.UtcNow < _nextActionAllowedAtUtc;
 

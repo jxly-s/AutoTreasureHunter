@@ -118,92 +118,30 @@ public sealed unsafe class InventoryService
     public (InventoryType Container, ushort Slot)? FindFirstEmptySaddlebagSlot() =>
         FindFirstEmptySlot(SaddlebagContainers);
 
+    /// <summary>
+    /// DEPRECATED: Never call <c>InventoryManager.MoveItemSlot</c> directly across Saddlebag containers.
+    /// Direct <c>MoveItemSlot</c> mutates client memory without completing server saddlebag transfer for Unique maps,
+    /// causing market board purchases to fail with transaction errors.
+    /// Use <see cref="GameInteractionService.TryMoveItemBetweenBagAndSaddlebagViaContext"/> instead.
+    /// </summary>
+    [Obsolete("Do not use MoveItemSlot across Saddlebag containers; use GameInteractionService.TryMoveItemBetweenBagAndSaddlebagViaContext.")]
     public bool TryMoveFromSaddlebagToMainBag(uint itemId)
     {
-        if (itemId == 0)
-        {
-            return false;
-        }
-
-        try
-        {
-            var manager = InventoryManager.Instance();
-            if (manager == null)
-            {
-                return false;
-            }
-
-            var src = FindItemSlot(SaddlebagContainers, itemId);
-            if (src == null)
-            {
-                return false;
-            }
-
-            var dst = FindFirstEmptyMainBagSlot();
-            if (dst == null)
-            {
-                _log.Warning($"Cannot move ItemId={itemId} from saddlebag: main bag has no empty slots.");
-                return false;
-            }
-
-            var rc = manager->MoveItemSlot(src.Value.Container, src.Value.Slot, dst.Value.Container, dst.Value.Slot, false);
-            if (rc < 0)
-            {
-                _log.Warning($"MoveItemSlot (Saddlebag -> MainBag) returned {rc} for ItemId={itemId}.");
-                return false;
-            }
-
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _log.Error(ex, $"TryMoveFromSaddlebagToMainBag failed for ItemId={itemId}.");
-            return false;
-        }
+        _log.Warning($"Blocked deprecated direct MoveItemSlot (Saddlebag -> MainBag) for ItemId={itemId}; use context menu sync instead.");
+        return false;
     }
 
+    /// <summary>
+    /// DEPRECATED: Never call <c>InventoryManager.MoveItemSlot</c> directly across Saddlebag containers.
+    /// Direct <c>MoveItemSlot</c> mutates client memory without completing server saddlebag transfer for Unique maps,
+    /// causing market board purchases to fail with transaction errors.
+    /// Use <see cref="GameInteractionService.TryMoveItemBetweenBagAndSaddlebagViaContext"/> instead.
+    /// </summary>
+    [Obsolete("Do not use MoveItemSlot across Saddlebag containers; use GameInteractionService.TryMoveItemBetweenBagAndSaddlebagViaContext.")]
     public bool TryMoveFromMainBagToSaddlebag(uint itemId)
     {
-        if (itemId == 0)
-        {
-            return false;
-        }
-
-        try
-        {
-            var manager = InventoryManager.Instance();
-            if (manager == null)
-            {
-                return false;
-            }
-
-            var src = FindItemSlot(MainBagContainers, itemId);
-            if (src == null)
-            {
-                return false;
-            }
-
-            var dst = FindFirstEmptySaddlebagSlot();
-            if (dst == null)
-            {
-                _log.Warning($"Cannot move ItemId={itemId} to saddlebag: saddlebag is not loaded or has no empty slots.");
-                return false;
-            }
-
-            var rc = manager->MoveItemSlot(src.Value.Container, src.Value.Slot, dst.Value.Container, dst.Value.Slot, false);
-            if (rc < 0)
-            {
-                _log.Warning($"MoveItemSlot (MainBag -> Saddlebag) returned {rc} for ItemId={itemId}.");
-                return false;
-            }
-
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _log.Error(ex, $"TryMoveFromMainBagToSaddlebag failed for ItemId={itemId}.");
-            return false;
-        }
+        _log.Warning($"Blocked deprecated direct MoveItemSlot (MainBag -> Saddlebag) for ItemId={itemId}; use context menu sync instead.");
+        return false;
     }
 
     public int GetLowestEquippedDurabilityPercent()
