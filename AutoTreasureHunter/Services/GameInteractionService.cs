@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using AutoTreasureHunter.Data;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
@@ -37,9 +38,19 @@ public sealed record DungeonDoorCandidate(
     float SignedLateralOffset,
     float Distance);
 
+public enum MarketBuyAttemptStatus
+{
+    ClickedPurchase,
+    WaitingForListings,
+    PriceParseFailed,
+    ExceededMaxPrice,
+}
+
 public sealed unsafe class GameInteractionService
 {
     public const float DungeonScanRadius = 120f;
+
+    private static readonly Regex DigitFragmentRegex = new(@"\d+", RegexOptions.Compiled);
 
     private const uint AutoAttackActionId = 7;
     private const uint DismountGeneralActionId = 23;
@@ -909,10 +920,20 @@ public sealed unsafe class GameInteractionService
         return TryFocusAndRunMarketSearch(exactItemName, attemptNumber: 1, out _);
     }
 
-    public bool TryBuyLowestMarketListing(int maxUnitPrice, out int unitPrice, out bool exceededMaxPrice)
+    public bool TryBuyLowestMarketListing(int maxUnitPrice, out int unitPrice, out bool exceededMaxPrice) =>
+        TryBuyLowestMarketListing(maxUnitPrice, out unitPrice, out exceededMaxPrice, out _, out _);
+
+    public bool TryBuyLowestMarketListing(
+        int maxUnitPrice,
+        out int unitPrice,
+        out bool exceededMaxPrice,
+        out MarketBuyAttemptStatus status,
+        out string diagnostic)
     {
         unitPrice = 0;
         exceededMaxPrice = false;
+        status = MarketBuyAttemptStatus.WaitingForListings;
+        diagnostic = string.Empty;
 
         try
         {
@@ -921,33 +942,62 @@ public sealed unsafe class GameInteractionService
                 !GenericHelpers.IsAddonReady(&resultAddon->AtkUnitBase) ||
                 !resultAddon->AtkUnitBase.IsVisible)
             {
+                diagnostic = "ItemSearchResult 窗口尚未就绪";
                 return false;
             }
 
             if (resultAddon->Results == null || resultAddon->Results->ListLength == 0)
             {
+                diagnostic = IsInfoProxyItemSearchWaiting()
+                    ? "服务器正在返回挂单列表"
+                    : "挂单列表尚未填充或当前暂无在售挂单";
                 return false;
             }
 
-            if (!TryReadLowestMarketPrice(&resultAddon->AtkUnitBase, out unitPrice))
+            if (!TryReadLowestMarketPrice(
+                    &resultAddon->AtkUnitBase,
+                    out unitPrice,
+                    out var waitingForListings,
+                    out var priceSource,
+                    out var rawFirstRowText))
             {
-                // Listings are still loading from the server or none exist yet.
+                if (waitingForListings)
+                {
+                    status = MarketBuyAttemptStatus.WaitingForListings;
+                    diagnostic = "挂单数据仍在从服务器同步";
+                }
+                else
+                {
+                    status = MarketBuyAttemptStatus.PriceParseFailed;
+                    diagnostic = string.IsNullOrWhiteSpace(rawFirstRowText)
+                        ? "未能从 InfoProxyItemSearch 或 UI 首行提取有效单价"
+                        : $"未能从首行文本 [{rawFirstRowText}] 提取有效单价";
+                }
+
                 return false;
             }
 
             if (maxUnitPrice > 0 && unitPrice > maxUnitPrice)
             {
                 exceededMaxPrice = true;
+                status = MarketBuyAttemptStatus.ExceededMaxPrice;
+                diagnostic = $"当前最低单价 {unitPrice:N0} 金币高于设定上限 {maxUnitPrice:N0} 金币（来源: {priceSource}）";
+                _log.Information($"[MarketBoard] Lowest unit price {unitPrice:N0} exceeded maxUnitPrice {maxUnitPrice:N0} (source={priceSource}).");
                 return false;
             }
 
             // Click listing index 0 (lowest unit price) to open the SelectYesno purchase confirmation.
             Callback.Fire(&resultAddon->AtkUnitBase, true, 2, 0);
+            status = MarketBuyAttemptStatus.ClickedPurchase;
+            diagnostic = $"已点击购买第 1 项，最低单价 {unitPrice:N0} 金币（来源: {priceSource}）";
+            _log.Information($"[MarketBoard] Clicked listing #0 at unitPrice={unitPrice:N0} (maxUnitPrice={maxUnitPrice:N0}, source={priceSource}).");
             return true;
         }
         catch (Exception ex)
         {
             _log.Error(ex, "TryBuyLowestMarketListing failed.");
+            status = MarketBuyAttemptStatus.PriceParseFailed;
+            diagnostic = $"读取或点击挂单异常: {ex.Message}";
             return false;
         }
     }
@@ -1702,11 +1752,69 @@ public sealed unsafe class GameInteractionService
         return false;
     }
 
-    private static bool TryReadLowestMarketPrice(AtkUnitBase* resultAddon, out int unitPrice)
+    private static bool IsInfoProxyItemSearchWaiting()
+    {
+        try
+        {
+            var proxy = InfoProxyItemSearch.Instance();
+            return proxy != null && proxy->WaitingForListings;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryReadLowestMarketPrice(
+        AtkUnitBase* resultAddon,
+        out int unitPrice,
+        out bool waitingForListings,
+        out string priceSource,
+        out string rawFirstRowText)
     {
         unitPrice = 0;
+        waitingForListings = false;
+        priceSource = string.Empty;
+        rawFirstRowText = string.Empty;
+
+        // 1. Prefer reading structured market listing data directly from InfoProxyItemSearch
+        //    (immune to currency glyphs, brackets, and third-party UI overlays such as PriceInsight).
+        try
+        {
+            var proxy = InfoProxyItemSearch.Instance();
+            if (proxy != null)
+            {
+                if (proxy->WaitingForListings)
+                {
+                    waitingForListings = true;
+                    return false;
+                }
+
+                if (proxy->ListingCount > 0)
+                {
+                    var listings = proxy->Listings;
+                    if (listings.Length > 0)
+                    {
+                        var rawPrice = listings[0].UnitPrice;
+                        if (rawPrice > 0 && rawPrice <= int.MaxValue)
+                        {
+                            unitPrice = (int)rawPrice;
+                            priceSource = "InfoProxyItemSearch";
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Fall back to AddonItemSearchResult UI list parsing below.
+        }
+
+        // 2. Fallback: parse row 0 price text from AddonItemSearchResult UI list.
         if (resultAddon == null || resultAddon->UldManager.NodeList == null)
         {
+            waitingForListings = true;
             return false;
         }
 
@@ -1737,15 +1845,30 @@ public sealed unsafe class GameInteractionService
                 continue;
             }
 
-            var prices = ExtractNumericCandidatesFromComponent(&firstRenderer->AtkComponentButton.AtkComponentBase);
+            var rowComp = &firstRenderer->AtkComponentButton.AtkComponentBase;
+            rawFirstRowText = ExtractAllTextFromComponent(rowComp);
+            var prices = ExtractNumericCandidatesFromComponent(rowComp);
+
+            var bestPrice = 0;
             foreach (var candidate in prices)
             {
-                if (candidate >= 10)
+                if (candidate >= 10 && (bestPrice == 0 || candidate < bestPrice))
                 {
-                    unitPrice = candidate;
-                    return true;
+                    bestPrice = candidate;
                 }
             }
+
+            if (bestPrice >= 10)
+            {
+                unitPrice = bestPrice;
+                priceSource = "AddonItemSearchResult";
+                return true;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(rawFirstRowText))
+        {
+            waitingForListings = true;
         }
 
         return false;
@@ -1804,14 +1927,22 @@ public sealed unsafe class GameInteractionService
             }
 
             var cleaned = raw.Replace(",", string.Empty, StringComparison.Ordinal)
-                             .Replace(" ", string.Empty, StringComparison.Ordinal);
-
-            if (cleaned.Length > 0 &&
-                cleaned.All(char.IsDigit) &&
-                int.TryParse(cleaned, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) &&
-                parsed > 0)
+                             .Replace("，", string.Empty, StringComparison.Ordinal)
+                             .Replace(" ", string.Empty, StringComparison.Ordinal)
+                             .Replace("\u00A0", string.Empty, StringComparison.Ordinal);
+            if (cleaned.Length == 0)
             {
-                values.Add(parsed);
+                continue;
+            }
+
+            foreach (Match match in DigitFragmentRegex.Matches(cleaned))
+            {
+                if (match.Success &&
+                    int.TryParse(match.ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) &&
+                    parsed > 0)
+                {
+                    values.Add(parsed);
+                }
             }
         }
 

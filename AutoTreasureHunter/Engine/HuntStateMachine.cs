@@ -107,6 +107,11 @@ public sealed class HuntStateMachine : IDisposable
     private bool _marketSearchSubmitted;
     private DateTime _marketSearchSubmittedUtc = DateTime.MinValue;
     private bool _marketSearchResultCountLogged;
+    private DateTime _marketResultOpenedUtc = DateTime.MinValue;
+    private bool _marketBuyClickedForCurrentStage;
+    private bool _marketResultDiagLogged;
+    private MarketBuyAttemptStatus _lastMarketBuyStatus = MarketBuyAttemptStatus.WaitingForListings;
+    private string _lastMarketBuyDiag = string.Empty;
 
     // Field hunt transient tracking
     private bool _fieldTeleportCompleted;
@@ -593,6 +598,7 @@ public sealed class HuntStateMachine : IDisposable
         _marketDiagLogged = false;
         _marketPackStage = MarketPackStage.BuyForSaddlebag;
         ResetMarketSearchTracking();
+        ResetMarketResultTracking();
         _fieldTeleportCompleted = false;
         _chocoboSummonAttempts = 0;
         _portalRecordedForCurrentMap = false;
@@ -1786,6 +1792,18 @@ public sealed class HuntStateMachine : IDisposable
         var tierInfo = TreasureMapData.GetInfo(_config.SelectedMapTier);
         var mapItemId = tierInfo.ItemId;
 
+        if (_marketPackStage is MarketPackStage.BuyForSaddlebag or MarketPackStage.BuyForDecipher or MarketPackStage.BuyForMainBag &&
+            _interaction.TryConfirmSelectYesno())
+        {
+            _stats.AddLog($"已确认购买 [{tierInfo.Name}]。");
+            _lastActionAttemptUtc = DateTime.UtcNow;
+            _watchdog.RecordRescueSuccess();
+            ResetMarketSearchTracking();
+            ResetMarketResultTracking();
+            ScheduleActionDelay();
+            return;
+        }
+
         if (_interaction.IsAnyMarketAddonOpen() && (DateTime.UtcNow - _marketBoardOpenedUtc).TotalSeconds < 0.8)
         {
             return;
@@ -2014,7 +2032,10 @@ public sealed class HuntStateMachine : IDisposable
         if (_interaction.TryConfirmSelectYesno())
         {
             _stats.AddLog($"已确认购买 [{tierInfo.Name}]。");
+            _lastActionAttemptUtc = DateTime.UtcNow;
+            _watchdog.RecordRescueSuccess();
             ResetMarketSearchTracking();
+            ResetMarketResultTracking();
             ScheduleActionDelay();
             return;
         }
@@ -2022,6 +2043,7 @@ public sealed class HuntStateMachine : IDisposable
         if (!_interaction.IsAnyMarketAddonOpen())
         {
             ResetMarketSearchTracking();
+            ResetMarketResultTracking();
             var board = _interaction.FindMarketBoard();
             if (board == null)
             {
@@ -2047,24 +2069,69 @@ public sealed class HuntStateMachine : IDisposable
         if (_interaction.IsItemSearchResultOpen())
         {
             ResetMarketSearchTracking();
-            if (CanAttemptAction(1.4))
+            if (_marketResultOpenedUtc == DateTime.MinValue)
             {
-                if (_interaction.TryBuyLowestMarketListing(_config.MaxMarketUnitPrice, out var unitPrice, out var exceeded))
+                _marketResultOpenedUtc = DateTime.UtcNow;
+                _marketBuyClickedForCurrentStage = false;
+                _marketResultDiagLogged = false;
+                _lastMarketBuyStatus = MarketBuyAttemptStatus.WaitingForListings;
+                _lastMarketBuyDiag = string.Empty;
+            }
+
+            var maxUnitPrice = _config.MaxMarketUnitPrice;
+            if (CanAttemptAction(1.0))
+            {
+                if (_interaction.TryBuyLowestMarketListing(
+                        maxUnitPrice,
+                        out var unitPrice,
+                        out var exceeded,
+                        out var buyStatus,
+                        out var buyDiag))
                 {
-                    _stats.AddLog($"正在购买 [{tierInfo.Name}]，当前最低单价：{unitPrice:N0} 金币...");
+                    _marketBuyClickedForCurrentStage = true;
+                    _marketResultDiagLogged = false;
+                    _stats.AddLog($"市场板最低单价 {unitPrice:N0} 金币（上限 {maxUnitPrice:N0}），已点击购买第 1 项。");
+                    _watchdog.RecordRescueSuccess();
                     ScheduleActionDelay();
+                    return;
                 }
-                else if (exceeded)
+
+                _lastMarketBuyStatus = buyStatus;
+                _lastMarketBuyDiag = buyDiag;
+
+                if (exceeded)
                 {
+                    _stats.AddLog($"市场板挂单诊断 [最低价超过上限]：{buyDiag}");
                     _interaction.CloseMarketAddons();
+                    ResetMarketResultTracking();
                     PauseAndAlert(
                         "市场宝图价格超出限价",
-                        $"[{tierInfo.DisplayName}] 当前最低价 {unitPrice:N0} 金币高于设定上限 {_config.MaxMarketUnitPrice:N0} 金币，已关闭市场板并暂停。");
+                        $"[{tierInfo.DisplayName}] 当前最低价 {unitPrice:N0} 金币高于设定上限 {maxUnitPrice:N0} 金币，已关闭市场板并暂停。");
+                    return;
                 }
+            }
+
+            if (!_marketBuyClickedForCurrentStage &&
+                !_marketResultDiagLogged &&
+                (DateTime.UtcNow - _marketResultOpenedUtc).TotalSeconds >= 3.0)
+            {
+                _marketResultDiagLogged = true;
+                var category = _lastMarketBuyStatus switch
+                {
+                    MarketBuyAttemptStatus.PriceParseFailed => "价格解析失败",
+                    MarketBuyAttemptStatus.ExceededMaxPrice => "最低价超过上限",
+                    _ => "等待挂单加载",
+                };
+                var detailText = string.IsNullOrWhiteSpace(_lastMarketBuyDiag)
+                    ? "挂单列表仍在同步中"
+                    : _lastMarketBuyDiag;
+                _stats.AddLog($"市场板打开挂单列表已超 3 秒仍未触发购买 [{category}]：{detailText}");
             }
 
             return;
         }
+
+        ResetMarketResultTracking();
 
         // Wait until ItemSearch addon is visible and ready.
         if (!_interaction.IsItemSearchReady())
@@ -2155,11 +2222,21 @@ public sealed class HuntStateMachine : IDisposable
         _marketSearchResultCountLogged = false;
     }
 
+    private void ResetMarketResultTracking()
+    {
+        _marketResultOpenedUtc = DateTime.MinValue;
+        _marketBuyClickedForCurrentStage = false;
+        _marketResultDiagLogged = false;
+        _lastMarketBuyStatus = MarketBuyAttemptStatus.WaitingForListings;
+        _lastMarketBuyDiag = string.Empty;
+    }
+
     private void SetMarketPackStage(MarketPackStage stage)
     {
         _marketPackStage = stage;
         _marketStageEnteredUtc = DateTime.UtcNow;
         ResetMarketSearchTracking();
+        ResetMarketResultTracking();
         _watchdog.RecordRescueSuccess();
     }
 
