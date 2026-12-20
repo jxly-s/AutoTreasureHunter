@@ -93,9 +93,6 @@ public sealed unsafe class GameInteractionService
         "宝箱",
         "财宝箱",
         "奖励宝箱",
-        "宝藏",
-        "秘宝",
-        "宝物",
         "Treasure Coffer",
         "Coffer",
         "Treasure Chest",
@@ -140,6 +137,7 @@ public sealed unsafe class GameInteractionService
 
     private static readonly string[] DoorKeywords =
     [
+        "宝物库的门",
         "大门",
         "门扉",
         "扉",
@@ -150,10 +148,11 @@ public sealed unsafe class GameInteractionService
 
     private static readonly string[] ExitKeywords =
     [
-        "退出",
         "离开",
+        "退出",
         "出口",
         "退场",
+        "脱离",
         "返回",
         "Exit",
         "Leave",
@@ -179,21 +178,23 @@ public sealed unsafe class GameInteractionService
     [
         "魔纹",
         "宝箱",
-        "宝藏",
-        "秘宝",
-        "宝物",
+        "财宝箱",
+        "奖励宝箱",
         "召唤",
         "祭坛",
         "转盘",
         "开关",
         "转移",
-        "退出",
         "离开",
+        "退出",
         "出口",
         "退场",
+        "脱离",
         "返回",
         "Portal",
+        "Treasure Coffer",
         "Coffer",
+        "Treasure Chest",
         "Chest",
         "Altar",
         "Invocation",
@@ -1293,11 +1294,17 @@ public sealed unsafe class GameInteractionService
                     continue;
                 }
 
+                var name = obj.Name.TextValue;
+                if (!string.IsNullOrWhiteSpace(name) &&
+                    (ContainsAnyKeyword(name, DoorKeywords) || ContainsAnyKeyword(name, ExitKeywords)))
+                {
+                    continue;
+                }
+
                 var isTreasure = obj.ObjectKind == ObjectKind.Treasure;
                 if (!isTreasure && obj.ObjectKind == ObjectKind.EventObj)
                 {
-                    var name = obj.Name.TextValue;
-                    isTreasure = ContainsAnyKeyword(name, ChestKeywords) && !ContainsAnyKeyword(name, ExitKeywords);
+                    isTreasure = !string.IsNullOrWhiteSpace(name) && ContainsAnyKeyword(name, ChestKeywords);
                 }
 
                 if (!isTreasure)
@@ -1528,6 +1535,52 @@ public sealed unsafe class GameInteractionService
         return best;
     }
 
+    public IGameObject? FindDungeonExitObject(float maxRange = DungeonScanRadius)
+    {
+        var playerPos = GetPlayerPosition();
+        IGameObject? best = null;
+        var bestDist = float.MaxValue;
+
+        try
+        {
+            foreach (var obj in _objectTable)
+            {
+                if (obj == null || !obj.IsValid() || !obj.IsTargetable || obj.ObjectKind != ObjectKind.EventObj)
+                {
+                    continue;
+                }
+
+                var dist = Vector3.Distance(playerPos, obj.Position);
+                if (dist > maxRange || dist >= bestDist)
+                {
+                    continue;
+                }
+
+                var name = obj.Name.TextValue;
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    continue;
+                }
+
+                if (!ContainsAnyKeyword(name, ExitKeywords) ||
+                    ContainsAnyKeyword(name, DoorKeywords) ||
+                    ContainsAnyKeyword(name, ChestKeywords))
+                {
+                    continue;
+                }
+
+                bestDist = dist;
+                best = obj;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, "FindDungeonExitObject failed.");
+        }
+
+        return best;
+    }
+
     public Vector3? FindDungeonEntryAdvanceTarget(out bool isSameFloorEventObj, float maxRange = 140f) =>
         FindDungeonEntryAdvanceTarget(
             excludedObjectIds: null,
@@ -1594,10 +1647,12 @@ public sealed unsafe class GameInteractionService
 
                 var horizDist = Vector2.Distance(playerXz, new Vector2(obj.Position.X, obj.Position.Z));
 
-                // (a) Same-floor non-exit EventObj (|dY| <= 5m): prefer entry teleporter keywords, then other named non-exit EventObjs.
+                // (a) Same-floor non-exit EventObj (|dY| <= 5m): prefer entry teleporter keywords, then other named non-exit EventObjs (excluding doors/chests).
                 if (obj.ObjectKind == ObjectKind.EventObj &&
                     MathF.Abs(obj.Position.Y - playerPos.Y) <= 5f &&
                     !string.IsNullOrEmpty(name) &&
+                    !ContainsAnyKeyword(name, DoorKeywords) &&
+                    !ContainsAnyKeyword(name, ChestKeywords) &&
                     horizDist >= 0.8f)
                 {
                     var hasTeleporterKeyword = ContainsAnyKeyword(name, DungeonEntryTeleporterKeywords);
@@ -1614,19 +1669,21 @@ public sealed unsafe class GameInteractionService
                     }
                 }
 
-                // (b) Broad-range (up to maxRange, any height) chest / summoning altar / door to determine horizontal advance direction.
+                // (b) Broad-range (up to maxRange, any height) chest / summoning altar / targetable door to determine horizontal advance direction.
                 if (horizDist >= 1.5f)
                 {
-                    var isChest = obj.ObjectKind == ObjectKind.Treasure ||
-                                  (obj.ObjectKind == ObjectKind.EventObj &&
-                                   !string.IsNullOrEmpty(name) &&
-                                   ContainsAnyKeyword(name, ChestKeywords));
+                    var isChest = (obj.ObjectKind == ObjectKind.Treasure ||
+                                   (obj.ObjectKind == ObjectKind.EventObj &&
+                                    !string.IsNullOrEmpty(name) &&
+                                    ContainsAnyKeyword(name, ChestKeywords))) &&
+                                  (string.IsNullOrEmpty(name) || !ContainsAnyKeyword(name, DoorKeywords));
                     var isAltar = !isChest &&
                                   obj.ObjectKind == ObjectKind.EventObj &&
                                   !string.IsNullOrEmpty(name) &&
                                   ContainsAnyKeyword(name, AltarKeywords);
                     var isDoor = !isChest &&
                                  !isAltar &&
+                                 obj.IsTargetable &&
                                  obj.ObjectKind == ObjectKind.EventObj &&
                                  !string.IsNullOrEmpty(name) &&
                                  ContainsAnyKeyword(name, DoorKeywords) &&
