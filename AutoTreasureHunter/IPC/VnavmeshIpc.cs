@@ -140,7 +140,7 @@ public sealed class VnavmeshIpc
     {
         try
         {
-            if (!IsPluginLoaded())
+            if (!IsPluginLoaded() || !IsRunning())
             {
                 return;
             }

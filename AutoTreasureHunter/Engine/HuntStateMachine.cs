@@ -137,9 +137,18 @@ public sealed class HuntStateMachine : IDisposable
     private bool _wasInDungeonCombat;
     private int _dungeonRoomsCleared;
     private bool _dungeonDiagLogged;
+    private DateTime? _dungeonSettleReadySinceUtc;
     private Vector3 _dungeonEntryPosition;
-    private float _dungeonEntryRotation;
-    private int _dungeonEntryWalkStep;
+    private readonly List<Vector2> _dungeonBlockedEntryDirections = [];
+    private readonly HashSet<ulong> _dungeonBlockedEntryObjectIds = [];
+    private bool _dungeonHasActiveAdvanceTarget;
+    private Vector2 _dungeonActiveAdvanceDir;
+    private Vector3 _dungeonActiveAdvanceTargetPos;
+    private ulong _dungeonActiveAdvanceObjectId;
+    private bool _dungeonActiveAdvanceIsTargetableObj;
+    private string _dungeonActiveAdvanceLabel = string.Empty;
+    private Vector2 _dungeonAdvanceCheckPosXz;
+    private DateTime _dungeonAdvanceProgressTimestampUtc = DateTime.MinValue;
     private DateTime _dungeonLastForwardProbeUtc = DateTime.MinValue;
     private ulong _dungeonObjectiveId;
     private bool _dungeonObjectiveIsAltar;
@@ -622,10 +631,9 @@ public sealed class HuntStateMachine : IDisposable
         _wasInDungeonCombat = false;
         _dungeonRoomsCleared = 0;
         _dungeonDiagLogged = false;
+        _dungeonSettleReadySinceUtc = null;
         _dungeonEntryPosition = Vector3.Zero;
-        _dungeonEntryRotation = 0f;
-        _dungeonEntryWalkStep = 0;
-        _dungeonLastForwardProbeUtc = DateTime.MinValue;
+        ResetDungeonEntryAdvanceTracking();
         _dungeonObjectiveId = 0;
         _dungeonObjectiveIsAltar = false;
         _dungeonEmptyScanSince = null;
@@ -3234,20 +3242,30 @@ public sealed class HuntStateMachine : IDisposable
 
     private void TickFieldEnterPortal()
     {
-        if (_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        if (IsBetweenAreas() || IsInCutscene() || _condition[ConditionFlag.Occupied39])
         {
-            TransitionTo(HuntState.DungeonWaitZoneSettle);
             return;
         }
 
-        if (IsBetweenAreas())
+        if (_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
         {
+            if (_condition[ConditionFlag.OccupiedInEvent] || _condition[ConditionFlag.Occupied33])
+            {
+                return;
+            }
+
+            TransitionTo(HuntState.DungeonWaitZoneSettle);
             return;
         }
 
         if (_interaction.TryConfirmSelectYesno())
         {
             ScheduleActionDelay();
+            return;
+        }
+
+        if (_condition[ConditionFlag.OccupiedInEvent] || _condition[ConditionFlag.Occupied33])
+        {
             return;
         }
 
@@ -3274,7 +3292,11 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        _vnavmesh.Stop();
+        if (_vnavmesh.IsRunning())
+        {
+            _vnavmesh.Stop();
+        }
+
         if (CanAttemptAction(1.0))
         {
             _interaction.InteractWithObject(portal);
@@ -3294,35 +3316,44 @@ public sealed class HuntStateMachine : IDisposable
         _selectedDoorId = 0;
         _dungeonEmptyScanSince = null;
 
-        if (IsBetweenAreas() || IsInCutscene())
+        if (IsTransitioningOrOccupiedInEvent())
         {
+            _dungeonSettleReadySinceUtc = null;
             return;
         }
 
         if (!_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
         {
+            _dungeonSettleReadySinceUtc = null;
             _fieldTeleportCompleted = false;
+            ResetDungeonEntryAdvanceTracking();
             TransitionTo(HuntState.PreCheckBagAndDurability);
             return;
         }
 
-        if (!_vnavmesh.IsReady() || (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds < 1.5)
+        _dungeonSettleReadySinceUtc ??= DateTime.UtcNow;
+        if (!_vnavmesh.IsReady() || (DateTime.UtcNow - _dungeonSettleReadySinceUtc.Value).TotalSeconds < 2.5)
         {
             return;
         }
 
+        _dungeonSettleReadySinceUtc = null;
         _dungeonEntryPosition = GetPlayerPosition();
-        _dungeonEntryRotation = _objectTable.LocalPlayer?.Rotation ?? 0f;
-        _dungeonEntryWalkStep = 0;
-        _dungeonLastForwardProbeUtc = DateTime.MinValue;
+        ResetDungeonEntryAdvanceTracking();
         _stats.AddLog($"宝物库场景 [{_mapResolver.GetZoneName(_clientState.TerritoryType)}] 已就绪，开始扫描房间。");
         TransitionTo(HuntState.DungeonScanRoom);
     }
 
     private void TickDungeonScanRoom()
     {
-        if (IsBetweenAreas())
+        if (IsTransitioningOrOccupiedInEvent())
         {
+            _dungeonEmptyScanSince = null;
+            if (_dungeonAdvanceProgressTimestampUtc != DateTime.MinValue)
+            {
+                _dungeonAdvanceProgressTimestampUtc = DateTime.UtcNow;
+            }
+
             return;
         }
 
@@ -3330,13 +3361,8 @@ public sealed class HuntStateMachine : IDisposable
         {
             _stats.AddLog("已被移出宝物库，切回野外继续下一轮挖宝。");
             _fieldTeleportCompleted = false;
+            ResetDungeonEntryAdvanceTracking();
             TransitionTo(HuntState.PreCheckBagAndDurability);
-            return;
-        }
-
-        if (IsInCutscene())
-        {
-            _dungeonEmptyScanSince = null;
             return;
         }
 
@@ -3344,6 +3370,7 @@ public sealed class HuntStateMachine : IDisposable
         {
             _dungeonEmptyScanSince = null;
             _dungeonDiagLogged = false;
+            ResetDungeonEntryAdvanceTracking();
             _vnavmesh.Stop();
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.DungeonCombat, applyActionDelay: false);
@@ -3355,6 +3382,7 @@ public sealed class HuntStateMachine : IDisposable
         {
             _dungeonEmptyScanSince = null;
             _dungeonDiagLogged = false;
+            ResetDungeonEntryAdvanceTracking();
             _vnavmesh.Stop();
             _dungeonObjectiveId = chests[0].GameObjectId;
             _dungeonObjectiveIsAltar = false;
@@ -3367,6 +3395,7 @@ public sealed class HuntStateMachine : IDisposable
         {
             _dungeonEmptyScanSince = null;
             _dungeonDiagLogged = false;
+            ResetDungeonEntryAdvanceTracking();
             _vnavmesh.Stop();
             _dungeonObjectiveId = altar.GameObjectId;
             _dungeonObjectiveIsAltar = true;
@@ -3379,6 +3408,7 @@ public sealed class HuntStateMachine : IDisposable
         {
             _dungeonEmptyScanSince = null;
             _dungeonDiagLogged = false;
+            ResetDungeonEntryAdvanceTracking();
             _vnavmesh.Stop();
             _selectedDoorId = 0;
             TransitionTo(HuntState.DungeonSelectDoor);
@@ -3386,56 +3416,12 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         // STRICT GUARD: Never judge full clear or leave duty before clearing at least 1 room!
-        // In dungeons like Excitatron 6000 (G14), the entry platform has a floor teleporter pad ahead:
-        // walk forward along the entry facing direction until teleported down to the main arena.
+        // Advance intelligently toward same-floor entry teleporter / far objective / longest walkable floor ray,
+        // with wall-collision detection (2.0s < 0.8m horizontal movement) to avoid walking into walls.
         if (_dungeonRoomsCleared == 0)
         {
             _dungeonEmptyScanSince = null;
-            var playerPos = GetPlayerPosition();
-
-            // Detect floor teleporter drop (large vertical drop or jump > 28m) and reset entry anchor.
-            if (_dungeonEntryPosition != Vector3.Zero &&
-                (MathF.Abs(playerPos.Y - _dungeonEntryPosition.Y) > 4.5f ||
-                 Vector3.Distance(playerPos, _dungeonEntryPosition) > 28f))
-            {
-                _vnavmesh.Stop();
-                _dungeonEntryPosition = playerPos;
-                _dungeonEntryRotation = _objectTable.LocalPlayer?.Rotation ?? _dungeonEntryRotation;
-                _dungeonEntryWalkStep = 0;
-                _dungeonDiagLogged = false;
-                _watchdog.RecordRescueSuccess();
-                _stats.AddLog("检测到已通过入口传送阵落至下层房间，重新扫描可交互目标...");
-                return;
-            }
-
-            if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds >= 1.5 && _vnavmesh.IsReady())
-            {
-                ReadOnlySpan<float> forwardDistances = [12f, 20f, 28f, 36f];
-                var stepIdx = Math.Clamp(_dungeonEntryWalkStep, 0, forwardDistances.Length - 1);
-                var forward = new Vector3(MathF.Sin(_dungeonEntryRotation), 0f, MathF.Cos(_dungeonEntryRotation));
-                var rawTarget = _dungeonEntryPosition + (forward * forwardDistances[stepIdx]);
-                var floorTarget = _vnavmesh.PointOnFloor(rawTarget, false, 8f) ?? rawTarget;
-
-                if (Vector3.Distance(playerPos, floorTarget) <= 2.4f && _dungeonEntryWalkStep < forwardDistances.Length - 1)
-                {
-                    _dungeonEntryWalkStep++;
-                    _dungeonLastForwardProbeUtc = DateTime.MinValue;
-                    _watchdog.RecordRescueSuccess();
-                }
-                else if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _dungeonLastForwardProbeUtc).TotalSeconds >= 3.0)
-                {
-                    _stats.AddLog($"宝物库入口尚未刷新目标，向前推进踩传送阵 ({forwardDistances[stepIdx]:F0}m)...");
-                    _vnavmesh.MoveTo(floorTarget, fly: false);
-                    _dungeonLastForwardProbeUtc = DateTime.UtcNow;
-                }
-            }
-
-            if (!_dungeonDiagLogged && (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds >= 6.0)
-            {
-                _dungeonDiagLogged = true;
-                _stats.AddLog($"宝物库首层持续推进中（严禁退本）。附近对象：{_interaction.DescribeNearbyDungeonObjects(GameInteractionService.DungeonScanRadius)}");
-            }
-
+            DriveDungeonEntrySmartAdvance();
             return;
         }
 
@@ -3454,6 +3440,419 @@ public sealed class HuntStateMachine : IDisposable
             ScheduleActionDelay();
             TransitionTo(HuntState.DungeonLeaveDuty);
         }
+    }
+
+    private void DriveDungeonEntrySmartAdvance()
+    {
+        var playerPos = GetPlayerPosition();
+        var playerXz = new Vector2(playerPos.X, playerPos.Z);
+
+        // Detect floor teleporter drop (height difference > 4.5m or displacement > 28m) and reset entry anchor & blocked directions.
+        if (_dungeonEntryPosition != Vector3.Zero &&
+            (MathF.Abs(playerPos.Y - _dungeonEntryPosition.Y) > 4.5f ||
+             Vector3.Distance(playerPos, _dungeonEntryPosition) > 28f))
+        {
+            _vnavmesh.Stop();
+            _dungeonEntryPosition = playerPos;
+            ResetDungeonEntryAdvanceTracking();
+            _dungeonDiagLogged = false;
+            _watchdog.RecordRescueSuccess();
+            _stats.AddLog("检测到已通过入口传送阵落至下层房间，重新扫描可交互目标...");
+            return;
+        }
+
+        if (_vnavmesh.IsReady())
+        {
+            var advPos = _interaction.FindDungeonEntryAdvanceTarget(
+                _dungeonBlockedEntryObjectIds,
+                out var isSameFloorEventObj,
+                out var advName,
+                out var advObjId,
+                out var advIsTargetable,
+                maxRange: 140f);
+
+            // Immediately lock onto a newly discovered same-floor entry EventObj if not already navigating to it.
+            if (advPos.HasValue &&
+                isSameFloorEventObj &&
+                (!_dungeonHasActiveAdvanceTarget || _dungeonActiveAdvanceObjectId != advObjId))
+            {
+                var toObjXz = new Vector2(advPos.Value.X - playerPos.X, advPos.Value.Z - playerPos.Z);
+                var dirXz = toObjXz.LengthSquared() > 0.001f ? Vector2.Normalize(toObjXz) : new Vector2(0f, -1f);
+                var snappedPos = _vnavmesh.PointOnFloor(advPos.Value, false, 4f) ?? advPos.Value;
+                SetActiveEntryAdvanceTarget(
+                    dirXz,
+                    snappedPos,
+                    advObjId,
+                    advIsTargetable,
+                    $"同层入口对象 [{advName}]",
+                    playerXz);
+            }
+
+            // Wall-collision / stall detection: if advancing > 2.0s with horizontal displacement < 0.8m, stop and switch direction.
+            if (_dungeonHasActiveAdvanceTarget)
+            {
+                var horizMoved = Vector2.Distance(playerXz, _dungeonAdvanceCheckPosXz);
+                if (horizMoved >= 0.8f)
+                {
+                    _dungeonAdvanceCheckPosXz = playerXz;
+                    _dungeonAdvanceProgressTimestampUtc = DateTime.UtcNow;
+                    _watchdog.RecordRescueSuccess();
+                }
+                else if (_dungeonAdvanceProgressTimestampUtc != DateTime.MinValue &&
+                         (DateTime.UtcNow - _dungeonAdvanceProgressTimestampUtc).TotalSeconds > 2.0)
+                {
+                    _vnavmesh.Stop();
+                    BlockEntryAdvanceDirection(_dungeonActiveAdvanceDir, _dungeonActiveAdvanceObjectId);
+                    _stats.AddLog(
+                        $"宝物库入口推进受阻（{_dungeonActiveAdvanceLabel}，2.0s 水平位移 {horizMoved:F2}m < 0.8m），立即停止并切换可走方向。");
+                    ClearActiveEntryAdvanceTarget();
+                }
+            }
+
+            // Check arrival or extend along current walkable ray.
+            if (_dungeonHasActiveAdvanceTarget)
+            {
+                var distToTargetXz = Vector2.Distance(
+                    playerXz,
+                    new Vector2(_dungeonActiveAdvanceTargetPos.X, _dungeonActiveAdvanceTargetPos.Z));
+
+                if (_dungeonActiveAdvanceObjectId != 0)
+                {
+                    if (_dungeonActiveAdvanceIsTargetableObj && distToTargetXz <= 3.0f)
+                    {
+                        var entryObj = _objectTable.SearchById(_dungeonActiveAdvanceObjectId);
+                        if (entryObj != null && entryObj.IsValid() && entryObj.IsTargetable && CanAttemptAction(1.0))
+                        {
+                            _interaction.InteractWithObject(entryObj);
+                        }
+                    }
+                }
+                else if (distToTargetXz <= 1.8f)
+                {
+                    if (ProbeWalkableFloorAlongDirection(playerPos, _dungeonActiveAdvanceDir, out var extendedFloor, out _) &&
+                        Vector2.Distance(playerXz, new Vector2(extendedFloor.X, extendedFloor.Z)) > 2.0f)
+                    {
+                        _dungeonActiveAdvanceTargetPos = extendedFloor;
+                        _dungeonLastForwardProbeUtc = DateTime.MinValue;
+                        _watchdog.RecordRescueSuccess();
+                    }
+                    else
+                    {
+                        _vnavmesh.Stop();
+                        BlockEntryAdvanceDirection(_dungeonActiveAdvanceDir, 0);
+                        ClearActiveEntryAdvanceTarget();
+                    }
+                }
+            }
+
+            if (!_dungeonHasActiveAdvanceTarget)
+            {
+                SelectNextDungeonEntryAdvanceTarget(playerPos, playerXz);
+            }
+
+            if (_dungeonHasActiveAdvanceTarget)
+            {
+                var distToTargetXz = Vector2.Distance(
+                    playerXz,
+                    new Vector2(_dungeonActiveAdvanceTargetPos.X, _dungeonActiveAdvanceTargetPos.Z));
+
+                if (distToTargetXz > 0.8f &&
+                    (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _dungeonLastForwardProbeUtc).TotalSeconds >= 2.5))
+                {
+                    if (_dungeonLastForwardProbeUtc == DateTime.MinValue)
+                    {
+                        _stats.AddLog(
+                            $"宝物库入口智能推进：{_dungeonActiveAdvanceLabel} -> ({_dungeonActiveAdvanceTargetPos.X:F1}, {_dungeonActiveAdvanceTargetPos.Z:F1})");
+                        _dungeonAdvanceCheckPosXz = playerXz;
+                        _dungeonAdvanceProgressTimestampUtc = DateTime.UtcNow;
+                    }
+
+                    _vnavmesh.MoveTo(_dungeonActiveAdvanceTargetPos, fly: false);
+                    _dungeonLastForwardProbeUtc = DateTime.UtcNow;
+                }
+            }
+        }
+
+        if (!_dungeonDiagLogged && (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds >= 6.0)
+        {
+            _dungeonDiagLogged = true;
+            _stats.AddLog($"宝物库首层持续推进中（严禁退本）。附近对象：{_interaction.DescribeNearbyDungeonObjects(GameInteractionService.DungeonScanRadius)}");
+        }
+    }
+
+    private void SelectNextDungeonEntryAdvanceTarget(Vector3 playerPos, Vector2 playerXz)
+    {
+        for (var pass = 0; pass < 2; pass++)
+        {
+            var advPos = _interaction.FindDungeonEntryAdvanceTarget(
+                _dungeonBlockedEntryObjectIds,
+                out var isSameFloorEventObj,
+                out var advName,
+                out var advObjId,
+                out var advIsTargetable,
+                maxRange: 140f);
+
+            // 1a. Same-floor non-exit EventObj (teleporter pad / entry device)
+            if (advPos.HasValue && isSameFloorEventObj)
+            {
+                var toObjXz = new Vector2(advPos.Value.X - playerPos.X, advPos.Value.Z - playerPos.Z);
+                var dirXz = toObjXz.LengthSquared() > 0.001f ? Vector2.Normalize(toObjXz) : new Vector2(0f, -1f);
+                var snappedPos = _vnavmesh.PointOnFloor(advPos.Value, false, 4f) ?? advPos.Value;
+                SetActiveEntryAdvanceTarget(
+                    dirXz,
+                    snappedPos,
+                    advObjId,
+                    advIsTargetable,
+                    $"同层入口对象 [{advName}]",
+                    playerXz);
+                return;
+            }
+
+            // 1b. Far / different-floor target (chest / altar / door): probe horizontal direction on current floor
+            Vector2? farTargetDir = null;
+            if (advPos.HasValue)
+            {
+                var toFarXz = new Vector2(advPos.Value.X - playerPos.X, advPos.Value.Z - playerPos.Z);
+                if (toFarXz.LengthSquared() > 1.0f)
+                {
+                    var dir = Vector2.Normalize(toFarXz);
+                    farTargetDir = dir;
+                    if (!IsEntryDirectionBlocked(dir) &&
+                        ProbeWalkableFloorAlongDirection(playerPos, dir, out var farFloorPos, out var farReachDist))
+                    {
+                        SetActiveEntryAdvanceTarget(
+                            dir,
+                            farFloorPos,
+                            0,
+                            false,
+                            $"远端目标 [{advName}] 水平方向 ({farReachDist:F0}m)",
+                            playerXz);
+                        return;
+                    }
+                }
+            }
+
+            // 2. Walkable navmesh direction probing: Center (>8m) -> N/S/E/W -> 4 Diagonals -> Player Facing fallback
+            var candidates = BuildEntryCandidateDirections(playerPos);
+            var bestReachDist = 0f;
+            var bestFloorPos = Vector3.Zero;
+            var bestDir = Vector2.Zero;
+            var bestLabel = string.Empty;
+            var bestFarAlignment = float.NegativeInfinity;
+
+            foreach (var (dir, label) in candidates)
+            {
+                if (IsEntryDirectionBlocked(dir))
+                {
+                    continue;
+                }
+
+                if (!ProbeWalkableFloorAlongDirection(playerPos, dir, out var floorPos, out var reachDist))
+                {
+                    continue;
+                }
+
+                var farAlignment = farTargetDir.HasValue ? Vector2.Dot(dir, farTargetDir.Value) : 0f;
+                var isBetter = reachDist > bestReachDist + 0.01f ||
+                               (farTargetDir.HasValue &&
+                                MathF.Abs(reachDist - bestReachDist) <= 0.01f &&
+                                farAlignment > bestFarAlignment + 0.05f);
+
+                if (isBetter)
+                {
+                    bestReachDist = reachDist;
+                    bestFloorPos = floorPos;
+                    bestDir = dir;
+                    bestLabel = label;
+                    bestFarAlignment = farAlignment;
+                }
+            }
+
+            if (bestReachDist > 0f)
+            {
+                SetActiveEntryAdvanceTarget(
+                    bestDir,
+                    bestFloorPos,
+                    0,
+                    false,
+                    $"网格可走方向 [{bestLabel}] ({bestReachDist:F0}m)",
+                    playerXz);
+                return;
+            }
+
+            // If all attempted directions/objects were blocked, clear the blocked set and retry once.
+            if (pass == 0 && (_dungeonBlockedEntryDirections.Count > 0 || _dungeonBlockedEntryObjectIds.Count > 0))
+            {
+                _dungeonBlockedEntryDirections.Clear();
+                _dungeonBlockedEntryObjectIds.Clear();
+                _stats.AddLog("宝物库入口候选方向均已尝试，清空阻塞方向记录重新探测...");
+                continue;
+            }
+
+            break;
+        }
+    }
+
+    private List<(Vector2 Dir, string Label)> BuildEntryCandidateDirections(Vector3 playerPos)
+    {
+        const float Diag = 0.70710677f;
+        var list = new List<(Vector2 Dir, string Label)>(10);
+
+        var toCenterXz = new Vector2(-playerPos.X, -playerPos.Z);
+        if (toCenterXz.Length() > 8f)
+        {
+            AddUniqueDirectionCandidate(list, Vector2.Normalize(toCenterXz), "朝场地中心");
+        }
+
+        AddUniqueDirectionCandidate(list, new Vector2(0f, -1f), "北");
+        AddUniqueDirectionCandidate(list, new Vector2(0f, 1f), "南");
+        AddUniqueDirectionCandidate(list, new Vector2(1f, 0f), "东");
+        AddUniqueDirectionCandidate(list, new Vector2(-1f, 0f), "西");
+
+        AddUniqueDirectionCandidate(list, new Vector2(Diag, -Diag), "东北");
+        AddUniqueDirectionCandidate(list, new Vector2(-Diag, -Diag), "西北");
+        AddUniqueDirectionCandidate(list, new Vector2(Diag, Diag), "东南");
+        AddUniqueDirectionCandidate(list, new Vector2(-Diag, Diag), "西南");
+
+        var playerRot = _objectTable.LocalPlayer?.Rotation ?? 0f;
+        var facingDir = new Vector2(MathF.Sin(playerRot), MathF.Cos(playerRot));
+        if (facingDir.LengthSquared() > 0.001f)
+        {
+            AddUniqueDirectionCandidate(list, Vector2.Normalize(facingDir), "当前朝向兜底");
+        }
+
+        return list;
+    }
+
+    private static void AddUniqueDirectionCandidate(List<(Vector2 Dir, string Label)> list, Vector2 dir, string label)
+    {
+        foreach (var (existingDir, _) in list)
+        {
+            if (Vector2.Dot(existingDir, dir) >= 0.96f)
+            {
+                return;
+            }
+        }
+
+        list.Add((dir, label));
+    }
+
+    private bool ProbeWalkableFloorAlongDirection(
+        Vector3 playerPos,
+        Vector2 dirXz,
+        out Vector3 furthestFloorPoint,
+        out float maxReachableDist)
+    {
+        furthestFloorPoint = Vector3.Zero;
+        maxReachableDist = 0f;
+
+        if (dirXz.LengthSquared() < 0.001f)
+        {
+            return false;
+        }
+
+        var unitXz = Vector2.Normalize(dirXz);
+        var dir3 = new Vector3(unitXz.X, 0f, unitXz.Y);
+        ReadOnlySpan<float> probeDistances = [4f, 8f, 12f, 16f];
+
+        foreach (var d in probeDistances)
+        {
+            var samplePos = playerPos + (dir3 * d);
+            var floor = _vnavmesh.PointOnFloor(samplePos, false, 2.5f);
+            if (!floor.HasValue)
+            {
+                break;
+            }
+
+            var f = floor.Value;
+            if (MathF.Abs(f.Y - playerPos.Y) > 2.5f)
+            {
+                break;
+            }
+
+            var horizOffset = Vector2.Distance(
+                new Vector2(samplePos.X, samplePos.Z),
+                new Vector2(f.X, f.Z));
+            if (horizOffset >= 1.8f)
+            {
+                break;
+            }
+
+            furthestFloorPoint = f;
+            maxReachableDist = d;
+        }
+
+        return maxReachableDist > 0f;
+    }
+
+    private bool IsEntryDirectionBlocked(Vector2 dirXz)
+    {
+        if (dirXz.LengthSquared() < 0.001f)
+        {
+            return false;
+        }
+
+        var unit = Vector2.Normalize(dirXz);
+        foreach (var blocked in _dungeonBlockedEntryDirections)
+        {
+            if (Vector2.Dot(blocked, unit) >= 0.90f)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void BlockEntryAdvanceDirection(Vector2 dirXz, ulong objectId)
+    {
+        if (objectId != 0)
+        {
+            _dungeonBlockedEntryObjectIds.Add(objectId);
+        }
+
+        if (dirXz.LengthSquared() > 0.001f && !IsEntryDirectionBlocked(dirXz))
+        {
+            _dungeonBlockedEntryDirections.Add(Vector2.Normalize(dirXz));
+        }
+    }
+
+    private void SetActiveEntryAdvanceTarget(
+        Vector2 dirXz,
+        Vector3 targetPos,
+        ulong objectId,
+        bool isTargetableObj,
+        string label,
+        Vector2 playerXz)
+    {
+        _dungeonHasActiveAdvanceTarget = true;
+        _dungeonActiveAdvanceDir = dirXz.LengthSquared() > 0.001f ? Vector2.Normalize(dirXz) : new Vector2(0f, -1f);
+        _dungeonActiveAdvanceTargetPos = targetPos;
+        _dungeonActiveAdvanceObjectId = objectId;
+        _dungeonActiveAdvanceIsTargetableObj = isTargetableObj;
+        _dungeonActiveAdvanceLabel = label;
+        _dungeonAdvanceCheckPosXz = playerXz;
+        _dungeonAdvanceProgressTimestampUtc = DateTime.UtcNow;
+        _dungeonLastForwardProbeUtc = DateTime.MinValue;
+    }
+
+    private void ClearActiveEntryAdvanceTarget()
+    {
+        _dungeonHasActiveAdvanceTarget = false;
+        _dungeonActiveAdvanceDir = Vector2.Zero;
+        _dungeonActiveAdvanceTargetPos = Vector3.Zero;
+        _dungeonActiveAdvanceObjectId = 0;
+        _dungeonActiveAdvanceIsTargetableObj = false;
+        _dungeonActiveAdvanceLabel = string.Empty;
+        _dungeonAdvanceProgressTimestampUtc = DateTime.MinValue;
+        _dungeonLastForwardProbeUtc = DateTime.MinValue;
+    }
+
+    private void ResetDungeonEntryAdvanceTracking()
+    {
+        _dungeonBlockedEntryDirections.Clear();
+        _dungeonBlockedEntryObjectIds.Clear();
+        ClearActiveEntryAdvanceTarget();
     }
 
     private void TickDungeonMoveToObjective()
@@ -3939,6 +4338,13 @@ public sealed class HuntStateMachine : IDisposable
         _condition[ConditionFlag.WatchingCutscene] ||
         _condition[ConditionFlag.WatchingCutscene78] ||
         _condition[ConditionFlag.Occupied38] ||
+        _condition[ConditionFlag.Occupied39];
+
+    private bool IsTransitioningOrOccupiedInEvent() =>
+        IsBetweenAreas() ||
+        IsInCutscene() ||
+        _condition[ConditionFlag.OccupiedInEvent] ||
+        _condition[ConditionFlag.Occupied33] ||
         _condition[ConditionFlag.Occupied39];
 
     private bool IsActionDelayActive() => DateTime.UtcNow < _nextActionAllowedAtUtc;

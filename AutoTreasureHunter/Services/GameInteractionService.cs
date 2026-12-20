@@ -150,10 +150,29 @@ public sealed unsafe class GameInteractionService
 
     private static readonly string[] ExitKeywords =
     [
+        "退出",
         "离开",
         "出口",
         "退场",
+        "返回",
         "Exit",
+        "Leave",
+        "Return",
+    ];
+
+    private static readonly string[] DungeonEntryTeleporterKeywords =
+    [
+        "传送",
+        "魔纹",
+        "光阵",
+        "装置",
+        "移动",
+        "转移",
+        "Teleporter",
+        "Portal",
+        "Pad",
+        "Platform",
+        "Shift",
     ];
 
     private static readonly string[] DoorExcludeKeywords =
@@ -168,9 +187,11 @@ public sealed unsafe class GameInteractionService
         "转盘",
         "开关",
         "转移",
+        "退出",
         "离开",
         "出口",
         "退场",
+        "返回",
         "Portal",
         "Coffer",
         "Chest",
@@ -178,6 +199,8 @@ public sealed unsafe class GameInteractionService
         "Invocation",
         "Crux",
         "Exit",
+        "Leave",
+        "Return",
     ];
 
     private static readonly string[] RevivePromptKeywords =
@@ -1505,9 +1528,157 @@ public sealed unsafe class GameInteractionService
         return best;
     }
 
+    public Vector3? FindDungeonEntryAdvanceTarget(out bool isSameFloorEventObj, float maxRange = 140f) =>
+        FindDungeonEntryAdvanceTarget(
+            excludedObjectIds: null,
+            out isSameFloorEventObj,
+            out _,
+            out _,
+            out _,
+            maxRange);
+
+    public Vector3? FindDungeonEntryAdvanceTarget(
+        IReadOnlySet<ulong>? excludedObjectIds,
+        out bool isSameFloorEventObj,
+        out string targetName,
+        out ulong targetObjectId,
+        out bool isTargetable,
+        float maxRange = 140f)
+    {
+        isSameFloorEventObj = false;
+        targetName = string.Empty;
+        targetObjectId = 0;
+        isTargetable = false;
+
+        var playerPos = GetPlayerPosition();
+        var playerXz = new Vector2(playerPos.X, playerPos.Z);
+
+        IGameObject? bestSameFloor = null;
+        var bestSameFloorPriority = int.MaxValue;
+        var bestSameFloorDist = float.MaxValue;
+
+        IGameObject? bestFarObjective = null;
+        var bestFarPriority = int.MaxValue;
+        var bestFarDist = float.MaxValue;
+
+        try
+        {
+            foreach (var obj in _objectTable)
+            {
+                if (obj == null || !obj.IsValid())
+                {
+                    continue;
+                }
+
+                if (excludedObjectIds != null && excludedObjectIds.Contains(obj.GameObjectId))
+                {
+                    continue;
+                }
+
+                if (obj.ObjectKind is not (ObjectKind.EventObj or ObjectKind.Treasure))
+                {
+                    continue;
+                }
+
+                var dist = Vector3.Distance(playerPos, obj.Position);
+                if (dist > maxRange)
+                {
+                    continue;
+                }
+
+                var name = obj.Name.TextValue?.Trim() ?? string.Empty;
+                if (!string.IsNullOrEmpty(name) && ContainsAnyKeyword(name, ExitKeywords))
+                {
+                    continue;
+                }
+
+                var horizDist = Vector2.Distance(playerXz, new Vector2(obj.Position.X, obj.Position.Z));
+
+                // (a) Same-floor non-exit EventObj (|dY| <= 5m): prefer entry teleporter keywords, then other named non-exit EventObjs.
+                if (obj.ObjectKind == ObjectKind.EventObj &&
+                    MathF.Abs(obj.Position.Y - playerPos.Y) <= 5f &&
+                    !string.IsNullOrEmpty(name) &&
+                    horizDist >= 0.8f)
+                {
+                    var hasTeleporterKeyword = ContainsAnyKeyword(name, DungeonEntryTeleporterKeywords);
+                    var priority = hasTeleporterKeyword
+                        ? (obj.IsTargetable ? 0 : 1)
+                        : (obj.IsTargetable ? 2 : 3);
+
+                    if (priority < bestSameFloorPriority ||
+                        (priority == bestSameFloorPriority && dist < bestSameFloorDist))
+                    {
+                        bestSameFloor = obj;
+                        bestSameFloorPriority = priority;
+                        bestSameFloorDist = dist;
+                    }
+                }
+
+                // (b) Broad-range (up to maxRange, any height) chest / summoning altar / door to determine horizontal advance direction.
+                if (horizDist >= 1.5f)
+                {
+                    var isChest = obj.ObjectKind == ObjectKind.Treasure ||
+                                  (obj.ObjectKind == ObjectKind.EventObj &&
+                                   !string.IsNullOrEmpty(name) &&
+                                   ContainsAnyKeyword(name, ChestKeywords));
+                    var isAltar = !isChest &&
+                                  obj.ObjectKind == ObjectKind.EventObj &&
+                                  !string.IsNullOrEmpty(name) &&
+                                  ContainsAnyKeyword(name, AltarKeywords);
+                    var isDoor = !isChest &&
+                                 !isAltar &&
+                                 obj.ObjectKind == ObjectKind.EventObj &&
+                                 !string.IsNullOrEmpty(name) &&
+                                 ContainsAnyKeyword(name, DoorKeywords) &&
+                                 !ContainsAnyKeyword(name, DoorExcludeKeywords);
+
+                    if (isChest || isAltar || isDoor)
+                    {
+                        var basePriority = (isChest || isAltar) ? 0 : 2;
+                        var farPriority = basePriority + (obj.IsTargetable ? 0 : 1);
+                        if (farPriority < bestFarPriority ||
+                            (farPriority == bestFarPriority && dist < bestFarDist))
+                        {
+                            bestFarObjective = obj;
+                            bestFarPriority = farPriority;
+                            bestFarDist = dist;
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, "FindDungeonEntryAdvanceTarget failed.");
+        }
+
+        if (bestSameFloor != null)
+        {
+            isSameFloorEventObj = true;
+            targetName = bestSameFloor.Name.TextValue?.Trim() ?? string.Empty;
+            targetObjectId = bestSameFloor.GameObjectId;
+            isTargetable = bestSameFloor.IsTargetable;
+            return bestSameFloor.Position;
+        }
+
+        if (bestFarObjective != null)
+        {
+            isSameFloorEventObj = false;
+            targetName = string.IsNullOrWhiteSpace(bestFarObjective.Name.TextValue)
+                ? bestFarObjective.ObjectKind.ToString()
+                : bestFarObjective.Name.TextValue.Trim();
+            targetObjectId = bestFarObjective.GameObjectId;
+            isTargetable = bestFarObjective.IsTargetable;
+            return bestFarObjective.Position;
+        }
+
+        return null;
+    }
+
     public string DescribeNearbyDungeonObjects(float maxRange = DungeonScanRadius)
     {
         var playerPos = GetPlayerPosition();
+        var posPrefix = $"Pos({playerPos.X:F1},{playerPos.Y:F1},{playerPos.Z:F1})";
         var items = new List<(string Label, float Distance)>();
 
         try
@@ -1541,11 +1712,11 @@ public sealed unsafe class GameInteractionService
 
         if (items.Count == 0)
         {
-            return "无任何 Treasure/EventObj 对象";
+            return $"{posPrefix}；无任何 Treasure/EventObj 对象";
         }
 
         items.Sort(static (a, b) => a.Distance.CompareTo(b.Distance));
-        return string.Join("；", items.Take(8).Select(static i => i.Label));
+        return $"{posPrefix}；{string.Join("；", items.Take(8).Select(static i => i.Label))}";
     }
 
     public IBattleChara? FindNearbyHostileEnemy(float maxRange = 50f, bool aggroOnly = false)
