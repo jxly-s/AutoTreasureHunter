@@ -54,6 +54,7 @@ public sealed unsafe class GameInteractionService
 
     private const uint AutoAttackActionId = 7;
     private const uint DismountGeneralActionId = 23;
+    private const uint ChocoboSaddlebagMainCommandId = 79;
     private const uint UseInventoryItemExtraParam = 65535;
     private const ulong SelfOrDefaultTargetId = 0xE0000000;
 
@@ -1135,6 +1136,114 @@ public sealed unsafe class GameInteractionService
         return closed;
     }
 
+    public bool IsSaddlebagWindowOpen()
+    {
+        return IsAddonVisibleAndReady("InventoryBuddy") || IsAddonVisibleAndReady("InventoryBuddy2");
+    }
+
+    public bool TryOpenSaddlebag(bool preferAgentFallback = false)
+    {
+        try
+        {
+            if (IsSaddlebagWindowOpen())
+            {
+                return true;
+            }
+
+            if (_condition[ConditionFlag.InCombat] ||
+                _condition[ConditionFlag.Casting] ||
+                _condition[ConditionFlag.Casting87] ||
+                _condition[ConditionFlag.BetweenAreas] ||
+                _condition[ConditionFlag.BetweenAreas51] ||
+                _condition[ConditionFlag.OccupiedInEvent] ||
+                _condition[ConditionFlag.Occupied33] ||
+                IsAnyMarketAddonOpen() ||
+                IsMailWindowOpen())
+            {
+                return false;
+            }
+
+            if (!preferAgentFallback && TryOpenSaddlebagViaMainCommand())
+            {
+                return true;
+            }
+
+            if (TryOpenSaddlebagViaAgent())
+            {
+                return true;
+            }
+
+            if (preferAgentFallback && TryOpenSaddlebagViaMainCommand())
+            {
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, "TryOpenSaddlebag failed.");
+        }
+
+        return false;
+    }
+
+    public bool CloseSaddlebagWindow()
+    {
+        var closed = false;
+        try
+        {
+            closed |= TryCloseAddonByName("InventoryBuddy2");
+            closed |= TryCloseAddonByName("InventoryBuddy");
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "CloseSaddlebagWindow failed.");
+        }
+
+        return closed;
+    }
+
+    private bool TryOpenSaddlebagViaMainCommand()
+    {
+        try
+        {
+            var actionManager = ActionManager.Instance();
+            if (actionManager != null &&
+                actionManager->UseAction(ActionType.MainCommand, ChocoboSaddlebagMainCommandId))
+            {
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "UseAction(ActionType.MainCommand, 79) failed.");
+        }
+
+        return false;
+    }
+
+    private bool TryOpenSaddlebagViaAgent()
+    {
+        try
+        {
+            var agentModule = AgentModule.Instance();
+            if (agentModule != null)
+            {
+                var agent = agentModule->GetAgentByInternalId(AgentId.InventoryBuddy);
+                if (agent != null)
+                {
+                    agent->Show();
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "AgentId.InventoryBuddy->Show() fallback failed.");
+        }
+
+        return false;
+    }
+
     public IGameObject? FindFieldTreasureChest()
     {
         var chests = FindAllLootChests(DungeonScanRadius);
@@ -1575,6 +1684,21 @@ public sealed unsafe class GameInteractionService
             return GenericHelpers.TryGetAddonByName<AtkUnitBase>(addonName, out var addon) &&
                    addon != null &&
                    addon->IsVisible;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsAddonVisibleAndReady(string addonName)
+    {
+        try
+        {
+            return GenericHelpers.TryGetAddonByName<AtkUnitBase>(addonName, out var addon) &&
+                   addon != null &&
+                   addon->IsVisible &&
+                   GenericHelpers.IsAddonReady(addon);
         }
         catch
         {

@@ -36,6 +36,12 @@ public sealed class HuntStateMachine : IDisposable
         BuyForMainBag,
     }
 
+    private enum SaddlebagDepositOutcome
+    {
+        Pending,
+        FallbackToDirectDecipher,
+    }
+
     private static readonly IReadOnlyDictionary<uint, Vector3> CityMoogleAnchors = new Dictionary<uint, Vector3>
     {
         [129] = new(-83.5f, 18.8f, 10.2f),   // 利姆萨·罗敏萨下层甲板大水晶旁邮差
@@ -91,6 +97,7 @@ public sealed class HuntStateMachine : IDisposable
     private DateTime _mailTeleportIssuedUtc = DateTime.MinValue;
     private uint _mailTeleportOriginTerritoryId;
     private bool _mailDiagLogged;
+    private bool _wasMailWindowOpen;
     private DateTime _mailWindowOpenedUtc = DateTime.MinValue;
     private DateTime _mailStageEnteredUtc = DateTime.UtcNow;
     private MailPackStage _mailPackStage = MailPackStage.ClaimForSaddlebag;
@@ -100,6 +107,7 @@ public sealed class HuntStateMachine : IDisposable
     private DateTime _marketTeleportIssuedUtc = DateTime.MinValue;
     private uint _marketTeleportOriginTerritoryId;
     private bool _marketDiagLogged;
+    private bool _wasMarketAddonOpen;
     private DateTime _marketBoardOpenedUtc = DateTime.MinValue;
     private DateTime _marketStageEnteredUtc = DateTime.UtcNow;
     private MarketPackStage _marketPackStage = MarketPackStage.BuyForSaddlebag;
@@ -112,6 +120,12 @@ public sealed class HuntStateMachine : IDisposable
     private bool _marketResultDiagLogged;
     private MarketBuyAttemptStatus _lastMarketBuyStatus = MarketBuyAttemptStatus.WaitingForListings;
     private string _lastMarketBuyDiag = string.Empty;
+
+    // Saddlebag window & item sync transient tracking
+    private DateTime _saddlebagWindowOpenedUtc = DateTime.MinValue;
+    private DateTime _saddlebagOperationStartedUtc = DateTime.MinValue;
+    private int _saddlebagOpenAttempts;
+    private bool _saddlebagMoveDispatched;
 
     // Field hunt transient tracking
     private bool _fieldTeleportCompleted;
@@ -591,14 +605,17 @@ public sealed class HuntStateMachine : IDisposable
         _mailTeleportIssuedUtc = DateTime.MinValue;
         _mailTeleportOriginTerritoryId = 0;
         _mailDiagLogged = false;
+        _wasMailWindowOpen = false;
         _mailPackStage = MailPackStage.ClaimForSaddlebag;
         _marketTeleportIssued = false;
         _marketTeleportIssuedUtc = DateTime.MinValue;
         _marketTeleportOriginTerritoryId = 0;
         _marketDiagLogged = false;
+        _wasMarketAddonOpen = false;
         _marketPackStage = MarketPackStage.BuyForSaddlebag;
         ResetMarketSearchTracking();
         ResetMarketResultTracking();
+        ResetSaddlebagTracking();
         _fieldTeleportCompleted = false;
         _chocoboSummonAttempts = 0;
         _portalRecordedForCurrentMap = false;
@@ -659,6 +676,10 @@ public sealed class HuntStateMachine : IDisposable
         if (changed)
         {
             _log.Debug($"[HuntStateMachine] {_currentState} -> {nextState}");
+            var keepSaddlebagWindowTimestamp =
+                _currentState is HuntState.RestockSaddlebagMove or HuntState.RestockSaddlebagWaitSync &&
+                nextState is HuntState.RestockSaddlebagMove or HuntState.RestockSaddlebagWaitSync;
+            ResetSaddlebagTracking(preserveOpenWindowTimestamp: keepSaddlebagWindowTimestamp);
         }
 
         _currentState = nextState;
@@ -848,6 +869,8 @@ public sealed class HuntStateMachine : IDisposable
         {
             _interaction.CloseMailAddons();
             _interaction.CloseMarketAddons();
+            _interaction.CloseSaddlebagWindow();
+            ResetSaddlebagTracking();
             PauseAndAlert(
                 "卡死看门狗暂停告警",
                 $"状态 [{_currentState.GetDisplayName()}] 连续 {WatchdogService.MaxRescueAttempts} 次超时自救未恢复，已自动暂停。");
@@ -1176,15 +1199,79 @@ public sealed class HuntStateMachine : IDisposable
 
     private void TickRestockSaddlebagMove()
     {
+        if (IsBetweenAreas())
+        {
+            return;
+        }
+
         var mapItemId = TreasureMapData.GetTierInfo(_config.SelectedMapTier).ItemId;
         if (_inventory.CountInMainBag(mapItemId) > 0)
         {
+            _interaction.CloseSaddlebagWindow();
             TransitionTo(HuntState.DecipherMap);
+            return;
+        }
+
+        if (_interaction.IsMailWindowOpen())
+        {
+            if (CanAttemptAction(0.8))
+            {
+                _interaction.CloseMailAddons();
+                ScheduleActionDelay();
+            }
+
+            return;
+        }
+
+        if (_interaction.IsAnyMarketAddonOpen())
+        {
+            if (CanAttemptAction(0.8))
+            {
+                _interaction.CloseMarketAddons();
+                ScheduleActionDelay();
+            }
+
+            return;
+        }
+
+        if (_condition[ConditionFlag.InCombat] ||
+            _condition[ConditionFlag.OccupiedInEvent] ||
+            _condition[ConditionFlag.Occupied33] ||
+            IsCasting())
+        {
+            return;
+        }
+
+        if (!_interaction.IsSaddlebagWindowOpen())
+        {
+            _saddlebagWindowOpenedUtc = DateTime.MinValue;
+            if (CanAttemptAction(1.0))
+            {
+                var preferAgent = _saddlebagOpenAttempts > 0;
+                _saddlebagOpenAttempts++;
+                if (_interaction.TryOpenSaddlebag(preferAgent) && _saddlebagOpenAttempts == 1)
+                {
+                    _watchdog.RecordRescueSuccess();
+                }
+            }
+
+            return;
+        }
+
+        if (_saddlebagWindowOpenedUtc == DateTime.MinValue)
+        {
+            _saddlebagWindowOpenedUtc = DateTime.UtcNow;
+        }
+
+        if (!_inventory.IsSaddlebagLoaded() ||
+            (DateTime.UtcNow - _saddlebagWindowOpenedUtc).TotalSeconds < 0.5)
+        {
             return;
         }
 
         if (_inventory.CountInSaddlebag(mapItemId) <= 0)
         {
+            _interaction.CloseSaddlebagWindow();
             TransitionTo(HuntState.RestockCheck);
             return;
         }
@@ -1200,8 +1287,25 @@ public sealed class HuntStateMachine : IDisposable
         var mapItemId = TreasureMapData.GetTierInfo(_config.SelectedMapTier).ItemId;
         if (_inventory.CountInMainBag(mapItemId) > 0)
         {
-            _stats.AddLog("陆行鸟鞍囊宝图已进入主背包，开始解读。");
+            if (_interaction.IsSaddlebagWindowOpen() && (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds < 4.0)
+            {
+                if (CanAttemptAction(0.5))
+                {
+                    _interaction.CloseSaddlebagWindow();
+                }
+
+                return;
+            }
+
+            _interaction.CloseSaddlebagWindow();
+            _stats.AddLog("陆行鸟鞍囊宝图已进入主背包，已关闭鞍囊并开始解读。");
             TransitionTo(HuntState.DecipherMap);
+            return;
+        }
+
+        if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 2.5)
+        {
+            TransitionTo(HuntState.RestockSaddlebagMove, resetWatchdogCounter: false);
         }
     }
 
@@ -1340,6 +1444,7 @@ public sealed class HuntStateMachine : IDisposable
     {
         if (_interaction.IsMailWindowOpen())
         {
+            _wasMailWindowOpen = true;
             _mailWindowOpenedUtc = DateTime.UtcNow;
             SetMailPackStage(MailPackStage.ClaimForSaddlebag);
             TransitionTo(HuntState.RestockMailPackFullLoad);
@@ -1370,8 +1475,16 @@ public sealed class HuntStateMachine : IDisposable
         var tierInfo = TreasureMapData.GetTierInfo(_config.SelectedMapTier);
         var mapItemId = tierInfo.ItemId;
 
+        var mailWindowOpen = _interaction.IsMailWindowOpen();
+        if (mailWindowOpen && !_wasMailWindowOpen)
+        {
+            _mailWindowOpenedUtc = DateTime.UtcNow;
+        }
+
+        _wasMailWindowOpen = mailWindowOpen;
+
         // Allow InfoProxyLetter 1.0s after window opens to populate mail list.
-        if (_interaction.IsMailWindowOpen() && (DateTime.UtcNow - _mailWindowOpenedUtc).TotalSeconds < 1.0)
+        if (mailWindowOpen && (DateTime.UtcNow - _mailWindowOpenedUtc).TotalSeconds < 1.0)
         {
             return;
         }
@@ -1380,12 +1493,7 @@ public sealed class HuntStateMachine : IDisposable
         {
             case MailPackStage.ClaimForSaddlebag:
             {
-                var canPackSaddlebag = _config.EnableSaddlebagRestock &&
-                                       _inventory.IsSaddlebagLoaded() &&
-                                       _inventory.CountInSaddlebag(mapItemId) == 0 &&
-                                       _inventory.FindFirstEmptySaddlebagSlot() != null;
-
-                if (!canPackSaddlebag)
+                if (!ShouldAttemptSaddlebagPack(mapItemId))
                 {
                     SetMailPackStage(MailPackStage.ClaimForDecipher);
                     return;
@@ -1394,6 +1502,35 @@ public sealed class HuntStateMachine : IDisposable
                 if (_inventory.CountInMainBag(mapItemId) > 0)
                 {
                     SetMailPackStage(MailPackStage.MoveClaimedToSaddlebag);
+                    return;
+                }
+
+                if (_interaction.IsSaddlebagWindowOpen())
+                {
+                    if (CanAttemptAction(0.8))
+                    {
+                        _interaction.CloseSaddlebagWindow();
+                        ScheduleActionDelay();
+                    }
+
+                    return;
+                }
+
+                if (!mailWindowOpen)
+                {
+                    var moogle = _interaction.FindDeliveryMoogle();
+                    if (moogle == null || Vector3.Distance(GetPlayerPosition(), moogle.Position) > 4.0f)
+                    {
+                        TransitionTo(HuntState.RestockMailNavToMoogle);
+                        return;
+                    }
+
+                    if (CanAttemptAction(1.2))
+                    {
+                        _interaction.InteractWithObject(moogle);
+                        ScheduleActionDelay();
+                    }
+
                     return;
                 }
 
@@ -1415,7 +1552,6 @@ public sealed class HuntStateMachine : IDisposable
                 if (CanAttemptAction(1.4))
                 {
                     _interaction.TakeMailAttachment(mailMatch.Value.LetterIndex, mailMatch.Value.AttachmentSlot);
-                    SetMailPackStage(MailPackStage.MoveClaimedToSaddlebag);
                 }
 
                 break;
@@ -1425,11 +1561,18 @@ public sealed class HuntStateMachine : IDisposable
             {
                 if (_inventory.CountInSaddlebag(mapItemId) > 0 && _inventory.CountInMainBag(mapItemId) == 0)
                 {
+                    _interaction.CloseSaddlebagWindow();
+                    if (_saddlebagMoveDispatched)
+                    {
+                        _stats.AddLog($"邮箱满载打包 [1/3]：已将 1 张 [{tierInfo.DisplayName}] 存入陆行鸟鞍囊。");
+                    }
+
+                    ScheduleActionDelay();
                     SetMailPackStage(MailPackStage.ClaimForDecipher);
                     return;
                 }
 
-                if (_inventory.CountInMainBag(mapItemId) == 0)
+                if (!_saddlebagMoveDispatched && _inventory.CountInMainBag(mapItemId) == 0)
                 {
                     if ((DateTime.UtcNow - _mailStageEnteredUtc).TotalSeconds > 4.0)
                     {
@@ -1439,18 +1582,29 @@ public sealed class HuntStateMachine : IDisposable
                     return;
                 }
 
-                if (CanAttemptAction(1.0))
+                if (mailWindowOpen)
                 {
-                    if (_inventory.TryMoveFromMainBagToSaddlebag(mapItemId))
+                    if (CanAttemptAction(0.8))
                     {
-                        _stats.AddLog($"邮箱满载打包 [1/3]：已将 1 张 [{tierInfo.DisplayName}] 存入陆行鸟鞍囊。");
-                        SetMailPackStage(MailPackStage.ClaimForDecipher);
+                        _interaction.CloseMailAddons();
+                        ScheduleActionDelay();
                     }
-                    else if ((DateTime.UtcNow - _mailStageEnteredUtc).TotalSeconds > 3.5)
-                    {
-                        // Saddlebag rejected move while mailbox open; decipher this map directly.
-                        SetMailPackStage(MailPackStage.CloseMailToDecipher);
-                    }
+
+                    return;
+                }
+
+                if (_condition[ConditionFlag.InCombat] ||
+                    _condition[ConditionFlag.OccupiedInEvent] ||
+                    _condition[ConditionFlag.Occupied33] ||
+                    IsCasting())
+                {
+                    return;
+                }
+
+                if (DriveSaddlebagDepositAfterWindowsClosed(tierInfo) == SaddlebagDepositOutcome.FallbackToDirectDecipher)
+                {
+                    ScheduleActionDelay();
+                    SetMailPackStage(MailPackStage.CloseMailToDecipher);
                 }
 
                 break;
@@ -1458,15 +1612,64 @@ public sealed class HuntStateMachine : IDisposable
 
             case MailPackStage.ClaimForDecipher:
             {
+                if (_interaction.IsSaddlebagWindowOpen())
+                {
+                    if (CanAttemptAction(0.8))
+                    {
+                        _interaction.CloseSaddlebagWindow();
+                        ScheduleActionDelay();
+                    }
+
+                    return;
+                }
+
                 if (_mapResolver.HasActiveDecipheredMap())
                 {
-                    SetMailPackStage(MailPackStage.ClaimForMainBag);
+                    SetMailPackStage(MailPackStage.ReopenMailForMainBag);
                     return;
                 }
 
                 if (_inventory.CountInMainBag(mapItemId) > 0)
                 {
                     SetMailPackStage(MailPackStage.CloseMailToDecipher);
+                    return;
+                }
+
+                if (!mailWindowOpen)
+                {
+                    var moogle = _interaction.FindDeliveryMoogle();
+                    if (moogle == null)
+                    {
+                        if (_inventory.CountInSaddlebag(mapItemId) > 0)
+                        {
+                            _stats.AddLog("未找到附近邮差续领第 2 张宝图，转入陆行鸟鞍囊取图解读。");
+                            TransitionTo(HuntState.RestockSaddlebagMove);
+                            return;
+                        }
+
+                        TransitionTo(HuntState.RestockMailNavToMoogle);
+                        return;
+                    }
+
+                    if (Vector3.Distance(GetPlayerPosition(), moogle.Position) > 4.0f)
+                    {
+                        if (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.0)
+                        {
+                            var dest = _vnavmesh.PointOnFloor(moogle.Position, false, 3.5f) ?? moogle.Position;
+                            _vnavmesh.MoveTo(dest, fly: false);
+                            _lastMoveIssuedUtc = DateTime.UtcNow;
+                        }
+
+                        return;
+                    }
+
+                    _vnavmesh.Stop();
+                    if (CanAttemptAction(1.2))
+                    {
+                        _interaction.InteractWithObject(moogle);
+                        ScheduleActionDelay();
+                    }
+
                     return;
                 }
 
@@ -1502,7 +1705,18 @@ public sealed class HuntStateMachine : IDisposable
 
             case MailPackStage.CloseMailToDecipher:
             {
-                if (_interaction.IsMailWindowOpen())
+                if (_interaction.IsSaddlebagWindowOpen())
+                {
+                    if (CanAttemptAction(0.8))
+                    {
+                        _interaction.CloseSaddlebagWindow();
+                        ScheduleActionDelay();
+                    }
+
+                    return;
+                }
+
+                if (mailWindowOpen)
                 {
                     if (CanAttemptAction(0.8))
                     {
@@ -1624,6 +1838,7 @@ public sealed class HuntStateMachine : IDisposable
     {
         _mailPackStage = stage;
         _mailStageEnteredUtc = DateTime.UtcNow;
+        ResetSaddlebagTracking();
         _watchdog.RecordRescueSuccess();
     }
 
@@ -1761,6 +1976,7 @@ public sealed class HuntStateMachine : IDisposable
     {
         if (_interaction.IsAnyMarketAddonOpen())
         {
+            _wasMarketAddonOpen = true;
             _marketBoardOpenedUtc = DateTime.UtcNow;
             SetMarketPackStage(MarketPackStage.BuyForSaddlebag);
             TransitionTo(HuntState.RestockMarketBuyFullLoad);
@@ -1804,7 +2020,15 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (_interaction.IsAnyMarketAddonOpen() && (DateTime.UtcNow - _marketBoardOpenedUtc).TotalSeconds < 0.8)
+        var marketAddonOpen = _interaction.IsAnyMarketAddonOpen();
+        if (marketAddonOpen && !_wasMarketAddonOpen)
+        {
+            _marketBoardOpenedUtc = DateTime.UtcNow;
+        }
+
+        _wasMarketAddonOpen = marketAddonOpen;
+
+        if (marketAddonOpen && (DateTime.UtcNow - _marketBoardOpenedUtc).TotalSeconds < 0.8)
         {
             return;
         }
@@ -1813,12 +2037,7 @@ public sealed class HuntStateMachine : IDisposable
         {
             case MarketPackStage.BuyForSaddlebag:
             {
-                var needSaddlebagMap = _config.EnableSaddlebagRestock &&
-                                       _inventory.IsSaddlebagLoaded() &&
-                                       _inventory.CountInSaddlebag(mapItemId) == 0 &&
-                                       _inventory.FindFirstEmptySaddlebagSlot() != null;
-
-                if (!needSaddlebagMap)
+                if (!ShouldAttemptSaddlebagPack(mapItemId))
                 {
                     SetMarketPackStage(MarketPackStage.BuyForDecipher);
                     return;
@@ -1830,6 +2049,17 @@ public sealed class HuntStateMachine : IDisposable
                     return;
                 }
 
+                if (_interaction.IsSaddlebagWindowOpen())
+                {
+                    if (CanAttemptAction(0.8))
+                    {
+                        _interaction.CloseSaddlebagWindow();
+                        ScheduleActionDelay();
+                    }
+
+                    return;
+                }
+
                 TryDriveMarketPurchase(tierInfo);
                 break;
             }
@@ -1838,11 +2068,18 @@ public sealed class HuntStateMachine : IDisposable
             {
                 if (_inventory.CountInSaddlebag(mapItemId) > 0 && _inventory.CountInMainBag(mapItemId) == 0)
                 {
+                    _interaction.CloseSaddlebagWindow();
+                    if (_saddlebagMoveDispatched)
+                    {
+                        _stats.AddLog($"市场满载买图 [1/3]：已购买并将 1 张 [{tierInfo.DisplayName}] 放入陆行鸟鞍囊。");
+                    }
+
+                    ScheduleActionDelay();
                     SetMarketPackStage(MarketPackStage.BuyForDecipher);
                     return;
                 }
 
-                if (_inventory.CountInMainBag(mapItemId) == 0)
+                if (!_saddlebagMoveDispatched && _inventory.CountInMainBag(mapItemId) == 0)
                 {
                     if ((DateTime.UtcNow - _marketStageEnteredUtc).TotalSeconds > 3.5)
                     {
@@ -1852,7 +2089,7 @@ public sealed class HuntStateMachine : IDisposable
                     return;
                 }
 
-                if (_interaction.IsAnyMarketAddonOpen())
+                if (marketAddonOpen)
                 {
                     if (CanAttemptAction(0.8))
                     {
@@ -1863,23 +2100,18 @@ public sealed class HuntStateMachine : IDisposable
                     return;
                 }
 
-                if (_condition[ConditionFlag.OccupiedInEvent] || _condition[ConditionFlag.Occupied33])
+                if (_condition[ConditionFlag.InCombat] ||
+                    _condition[ConditionFlag.OccupiedInEvent] ||
+                    _condition[ConditionFlag.Occupied33] ||
+                    IsCasting())
                 {
                     return;
                 }
 
-                if (CanAttemptAction(1.0))
+                if (DriveSaddlebagDepositAfterWindowsClosed(tierInfo) == SaddlebagDepositOutcome.FallbackToDirectDecipher)
                 {
-                    if (_inventory.TryMoveFromMainBagToSaddlebag(mapItemId))
-                    {
-                        _stats.AddLog($"市场满载买图 [1/3]：已购买并将 1 张 [{tierInfo.DisplayName}] 放入陆行鸟鞍囊。");
-                        ScheduleActionDelay();
-                        SetMarketPackStage(MarketPackStage.BuyForDecipher);
-                    }
-                    else if ((DateTime.UtcNow - _marketStageEnteredUtc).TotalSeconds > 4.0)
-                    {
-                        SetMarketPackStage(MarketPackStage.CloseBoardToDecipher);
-                    }
+                    ScheduleActionDelay();
+                    SetMarketPackStage(MarketPackStage.CloseBoardToDecipher);
                 }
 
                 break;
@@ -1887,6 +2119,17 @@ public sealed class HuntStateMachine : IDisposable
 
             case MarketPackStage.BuyForDecipher:
             {
+                if (_interaction.IsSaddlebagWindowOpen())
+                {
+                    if (CanAttemptAction(0.8))
+                    {
+                        _interaction.CloseSaddlebagWindow();
+                        ScheduleActionDelay();
+                    }
+
+                    return;
+                }
+
                 if (_mapResolver.HasActiveDecipheredMap())
                 {
                     SetMarketPackStage(MarketPackStage.ReopenBoardForMainBag);
@@ -1905,7 +2148,18 @@ public sealed class HuntStateMachine : IDisposable
 
             case MarketPackStage.CloseBoardToDecipher:
             {
-                if (_interaction.IsAnyMarketAddonOpen())
+                if (_interaction.IsSaddlebagWindowOpen())
+                {
+                    if (CanAttemptAction(0.8))
+                    {
+                        _interaction.CloseSaddlebagWindow();
+                        ScheduleActionDelay();
+                    }
+
+                    return;
+                }
+
+                if (marketAddonOpen)
                 {
                     if (CanAttemptAction(0.8))
                     {
@@ -2246,7 +2500,108 @@ public sealed class HuntStateMachine : IDisposable
         _marketStageEnteredUtc = DateTime.UtcNow;
         ResetMarketSearchTracking();
         ResetMarketResultTracking();
+        ResetSaddlebagTracking();
         _watchdog.RecordRescueSuccess();
+    }
+
+    private bool ShouldAttemptSaddlebagPack(uint mapItemId)
+    {
+        if (!_config.EnableSaddlebagRestock)
+        {
+            return false;
+        }
+
+        if (!_inventory.IsSaddlebagLoaded())
+        {
+            return true;
+        }
+
+        return _inventory.CountInSaddlebag(mapItemId) == 0 &&
+               _inventory.FindFirstEmptySaddlebagSlot() != null;
+    }
+
+    private void ResetSaddlebagTracking(bool preserveOpenWindowTimestamp = false)
+    {
+        if (!preserveOpenWindowTimestamp || !_interaction.IsSaddlebagWindowOpen())
+        {
+            _saddlebagWindowOpenedUtc = DateTime.MinValue;
+        }
+
+        _saddlebagOperationStartedUtc = DateTime.MinValue;
+        _saddlebagOpenAttempts = 0;
+        _saddlebagMoveDispatched = false;
+    }
+
+    private SaddlebagDepositOutcome DriveSaddlebagDepositAfterWindowsClosed(MapTierInfo tierInfo)
+    {
+        var mapItemId = tierInfo.ItemId;
+
+        if (_saddlebagOperationStartedUtc == DateTime.MinValue)
+        {
+            _saddlebagOperationStartedUtc = DateTime.UtcNow;
+        }
+
+        if ((DateTime.UtcNow - _saddlebagOperationStartedUtc).TotalSeconds > 8.0)
+        {
+            _interaction.CloseSaddlebagWindow();
+            _stats.AddLog($"放入陆行鸟鞍囊超时未确认（8s），关闭鞍囊改为直接解读主背包 [{tierInfo.DisplayName}]。");
+            return SaddlebagDepositOutcome.FallbackToDirectDecipher;
+        }
+
+        if (!_interaction.IsSaddlebagWindowOpen())
+        {
+            _saddlebagWindowOpenedUtc = DateTime.MinValue;
+            if (CanAttemptAction(1.0))
+            {
+                var preferAgent = _saddlebagOpenAttempts > 0;
+                _saddlebagOpenAttempts++;
+                if (_interaction.TryOpenSaddlebag(preferAgent))
+                {
+                    _watchdog.RecordRescueSuccess();
+                }
+            }
+
+            return SaddlebagDepositOutcome.Pending;
+        }
+
+        if (_saddlebagWindowOpenedUtc == DateTime.MinValue)
+        {
+            _saddlebagWindowOpenedUtc = DateTime.UtcNow;
+        }
+
+        if (!_inventory.IsSaddlebagLoaded() ||
+            (DateTime.UtcNow - _saddlebagWindowOpenedUtc).TotalSeconds < 0.5)
+        {
+            return SaddlebagDepositOutcome.Pending;
+        }
+
+        if (!_saddlebagMoveDispatched)
+        {
+            if (_inventory.CountInSaddlebag(mapItemId) > 0)
+            {
+                _interaction.CloseSaddlebagWindow();
+                _stats.AddLog($"打开陆行鸟鞍囊后检测到鞍囊内已有 [{tierInfo.DisplayName}]，关闭鞍囊改为直接解读主背包宝图。");
+                return SaddlebagDepositOutcome.FallbackToDirectDecipher;
+            }
+
+            if (_inventory.FindFirstEmptySaddlebagSlot() == null)
+            {
+                _interaction.CloseSaddlebagWindow();
+                _stats.AddLog("打开陆行鸟鞍囊后检测到鞍囊已无空位，关闭鞍囊改为直接解读主背包宝图。");
+                return SaddlebagDepositOutcome.FallbackToDirectDecipher;
+            }
+        }
+
+        if (_inventory.CountInMainBag(mapItemId) > 0 && CanAttemptAction(1.5))
+        {
+            if (_inventory.TryMoveFromMainBagToSaddlebag(mapItemId))
+            {
+                _saddlebagMoveDispatched = true;
+                _watchdog.RecordRescueSuccess();
+            }
+        }
+
+        return SaddlebagDepositOutcome.Pending;
     }
 
     private void TickDecipherMap()
