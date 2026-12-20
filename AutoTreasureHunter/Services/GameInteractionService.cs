@@ -174,6 +174,15 @@ public sealed unsafe class GameInteractionService
         "Shift",
     ];
 
+    private static readonly string[] DungeonEntryExcludeKeywords =
+    [
+        "捷径",
+        "Shortcut",
+        "起点",
+        "入口",
+        "Start",
+    ];
+
     private static readonly string[] DoorExcludeKeywords =
     [
         "魔纹",
@@ -1899,13 +1908,15 @@ public sealed unsafe class GameInteractionService
 
                 var horizDist = Vector2.Distance(playerXz, new Vector2(obj.Position.X, obj.Position.Z));
 
-                // (a) Same-floor non-exit EventObj (|dY| <= 5m): prefer entry teleporter keywords, then other named non-exit EventObjs (excluding doors/chests).
+                // (a) Same-floor non-exit EventObj (|dY| <= 5m): prefer entry teleporter keywords, then other named non-exit EventObjs
+                // (excluding shortcuts/spawn markers, doors, chests, and underfoot objects < 1.5m).
                 if (obj.ObjectKind == ObjectKind.EventObj &&
                     MathF.Abs(obj.Position.Y - playerPos.Y) <= 5f &&
                     !string.IsNullOrEmpty(name) &&
+                    !ContainsAnyKeyword(name, DungeonEntryExcludeKeywords) &&
                     !ContainsAnyKeyword(name, DoorKeywords) &&
                     !ContainsAnyKeyword(name, ChestKeywords) &&
-                    horizDist >= 0.8f)
+                    horizDist >= 1.5f)
                 {
                     var hasTeleporterKeyword = ContainsAnyKeyword(name, DungeonEntryTeleporterKeywords);
                     var priority = hasTeleporterKeyword
