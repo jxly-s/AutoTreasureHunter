@@ -2090,7 +2090,16 @@ public sealed class HuntStateMachine : IDisposable
                 {
                     _marketBuyClickedForCurrentStage = true;
                     _marketResultDiagLogged = false;
-                    _stats.AddLog($"市场板最低单价 {unitPrice:N0} 金币（上限 {maxUnitPrice:N0}），已点击购买第 1 项。");
+                    if (unitPrice > 0)
+                    {
+                        var limitText = maxUnitPrice > 0 ? $"{maxUnitPrice:N0}" : "不限";
+                        _stats.AddLog($"市场板最低单价 {unitPrice:N0} 金币（上限 {limitText}），已点击购买第 1 项。");
+                    }
+                    else
+                    {
+                        _stats.AddLog("市场板未解析到单价但无价格上限限制，已直接点击购买第 1 项。");
+                    }
+
                     _watchdog.RecordRescueSuccess();
                     ScheduleActionDelay();
                     return;
