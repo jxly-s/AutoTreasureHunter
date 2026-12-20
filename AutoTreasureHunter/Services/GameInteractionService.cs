@@ -267,17 +267,29 @@ public sealed unsafe class GameInteractionService
 
     private static readonly string[] SaddlebagRetrievePrimaryKeywords =
     [
+        "从陆行鸟鞍囊取回",
+        "从陆行鸟鞍囊中取回",
+        "从陆行鸟鞍囊取出",
+        "从陆行鸟鞍囊移出",
+        "取回",
         "放回背包",
         "取出",
         "移至物品栏",
         "放入背包",
+        "移回背包",
         "Place in Inventory",
         "Return to Inventory",
+        "Remove from Saddlebag",
         "Retrieve",
     ];
 
     private static readonly string[] SaddlebagRetrieveFallbackKeywords =
     [
+        "从陆行鸟鞍囊",
+        "陆行鸟鞍囊",
+        "背包",
+        "物品栏",
+        "Saddlebag",
         "Inventory",
     ];
 
