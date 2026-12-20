@@ -924,7 +924,7 @@ public sealed unsafe class GameInteractionService
                 return false;
             }
 
-            if (resultAddon->ListItemsCount == 0)
+            if (resultAddon->Results == null || resultAddon->Results->ListLength == 0)
             {
                 return false;
             }
