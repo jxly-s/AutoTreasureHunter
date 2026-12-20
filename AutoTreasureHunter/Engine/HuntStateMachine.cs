@@ -87,6 +87,7 @@ public sealed class HuntStateMachine : IDisposable
 
     // Mail restock transient tracking
     private bool _mailTeleportIssued;
+    private bool _mailRestockArrivedAtDestination;
     private DateTime _mailTeleportIssuedUtc = DateTime.MinValue;
     private uint _mailTeleportOriginTerritoryId;
     private bool _mailDiagLogged;
@@ -102,6 +103,10 @@ public sealed class HuntStateMachine : IDisposable
     private DateTime _marketBoardOpenedUtc = DateTime.MinValue;
     private DateTime _marketStageEnteredUtc = DateTime.UtcNow;
     private MarketPackStage _marketPackStage = MarketPackStage.BuyForSaddlebag;
+    private int _marketSearchAttempts;
+    private bool _marketSearchSubmitted;
+    private DateTime _marketSearchSubmittedUtc = DateTime.MinValue;
+    private bool _marketSearchResultCountLogged;
 
     // Field hunt transient tracking
     private bool _fieldTeleportCompleted;
@@ -577,6 +582,7 @@ public sealed class HuntStateMachine : IDisposable
         _targetAetheryte = null;
         _navDestination = Vector3.Zero;
         _mailTeleportIssued = false;
+        _mailRestockArrivedAtDestination = false;
         _mailTeleportIssuedUtc = DateTime.MinValue;
         _mailTeleportOriginTerritoryId = 0;
         _mailDiagLogged = false;
@@ -586,6 +592,7 @@ public sealed class HuntStateMachine : IDisposable
         _marketTeleportOriginTerritoryId = 0;
         _marketDiagLogged = false;
         _marketPackStage = MarketPackStage.BuyForSaddlebag;
+        ResetMarketSearchTracking();
         _fieldTeleportCompleted = false;
         _chocoboSummonAttempts = 0;
         _portalRecordedForCurrentMap = false;
@@ -1101,6 +1108,7 @@ public sealed class HuntStateMachine : IDisposable
             case EmptyMapRestockMode.MailThenMarket:
             case EmptyMapRestockMode.MailOnly:
                 _mailTeleportIssued = false;
+                _mailRestockArrivedAtDestination = false;
                 _mailTeleportIssuedUtc = DateTime.MinValue;
                 _mailTeleportOriginTerritoryId = _clientState.TerritoryType;
                 _mailDiagLogged = false;
@@ -1110,8 +1118,9 @@ public sealed class HuntStateMachine : IDisposable
                 return;
 
             case EmptyMapRestockMode.MarketDirect:
+                _mailRestockArrivedAtDestination = false;
                 _stats.AddLog($"主背包与鞍囊均无 [{tierInfo.DisplayName}]，按配置跳过邮箱，直接前往市场布告板购买。");
-                BeginMarketBoardRestock(tierInfo);
+                BeginMarketBoardRestock(tierInfo, fromMailFallback: false);
                 return;
 
             case EmptyMapRestockMode.StopWhenEmpty:
@@ -1123,19 +1132,34 @@ public sealed class HuntStateMachine : IDisposable
         }
     }
 
-    private void BeginMarketBoardRestock(MapTierInfo tierInfo)
+    private void BeginMarketBoardRestock(MapTierInfo tierInfo, bool fromMailFallback = false)
     {
         _marketTeleportIssued = false;
         _marketTeleportIssuedUtc = DateTime.MinValue;
         _marketTeleportOriginTerritoryId = _clientState.TerritoryType;
         _marketDiagLogged = false;
         _marketPackStage = MarketPackStage.BuyForSaddlebag;
+        ResetMarketSearchTracking();
 
-        var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(_config.MarketRestockDestination);
-        var nearbyBoard = _interaction.FindMarketBoard();
-        if (nearbyBoard != null || (targetTerritoryId != 0 && _clientState.TerritoryType == targetTerritoryId))
+        // Exception: when falling back from mailbox to market board at the exact same destination
+        // that this round's mail step already arrived at, reuse that arrival without re-teleporting.
+        var canReuseMailArrival = fromMailFallback &&
+                                  _mailRestockArrivedAtDestination &&
+                                  _config.MarketRestockDestination == _config.MailRestockDestination;
+
+        if (canReuseMailArrival)
         {
-            _stats.AddLog($"当前区域已可直达市场布告板，直接前往购买 [{tierInfo.DisplayName}]（买1入鞍囊 → 买1原地解读 → 买1入主背包）。");
+            _stats.AddLog($"市场板目的地 [{_config.MarketRestockDestination.GetDisplayName()}] 与本轮刚到达的邮箱目的地一致，免重复传送，直接寻找市场布告板购买 [{tierInfo.DisplayName}]。");
+            TransitionTo(HuntState.RestockMarketNavToBoard);
+            return;
+        }
+
+        // For major cities, only skip teleport when TerritoryType strictly matches the target city.
+        // For PersonalHouse / FreeCompanyHouse (targetTerritoryId == 0), always teleport via Lifestream.
+        var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(_config.MarketRestockDestination);
+        if (targetTerritoryId != 0 && _clientState.TerritoryType == targetTerritoryId)
+        {
+            _stats.AddLog($"当前已身处目标主城 [{_config.MarketRestockDestination.GetDisplayName()}]，直接前往市场布告板购买 [{tierInfo.DisplayName}]（买1入鞍囊 → 买1原地解读 → 买1入主背包）。");
             TransitionTo(HuntState.RestockMarketNavToBoard);
             return;
         }
@@ -1184,33 +1208,36 @@ public sealed class HuntStateMachine : IDisposable
 
         var destination = _config.MailRestockDestination;
         var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(destination);
-        var nearbyMoogle = _interaction.FindDeliveryMoogle();
 
-        // Already at destination city or a Delivery Moogle is already nearby: NEVER re-issue teleport.
-        if (nearbyMoogle != null || (targetTerritoryId != 0 && _clientState.TerritoryType == targetTerritoryId))
+        // Major city: only consider arrived when TerritoryType strictly matches the target city.
+        // Never skip teleport merely because an unrelated mailbox/moogle happens to be nearby.
+        if (targetTerritoryId != 0 && _clientState.TerritoryType == targetTerritoryId)
         {
             _mailTeleportIssued = false;
+            _mailRestockArrivedAtDestination = true;
             TransitionTo(HuntState.RestockMailNavToMoogle);
             return;
         }
 
         if (_mailTeleportIssued)
         {
-            // Housing destinations (/li home or /li fc) do not have a fixed static TerritoryId.
-            // Once Lifestream finishes and we are out of loading screens, proceed directly to locate the Moogle.
+            // PersonalHouse / FreeCompanyHouse: wait for Lifestream & zone load to settle,
+            // then proceed to scan for the mailbox once without re-issuing teleport.
             if (targetTerritoryId == 0)
             {
                 var elapsed = (DateTime.UtcNow - _mailTeleportIssuedUtc).TotalSeconds;
-                if (elapsed >= 3.0 || (_mailTeleportOriginTerritoryId != 0 && _clientState.TerritoryType != _mailTeleportOriginTerritoryId))
+                var zoneChanged = _mailTeleportOriginTerritoryId != 0 && _clientState.TerritoryType != _mailTeleportOriginTerritoryId;
+                if ((zoneChanged && elapsed >= 1.5) || elapsed >= 4.0)
                 {
                     _mailTeleportIssued = false;
+                    _mailRestockArrivedAtDestination = true;
                     TransitionTo(HuntState.RestockMailNavToMoogle);
                 }
 
                 return;
             }
 
-            // Still waiting for zone transition to target city; do not spam teleport every 6s.
+            // Still waiting for zone transition to target city; do not loop teleport.
             return;
         }
 
@@ -1371,7 +1398,7 @@ public sealed class HuntStateMachine : IDisposable
                     if (_config.EmptyMapRestockMode == EmptyMapRestockMode.MailThenMarket)
                     {
                         _stats.AddLog($"莫古力邮箱内未找到 [{tierInfo.DisplayName}]，自动转至市场布告板购买！");
-                        BeginMarketBoardRestock(tierInfo);
+                        BeginMarketBoardRestock(tierInfo, fromMailFallback: true);
                         return;
                     }
 
@@ -1444,7 +1471,7 @@ public sealed class HuntStateMachine : IDisposable
                     if (_config.EmptyMapRestockMode == EmptyMapRestockMode.MailThenMarket)
                     {
                         _stats.AddLog($"莫古力邮箱内未找到 [{tierInfo.DisplayName}]，自动转至市场布告板购买！");
-                        BeginMarketBoardRestock(tierInfo);
+                        BeginMarketBoardRestock(tierInfo, fromMailFallback: true);
                         return;
                     }
 
@@ -1568,7 +1595,7 @@ public sealed class HuntStateMachine : IDisposable
                     if (_config.EmptyMapRestockMode == EmptyMapRestockMode.MailThenMarket)
                     {
                         _stats.AddLog($"莫古力邮箱内未找到 [{tierInfo.DisplayName}]，自动转至市场布告板购买！");
-                        BeginMarketBoardRestock(tierInfo);
+                        BeginMarketBoardRestock(tierInfo, fromMailFallback: true);
                         return;
                     }
 
@@ -1607,9 +1634,10 @@ public sealed class HuntStateMachine : IDisposable
 
         var destination = _config.MarketRestockDestination;
         var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(destination);
-        var nearbyBoard = _interaction.FindMarketBoard();
 
-        if (nearbyBoard != null || (targetTerritoryId != 0 && _clientState.TerritoryType == targetTerritoryId))
+        // Major city: only consider arrived when TerritoryType strictly matches the target city.
+        // Never skip teleport merely because a market board happens to be nearby.
+        if (targetTerritoryId != 0 && _clientState.TerritoryType == targetTerritoryId)
         {
             _marketTeleportIssued = false;
             TransitionTo(HuntState.RestockMarketNavToBoard);
@@ -1621,7 +1649,8 @@ public sealed class HuntStateMachine : IDisposable
             if (targetTerritoryId == 0)
             {
                 var elapsed = (DateTime.UtcNow - _marketTeleportIssuedUtc).TotalSeconds;
-                if (elapsed >= 3.0 || (_marketTeleportOriginTerritoryId != 0 && _clientState.TerritoryType != _marketTeleportOriginTerritoryId))
+                var zoneChanged = _marketTeleportOriginTerritoryId != 0 && _clientState.TerritoryType != _marketTeleportOriginTerritoryId;
+                if ((zoneChanged && elapsed >= 1.5) || elapsed >= 4.0)
                 {
                     _marketTeleportIssued = false;
                     TransitionTo(HuntState.RestockMarketNavToBoard);
@@ -1985,12 +2014,14 @@ public sealed class HuntStateMachine : IDisposable
         if (_interaction.TryConfirmSelectYesno())
         {
             _stats.AddLog($"已确认购买 [{tierInfo.Name}]。");
+            ResetMarketSearchTracking();
             ScheduleActionDelay();
             return;
         }
 
         if (!_interaction.IsAnyMarketAddonOpen())
         {
+            ResetMarketSearchTracking();
             var board = _interaction.FindMarketBoard();
             if (board == null)
             {
@@ -2015,6 +2046,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_interaction.IsItemSearchResultOpen())
         {
+            ResetMarketSearchTracking();
             if (CanAttemptAction(1.4))
             {
                 if (_interaction.TryBuyLowestMarketListing(_config.MaxMarketUnitPrice, out var unitPrice, out var exceeded))
@@ -2034,19 +2066,100 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (CanAttemptAction(1.4))
+        // Wait until ItemSearch addon is visible and ready.
+        if (!_interaction.IsItemSearchReady())
         {
-            if (_interaction.TrySearchMarketItem(tierInfo.ItemId, tierInfo.Name))
+            return;
+        }
+
+        var resultCount = _interaction.GetMarketSearchResultCount();
+
+        if (_marketSearchSubmitted)
+        {
+            if (resultCount > 0)
             {
+                if (!_marketSearchResultCountLogged)
+                {
+                    _marketSearchResultCountLogged = true;
+                    _stats.AddLog($"搜索结果数: {resultCount}");
+                }
+
+                if (CanAttemptAction(1.0) &&
+                    _interaction.TrySelectMarketSearchResult(tierInfo.ItemId, tierInfo.Name, out var selectedIndex))
+                {
+                    _stats.AddLog($"已选中搜索结果第 {selectedIndex + 1} 项 [{tierInfo.Name}]，正在打开挂单列表...");
+                    _watchdog.RecordRescueSuccess();
+                    ScheduleActionDelay();
+                    return;
+                }
+            }
+
+            // Wait up to 5 seconds for search results to appear and open ItemSearchResult.
+            var elapsedSinceSearch = (DateTime.UtcNow - _marketSearchSubmittedUtc).TotalSeconds;
+            if (elapsedSinceSearch < 5.0)
+            {
+                return;
+            }
+
+            _stats.AddLog($"搜索结果等待超时 (5s)，搜索结果数: {resultCount}（第 {_marketSearchAttempts}/3 次）。");
+            _marketSearchSubmitted = false;
+            _marketSearchResultCountLogged = false;
+
+            if (_marketSearchAttempts >= 3)
+            {
+                _interaction.CloseMarketAddons();
+                ResetMarketSearchTracking();
+                PauseAndAlert(
+                    "市场板搜索失败",
+                    $"市场布告板连续 3 次聚焦搜索 [{tierInfo.Name}] 均未获得可打开的匹配结果，已关闭市场板并暂停。");
+                return;
+            }
+        }
+
+        if (_marketSearchAttempts >= 3)
+        {
+            _interaction.CloseMarketAddons();
+            ResetMarketSearchTracking();
+            PauseAndAlert(
+                "市场板搜索失败",
+                $"市场布告板连续 3 次聚焦搜索 [{tierInfo.Name}] 均失败，已关闭市场板并暂停。");
+            return;
+        }
+
+        if (CanAttemptAction(1.2))
+        {
+            _marketSearchAttempts++;
+            if (_interaction.TryFocusAndRunMarketSearch(tierInfo.Name, _marketSearchAttempts, out var detail))
+            {
+                _stats.AddLog($"已聚焦搜索栏并输入道具名：{tierInfo.Name}");
+                _stats.AddLog($"已执行搜索：{tierInfo.Name}（第 {_marketSearchAttempts}/3 次，{detail}）");
+                _marketSearchSubmitted = true;
+                _marketSearchSubmittedUtc = DateTime.UtcNow;
+                _marketSearchResultCountLogged = false;
+                _watchdog.RecordRescueSuccess();
+                ScheduleActionDelay();
+            }
+            else
+            {
+                _stats.AddLog($"聚焦搜索栏失败（第 {_marketSearchAttempts}/3 次）：{detail}");
                 ScheduleActionDelay();
             }
         }
+    }
+
+    private void ResetMarketSearchTracking()
+    {
+        _marketSearchAttempts = 0;
+        _marketSearchSubmitted = false;
+        _marketSearchSubmittedUtc = DateTime.MinValue;
+        _marketSearchResultCountLogged = false;
     }
 
     private void SetMarketPackStage(MarketPackStage stage)
     {
         _marketPackStage = stage;
         _marketStageEnteredUtc = DateTime.UtcNow;
+        ResetMarketSearchTracking();
         _watchdog.RecordRescueSuccess();
     }
 

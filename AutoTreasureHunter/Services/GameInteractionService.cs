@@ -16,6 +16,7 @@ using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.Event;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Client.UI.Info;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using InteropGenerator.Runtime;
@@ -689,6 +690,21 @@ public sealed unsafe class GameInteractionService
 
     public bool IsItemSearchOpen() => IsAddonOpen("ItemSearch");
 
+    public bool IsItemSearchReady()
+    {
+        try
+        {
+            return GenericHelpers.TryGetAddonByName<AddonItemSearch>("ItemSearch", out var addon) &&
+                   addon != null &&
+                   GenericHelpers.IsAddonReady(&addon->AtkUnitBase) &&
+                   addon->AtkUnitBase.IsVisible;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public bool IsItemSearchResultOpen() => IsAddonOpen("ItemSearchResult");
 
     public bool IsAnyMarketAddonOpen() => IsItemSearchOpen() || IsItemSearchResultOpen();
@@ -701,59 +717,196 @@ public sealed unsafe class GameInteractionService
         return closed;
     }
 
-    public bool TrySearchMarketItem(uint itemId, string exactItemName)
+    public int GetMarketSearchResultCount()
     {
-        if (string.IsNullOrWhiteSpace(exactItemName))
+        var count = 0;
+
+        try
         {
+            var agent = AgentItemSearch.Instance();
+            if (agent != null && agent->ItemCount > 0)
+            {
+                count = (int)agent->ItemCount;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "Failed to read AgentItemSearch.ItemCount.");
+        }
+
+        if (count > 0)
+        {
+            return count;
+        }
+
+        try
+        {
+            if (GenericHelpers.TryGetAddonByName<AddonItemSearch>("ItemSearch", out var addon) &&
+                addon != null &&
+                GenericHelpers.IsAddonReady(&addon->AtkUnitBase) &&
+                addon->AtkUnitBase.IsVisible)
+            {
+                count = CountVisibleListRows(&addon->AtkUnitBase);
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "Failed to read ItemSearch visible list count.");
+        }
+
+        return count;
+    }
+
+    public bool TryFocusAndRunMarketSearch(string pureItemName, int attemptNumber, out string detail)
+    {
+        detail = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(pureItemName))
+        {
+            detail = "道具名为空";
             return false;
         }
 
         try
         {
-            if (IsItemSearchResultOpen())
+            if (!GenericHelpers.TryGetAddonByName<AddonItemSearch>("ItemSearch", out var addon) ||
+                addon == null ||
+                !GenericHelpers.IsAddonReady(&addon->AtkUnitBase) ||
+                !addon->AtkUnitBase.IsVisible)
             {
-                return true;
-            }
-
-            if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("ItemSearch", out var itemSearchAddon) ||
-                itemSearchAddon == null ||
-                !GenericHelpers.IsAddonReady(itemSearchAddon) ||
-                !itemSearchAddon->IsVisible)
-            {
+                detail = "ItemSearch 窗口尚未就绪";
                 return false;
             }
 
-            var targetName = exactItemName.Trim();
+            var targetName = pureItemName.Trim();
+            var textInput = addon->SearchTextInput;
 
-            // 1. If the ItemSearch result list already shows the target item, click that row directly.
-            if (TryClickMatchingListRow(itemSearchAddon, targetName, callbackType: 5))
+            // 1. Focus the search text input node before setting text.
+            if (textInput != null)
             {
-                return true;
+                addon->AtkUnitBase.SetComponentFocusNode(&textInput->AtkComponentInputBase.AtkComponentBase);
+                if (textInput->OwnerNode != null)
+                {
+                    addon->AtkUnitBase.SetFocusNode((AtkResNode*)textInput->OwnerNode, true, 0);
+                }
+
+                textInput->SetText(targetName);
+            }
+            else
+            {
+                TrySetFirstVisibleTextInput(&addon->AtkUnitBase, targetName);
             }
 
-            // 2. Try AgentItemSearch direct item-id open/search via reflection if available in current structs.
-            if (itemId != 0 && MarketBoardAgentBridge.TrySearchByItemId(itemId))
+            // 2. Also sync AddonItemSearch.SearchText Utf8String so RunSearch uses the exact pure item name.
+            addon->SearchText.SetString(targetName);
+
+            // 3. Execute search via native RunSearch(false); on retries, apply fallback triggers if needed.
+            if (attemptNumber <= 1)
             {
-                return true;
+                addon->RunSearch(false);
+                detail = "RunSearch(false)";
+            }
+            else if (attemptNumber == 2)
+            {
+                addon->RunSearch(false);
+                var agent = AgentItemSearch.Instance();
+                if (agent == null || agent->ItemCount == 0)
+                {
+                    addon->RunSearch(true);
+                    Callback.Fire(&addon->AtkUnitBase, true, 0);
+                    detail = "RunSearch(false) + RunSearch(true)/Callback(0)";
+                }
+                else
+                {
+                    detail = "RunSearch(false)";
+                }
+            }
+            else
+            {
+                addon->RunSearch(false);
+                addon->RunSearch(true);
+                Callback.Fire(&addon->AtkUnitBase, true, 16, targetName);
+                Callback.Fire(&addon->AtkUnitBase, true, 0);
+                detail = "RunSearch + Callback(16/0) 兜底重试";
             }
 
-            // 3. Populate the ItemSearch text input component with the pure item name and trigger search.
-            var textSet = TrySetFirstVisibleTextInput(itemSearchAddon, targetName);
-            if (textSet)
-            {
-                Callback.Fire(itemSearchAddon, true, 0);
-                return true;
-            }
-
-            // 4. Fallback: send string search callback directly.
-            Callback.Fire(itemSearchAddon, true, 16, targetName);
             return true;
         }
         catch (Exception ex)
         {
-            _log.Error(ex, $"TrySearchMarketItem failed for ItemId={itemId}, Name='{exactItemName}'.");
+            _log.Error(ex, $"TryFocusAndRunMarketSearch failed for '{pureItemName}' (attempt {attemptNumber}).");
+            detail = $"异常: {ex.Message}";
             return false;
         }
+    }
+
+    public bool TrySelectMarketSearchResult(uint itemId, string pureItemName, out int selectedIndex)
+    {
+        selectedIndex = -1;
+
+        try
+        {
+            if (IsItemSearchResultOpen())
+            {
+                selectedIndex = 0;
+                return true;
+            }
+
+            if (!GenericHelpers.TryGetAddonByName<AddonItemSearch>("ItemSearch", out var addon) ||
+                addon == null ||
+                !GenericHelpers.IsAddonReady(&addon->AtkUnitBase) ||
+                !addon->AtkUnitBase.IsVisible)
+            {
+                return false;
+            }
+
+            // 1. Prefer exact ItemId lookup in AgentItemSearch.ItemBuffer.
+            if (itemId != 0)
+            {
+                var agent = AgentItemSearch.Instance();
+                if (agent != null && agent->ItemCount > 0)
+                {
+                    var idx = FindItemIndexInBuffer(agent->ItemBuffer, (int)agent->ItemCount, itemId);
+                    if (idx >= 0)
+                    {
+                        Callback.Fire(&addon->AtkUnitBase, true, 5, idx);
+                        selectedIndex = idx;
+                        return true;
+                    }
+                }
+            }
+
+            // 2. Fallback: exact pure item name match (then contains match) in ItemSearch result list.
+            if (!string.IsNullOrWhiteSpace(pureItemName))
+            {
+                var targetName = pureItemName.Trim();
+                if (TryClickMatchingListRow(&addon->AtkUnitBase, targetName, callbackType: 5, out selectedIndex))
+                {
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, $"TrySelectMarketSearchResult failed for ItemId={itemId}, Name='{pureItemName}'.");
+        }
+
+        return false;
+    }
+
+    public bool TrySearchMarketItem(uint itemId, string exactItemName)
+    {
+        if (IsItemSearchResultOpen())
+        {
+            return true;
+        }
+
+        if (TrySelectMarketSearchResult(itemId, exactItemName, out _))
+        {
+            return true;
+        }
+
+        return TryFocusAndRunMarketSearch(exactItemName, attemptNumber: 1, out _);
     }
 
     public bool TryBuyLowestMarketListing(int maxUnitPrice, out int unitPrice, out bool exceededMaxPrice)
@@ -763,15 +916,20 @@ public sealed unsafe class GameInteractionService
 
         try
         {
-            if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("ItemSearchResult", out var resultAddon) ||
+            if (!GenericHelpers.TryGetAddonByName<AddonItemSearchResult>("ItemSearchResult", out var resultAddon) ||
                 resultAddon == null ||
-                !GenericHelpers.IsAddonReady(resultAddon) ||
-                !resultAddon->IsVisible)
+                !GenericHelpers.IsAddonReady(&resultAddon->AtkUnitBase) ||
+                !resultAddon->AtkUnitBase.IsVisible)
             {
                 return false;
             }
 
-            if (!TryReadLowestMarketPrice(resultAddon, out unitPrice))
+            if (resultAddon->ListItemsCount == 0)
+            {
+                return false;
+            }
+
+            if (!TryReadLowestMarketPrice(&resultAddon->AtkUnitBase, out unitPrice))
             {
                 // Listings are still loading from the server or none exist yet.
                 return false;
@@ -784,7 +942,7 @@ public sealed unsafe class GameInteractionService
             }
 
             // Click listing index 0 (lowest unit price) to open the SelectYesno purchase confirmation.
-            Callback.Fire(resultAddon, true, 2, 0);
+            Callback.Fire(&resultAddon->AtkUnitBase, true, 2, 0);
             return true;
         }
         catch (Exception ex)
@@ -1403,8 +1561,80 @@ public sealed unsafe class GameInteractionService
         return false;
     }
 
-    private static bool TryClickMatchingListRow(AtkUnitBase* addon, string targetName, int callbackType)
+    private static int FindItemIndexInBuffer(uint* buffer, int count, uint targetItemId)
     {
+        if (buffer == null || count <= 0 || targetItemId == 0)
+        {
+            return -1;
+        }
+
+        var limit = Math.Min(count, 200);
+        for (var i = 0; i < limit; i++)
+        {
+            if (buffer[i] == targetItemId)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int FindItemIndexInBuffer(ReadOnlySpan<uint> buffer, int count, uint targetItemId)
+    {
+        if (count <= 0 || targetItemId == 0)
+        {
+            return -1;
+        }
+
+        var limit = Math.Min(Math.Min(count, buffer.Length), 200);
+        for (var i = 0; i < limit; i++)
+        {
+            if (buffer[i] == targetItemId)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int CountVisibleListRows(AtkUnitBase* addon)
+    {
+        if (addon == null || addon->UldManager.NodeList == null)
+        {
+            return 0;
+        }
+
+        var maxRows = 0;
+        var count = addon->UldManager.NodeListCount;
+        for (var i = 0; i < count; i++)
+        {
+            var node = addon->UldManager.NodeList[i];
+            if (node == null || !node->IsVisible() || (int)node->Type < 1000)
+            {
+                continue;
+            }
+
+            var compNode = (AtkComponentNode*)node;
+            if (compNode->Component == null || compNode->Component->GetComponentType() != ComponentType.List)
+            {
+                continue;
+            }
+
+            var list = (AtkComponentList*)compNode->Component;
+            if (list->ListLength > maxRows)
+            {
+                maxRows = list->ListLength;
+            }
+        }
+
+        return maxRows;
+    }
+
+    private static bool TryClickMatchingListRow(AtkUnitBase* addon, string targetName, int callbackType, out int matchedIndex)
+    {
+        matchedIndex = -1;
         if (addon == null || addon->UldManager.NodeList == null)
         {
             return false;
@@ -1431,7 +1661,9 @@ public sealed unsafe class GameInteractionService
                 continue;
             }
 
-            var maxScan = Math.Min(list->ListLength, 32);
+            var maxScan = Math.Min(list->ListLength, 64);
+            var containsFallback = -1;
+
             for (var rowIdx = 0; rowIdx < maxScan; rowIdx++)
             {
                 var renderer = list->ItemRendererList[rowIdx].AtkComponentListItemRenderer;
@@ -1440,13 +1672,30 @@ public sealed unsafe class GameInteractionService
                     continue;
                 }
 
-                var rowText = ExtractAllTextFromComponent(&renderer->AtkComponentButton.AtkComponentBase);
-                if (!string.IsNullOrWhiteSpace(rowText) &&
-                    rowText.Contains(targetName, StringComparison.Ordinal))
+                var rowText = ExtractAllTextFromComponent(&renderer->AtkComponentButton.AtkComponentBase).Trim();
+                if (string.IsNullOrWhiteSpace(rowText))
+                {
+                    continue;
+                }
+
+                if (string.Equals(rowText, targetName, StringComparison.Ordinal))
                 {
                     Callback.Fire(addon, true, callbackType, rowIdx);
+                    matchedIndex = rowIdx;
                     return true;
                 }
+
+                if (containsFallback < 0 && rowText.Contains(targetName, StringComparison.Ordinal))
+                {
+                    containsFallback = rowIdx;
+                }
+            }
+
+            if (containsFallback >= 0)
+            {
+                Callback.Fire(addon, true, callbackType, containsFallback);
+                matchedIndex = containsFallback;
+                return true;
             }
         }
 
