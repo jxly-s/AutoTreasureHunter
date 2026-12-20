@@ -3,7 +3,7 @@
     "Author": "AutoTreasureHunter",
     "Name": "AutoTreasureHunter",
     "InternalName": "AutoTreasureHunter",
-    "AssemblyVersion": "0.1.7.0",
+    "AssemblyVersion": "0.1.9.0",
     "Description": "《最终幻想14》国服单人自动挖宝与宝物库下底（选门型/转盘型）流程调度器，通过 IPC 与指令联动 vnavmesh、Lifestream、RSR/AEAssist/Wrath Combo 与 BossMod AI。",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/jxly-s/AutoTreasureHunter",
@@ -20,10 +20,10 @@
     "CanUnloadAsync": false,
     "LoadPriority": 0,
     "Punchline": "FF14 国服单人自动挖宝与宝物库下底流程调度器",
-    "DownloadLinkInstall": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.1.7/latest.zip",
-    "DownloadLinkTesting": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.1.7/latest.zip",
-    "DownloadLinkUpdate": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.1.7/latest.zip",
-    "LastUpdate": 1797696276,
+    "DownloadLinkInstall": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.1.9/latest.zip",
+    "DownloadLinkTesting": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.1.9/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.1.9/latest.zip",
+    "LastUpdate": 1797747968,
     "DownloadCount": 0
   }
 ]
