@@ -171,6 +171,8 @@ public sealed class HuntStateMachine : IDisposable
     private bool _dungeonFullClearRecorded;
     private DateTime? _combatClearSinceUtc;
     private int _lastKnownDungeonChestCount;
+    private int _highLowDeclineAttempts;
+    private bool _wasHighLowActive;
     private ulong _selectedDoorId;
     private Vector3 _selectedDoorPosition;
     private Vector3 _preDoorPlayerPosition;
@@ -709,6 +711,8 @@ public sealed class HuntStateMachine : IDisposable
         _dungeonFullClearRecorded = false;
         _combatClearSinceUtc = null;
         _lastKnownDungeonChestCount = 0;
+        _highLowDeclineAttempts = 0;
+        _wasHighLowActive = false;
         _selectedDoorId = 0;
         ResetCorridorAdvanceTracking();
         _returnHomeDispatched = false;
@@ -760,6 +764,8 @@ public sealed class HuntStateMachine : IDisposable
                 nextState is HuntState.RestockSaddlebagMove or HuntState.RestockSaddlebagWaitSync;
             ResetSaddlebagTracking(preserveOpenWindowTimestamp: keepSaddlebagWindowTimestamp);
             ResetApproachTracking();
+            _highLowDeclineAttempts = 0;
+            _wasHighLowActive = false;
 
             if (nextState == HuntState.DungeonWaitZoneSettle)
             {
@@ -1013,6 +1019,7 @@ public sealed class HuntStateMachine : IDisposable
     private void PerformWatchdogRescue()
     {
         if (IsTransitioningOrOccupiedInEvent() ||
+            _interaction.IsTreasureHighLowOpen() ||
             (_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType) &&
              !IsDungeonDutyStarted() &&
              (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds < 18.0))
@@ -3608,7 +3615,7 @@ public sealed class HuntStateMachine : IDisposable
 
     private void TickDungeonScanRoom()
     {
-        if (IsTransitioningOrOccupiedInEvent())
+        if (IsBetweenAreas())
         {
             if (_dungeonAdvanceProgressTimestampUtc != DateTime.MinValue)
             {
@@ -3624,6 +3631,21 @@ public sealed class HuntStateMachine : IDisposable
             _fieldTeleportCompleted = false;
             ResetDungeonEntryAdvanceTracking();
             TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        if (TryHandleDungeonHighLowTrap(alwaysConfirmYesno: false))
+        {
+            return;
+        }
+
+        if (IsTransitioningOrOccupiedInEvent())
+        {
+            if (_dungeonAdvanceProgressTimestampUtc != DateTime.MinValue)
+            {
+                _dungeonAdvanceProgressTimestampUtc = DateTime.UtcNow;
+            }
+
             return;
         }
 
@@ -4223,6 +4245,62 @@ public sealed class HuntStateMachine : IDisposable
         _corridorProgressTimestampUtc = DateTime.MinValue;
     }
 
+    private bool TryHandleDungeonHighLowTrap(bool alwaysConfirmYesno)
+    {
+        var highLowOpen = _interaction.IsTreasureHighLowOpen();
+        if (!highLowOpen)
+        {
+            _highLowDeclineAttempts = 0;
+        }
+        else
+        {
+            _wasHighLowActive = true;
+        }
+
+        if ((alwaysConfirmYesno || highLowOpen || _wasHighLowActive) &&
+            _interaction.TryConfirmSelectYesno())
+        {
+            _vnavmesh.Stop();
+            if (highLowOpen || _wasHighLowActive)
+            {
+                _stats.AddLog("已确认强欲陷阱【不挑战解除陷阱】弹窗，等待宝箱开启消失...");
+            }
+
+            _watchdog.RecordRescueSuccess();
+            ScheduleActionDelay();
+            return true;
+        }
+
+        if (highLowOpen)
+        {
+            _vnavmesh.Stop();
+            if (CanAttemptAction(0.9))
+            {
+                var attempt = _highLowDeclineAttempts++;
+                var clicked = _interaction.TryDeclineTreasureHighLow(attempt, out var diag);
+                _stats.AddLog(
+                    $"检测到强欲陷阱，自动选择【不挑战解除陷阱】... (第 {attempt + 1} 次，{(clicked ? "已触发" : "等待就绪")}：{diag})");
+                if (attempt < 4)
+                {
+                    _watchdog.RecordRescueSuccess();
+                }
+
+                ScheduleActionDelay();
+            }
+
+            return true;
+        }
+
+        if (_wasHighLowActive &&
+            !_condition[ConditionFlag.OccupiedInEvent] &&
+            !_condition[ConditionFlag.Occupied33])
+        {
+            _wasHighLowActive = false;
+        }
+
+        return false;
+    }
+
     private void TickDungeonMoveToObjective()
     {
         if (!IsBetweenAreas() && !_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
@@ -4268,11 +4346,22 @@ public sealed class HuntStateMachine : IDisposable
 
     private void TickDungeonInteractObjective()
     {
-        if (!IsBetweenAreas() && !_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        if (IsBetweenAreas())
+        {
+            return;
+        }
+
+        if (!_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
         {
             _stats.AddLog("转盘/机关触发驱逐退场，切回野外继续下一轮挖宝。");
             _fieldTeleportCompleted = false;
+            ResetDungeonEntryAdvanceTracking();
             TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        if (TryHandleDungeonHighLowTrap(alwaysConfirmYesno: true))
+        {
             return;
         }
 
@@ -4284,13 +4373,7 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (_interaction.TryConfirmSelectYesno())
-        {
-            ScheduleActionDelay();
-            return;
-        }
-
-        if (IsInCutscene() || IsBetweenAreas())
+        if (IsTransitioningOrOccupiedInEvent())
         {
             return;
         }
@@ -4394,7 +4477,7 @@ public sealed class HuntStateMachine : IDisposable
 
     private void TickDungeonLootAllChests()
     {
-        if (IsTransitioningOrOccupiedInEvent())
+        if (IsBetweenAreas())
         {
             return;
         }
@@ -4407,11 +4490,21 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
+        if (TryHandleDungeonHighLowTrap(alwaysConfirmYesno: true))
+        {
+            return;
+        }
+
         if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(35f) != null)
         {
             _vnavmesh.Stop();
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.DungeonCombat);
+            return;
+        }
+
+        if (IsTransitioningOrOccupiedInEvent())
+        {
             return;
         }
 
@@ -4466,15 +4559,54 @@ public sealed class HuntStateMachine : IDisposable
 
     private void TickDungeonSelectDoor()
     {
-        if (_condition[ConditionFlag.InCombat])
+        if (IsBetweenAreas())
+        {
+            return;
+        }
+
+        if (!_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType))
+        {
+            _fieldTeleportCompleted = false;
+            ResetDungeonEntryAdvanceTracking();
+            TransitionTo(HuntState.PreCheckBagAndDurability);
+            return;
+        }
+
+        if (TryHandleDungeonHighLowTrap(alwaysConfirmYesno: false))
+        {
+            return;
+        }
+
+        if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(35f) != null)
         {
             _vnavmesh.Stop();
+            _selectedDoorId = 0;
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.DungeonCombat);
             return;
         }
 
+        if (IsInCutscene())
+        {
+            return;
+        }
+
         IGameObject? door = _selectedDoorId != 0 ? _objectTable.SearchById(_selectedDoorId) : null;
+        var doorAnimStarted = door != null && door.IsValid() && !door.IsTargetable;
+        if (!doorAnimStarted)
+        {
+            var remainingChests = _interaction.FindAllLootChests(GameInteractionService.DungeonScanRadius);
+            if (remainingChests.Count > 0)
+            {
+                _vnavmesh.Stop();
+                _selectedDoorId = 0;
+                _lastKnownDungeonChestCount = remainingChests.Count;
+                _stats.AddLog($"选门阶段检测到房间内仍有 {remainingChests.Count} 个宝箱未开启，优先前往开完宝箱再选门！");
+                TransitionTo(HuntState.DungeonLootAllChests);
+                return;
+            }
+        }
+
         if (door == null || !door.IsValid())
         {
             var chosen = _interaction.SelectDungeonDoor(_config.DoorPreference);
@@ -4633,149 +4765,83 @@ public sealed class HuntStateMachine : IDisposable
         forward = Vector3.Normalize(forward);
 
         var playerXz = new Vector2(playerPos.X, playerPos.Z);
-        var directPadTarget = _selectedDoorPosition + (forward * 8f);
 
-        // Monitor regular MoveTo progress behind the door: if >= 1.5s with < 0.3m movement, switch to MoveDirect onto the pad.
-        if (!_corridorUseDirectMove && _corridorProgressTimestampUtc != DateTime.MinValue)
+        // Step progressively deeper behind the door [10m, 16m, 22m, 28m] so the player walks all the way
+        // through the doorway onto the rainbow teleporter pad (never stopping early at 6-8m).
+        ReadOnlySpan<float> probeDistances = [10f, 16f, 22f, 28f];
+        var stepIdx = Math.Clamp(_corridorProbeStepIndex, 0, probeDistances.Length - 1);
+        var stepDist = probeDistances[stepIdx];
+        var rawStepTarget = _selectedDoorPosition + (forward * stepDist);
+
+        Vector3? snappedTarget = null;
+        if (!_corridorUseDirectMove)
         {
-            var corridorMoved = Vector2.Distance(playerXz, _corridorProgressCheckPosXz);
-            if (corridorMoved >= 0.6f)
+            var snapped = _vnavmesh.PointOnFloor(rawStepTarget, false, 4.5f);
+            if (snapped.HasValue &&
+                MathF.Abs(snapped.Value.Y - playerPos.Y) <= 3.0f &&
+                Vector3.Dot(snapped.Value - _selectedDoorPosition, forward) >= stepDist - 3.5f)
             {
-                _corridorProgressCheckPosXz = playerXz;
-                _corridorProgressTimestampUtc = DateTime.UtcNow;
-            }
-            else if (!_vnavmesh.IsPathfinding() &&
-                     (DateTime.UtcNow - _corridorProgressTimestampUtc).TotalSeconds >= 1.5 &&
-                     corridorMoved < 0.3f)
-            {
-                _vnavmesh.Stop();
-                _corridorUseDirectMove = true;
-                _corridorProgressCheckPosXz = playerXz;
-                _corridorProgressTimestampUtc = DateTime.UtcNow;
-                _corridorEndReachedUtc = null;
-                if (!_corridorDirectFallbackLogged)
-                {
-                    _corridorDirectFallbackLogged = true;
-                    _stats.AddLog("门后走廊常规寻路 1.5s 位移不足，切换直走穿门踩传送阵 (8m)...");
-                }
-
-                _vnavmesh.MoveDirect(directPadTarget, fly: false);
-                _lastMoveIssuedUtc = DateTime.UtcNow;
-                return;
+                snappedTarget = snapped.Value;
             }
         }
 
-        if (_corridorUseDirectMove)
-        {
-            var directMoved = _corridorProgressTimestampUtc != DateTime.MinValue
-                ? Vector2.Distance(playerXz, _corridorProgressCheckPosXz)
-                : 0f;
-            if (directMoved >= 0.6f)
-            {
-                _corridorProgressCheckPosXz = playerXz;
-                _corridorProgressTimestampUtc = DateTime.UtcNow;
-            }
-
-            var directStalled = _corridorProgressTimestampUtc != DateTime.MinValue &&
-                                (DateTime.UtcNow - _corridorProgressTimestampUtc).TotalSeconds >= 2.5 &&
-                                directMoved < 0.5f;
-            var distToDirectXz = Vector2.Distance(playerXz, new Vector2(directPadTarget.X, directPadTarget.Z));
-            if (distToDirectXz <= 1.5f || directStalled)
-            {
-                _vnavmesh.Stop();
-                _corridorEndReachedUtc ??= DateTime.UtcNow;
-                if ((DateTime.UtcNow - _corridorEndReachedUtc.Value).TotalSeconds >= 2.5)
-                {
-                    ResetCorridorAdvanceTracking();
-                    _dungeonEntryPosition = playerPos;
-                    ResetDungeonEntryAdvanceTracking();
-                    TransitionTo(HuntState.DungeonScanRoom);
-                }
-
-                return;
-            }
-
-            _corridorEndReachedUtc = null;
-            if (ShouldIssueGroundMove(1.5, 2.5))
-            {
-                if (_corridorProgressTimestampUtc == DateTime.MinValue)
-                {
-                    _corridorProgressCheckPosXz = playerXz;
-                    _corridorProgressTimestampUtc = DateTime.UtcNow;
-                }
-
-                _vnavmesh.MoveDirect(directPadTarget, fly: false);
-                _lastMoveIssuedUtc = DateTime.UtcNow;
-            }
-
-            return;
-        }
-
-        // Probe near-to-far behind the door [6m, 10m, 15m, 22m] on the same floor so the player first steps
-        // cleanly onto the rainbow teleporter pad (~6-10m behind the door), advancing further only if not yet teleported.
-        Vector3? corridorTarget = null;
-        ReadOnlySpan<float> probeDistances = [6f, 10f, 15f, 22f];
-
-        for (var i = Math.Clamp(_corridorProbeStepIndex, 0, probeDistances.Length - 1); i < probeDistances.Length; i++)
-        {
-            var candidate = _selectedDoorPosition + (forward * probeDistances[i]);
-            var snapped = _vnavmesh.PointOnFloor(candidate, false, 4.5f);
-            if (!snapped.HasValue ||
-                MathF.Abs(snapped.Value.Y - playerPos.Y) > 3.0f ||
-                Vector3.Dot(snapped.Value - _selectedDoorPosition, forward) < 2.0f)
-            {
-                continue;
-            }
-
-            var distToPlayerXz = Vector2.Distance(playerXz, new Vector2(snapped.Value.X, snapped.Value.Z));
-            if (distToPlayerXz <= 1.8f && i < probeDistances.Length - 1)
-            {
-                _corridorProbeStepIndex = i + 1;
-                _lastMoveIssuedUtc = DateTime.MinValue;
-                _corridorEndReachedUtc = null;
-                _watchdog.RecordRescueSuccess();
-                continue;
-            }
-
-            corridorTarget = snapped.Value;
-            break;
-        }
-
-        if (!corridorTarget.HasValue && _corridorProbeStepIndex == 0)
-        {
-            var shortCandidate = _selectedDoorPosition + (forward * 4f);
-            var shortSnapped = _vnavmesh.PointOnFloor(shortCandidate, false, 3.5f);
-            if (shortSnapped.HasValue && MathF.Abs(shortSnapped.Value.Y - playerPos.Y) <= 3.0f)
-            {
-                corridorTarget = shortSnapped.Value;
-            }
-        }
-
-        // If PointOnFloor returned null for all probe points behind the door, fall back directly to MoveDirect(_selectedDoorPosition + forward * 8f).
-        if (!corridorTarget.HasValue &&
-            Vector2.Distance(playerXz, new Vector2(directPadTarget.X, directPadTarget.Z)) > 1.5f)
+        if (!snappedTarget.HasValue && !_corridorUseDirectMove)
         {
             _corridorUseDirectMove = true;
-            _corridorProgressCheckPosXz = playerXz;
-            _corridorProgressTimestampUtc = DateTime.UtcNow;
-            _corridorEndReachedUtc = null;
             if (!_corridorDirectFallbackLogged)
             {
                 _corridorDirectFallbackLogged = true;
-                _stats.AddLog("门后传送阵区域无导航网格，切换直走穿门踩传送阵 (8m)...");
+                _stats.AddLog($"门后 {stepDist:F0}m 无有效同层导航网格，持续直走穿门踩彩虹传送阵...");
             }
-
-            _vnavmesh.MoveDirect(directPadTarget, fly: false);
-            _lastMoveIssuedUtc = DateTime.UtcNow;
-            return;
         }
 
-        if (!corridorTarget.HasValue ||
-            Vector2.Distance(playerXz, new Vector2(corridorTarget.Value.X, corridorTarget.Value.Z)) <= 1.8f)
+        var activeTarget = _corridorUseDirectMove ? rawStepTarget : snappedTarget!.Value;
+        var distToTargetXz = Vector2.Distance(playerXz, new Vector2(activeTarget.X, activeTarget.Z));
+
+        // Advance through intermediate steps [10f -> 16f -> 22f -> 28f]; do not return to DungeonScanRoom before the final step!
+        while (distToTargetXz <= 1.8f && stepIdx < probeDistances.Length - 1)
+        {
+            stepIdx++;
+            _corridorProbeStepIndex = stepIdx;
+            _corridorEndReachedUtc = null;
+            _lastMoveIssuedUtc = DateTime.MinValue;
+            _corridorProgressCheckPosXz = playerXz;
+            _corridorProgressTimestampUtc = DateTime.UtcNow;
+            _watchdog.RecordRescueSuccess();
+
+            stepDist = probeDistances[stepIdx];
+            rawStepTarget = _selectedDoorPosition + (forward * stepDist);
+            snappedTarget = null;
+            if (!_corridorUseDirectMove)
+            {
+                var snapped = _vnavmesh.PointOnFloor(rawStepTarget, false, 4.5f);
+                if (snapped.HasValue &&
+                    MathF.Abs(snapped.Value.Y - playerPos.Y) <= 3.0f &&
+                    Vector3.Dot(snapped.Value - _selectedDoorPosition, forward) >= stepDist - 3.5f)
+                {
+                    snappedTarget = snapped.Value;
+                }
+                else
+                {
+                    _corridorUseDirectMove = true;
+                    if (!_corridorDirectFallbackLogged)
+                    {
+                        _corridorDirectFallbackLogged = true;
+                        _stats.AddLog($"门后 {stepDist:F0}m 无有效同层导航网格，切换直走继续穿门踩彩虹传送阵...");
+                    }
+                }
+            }
+
+            activeTarget = _corridorUseDirectMove ? rawStepTarget : snappedTarget!.Value;
+            distToTargetXz = Vector2.Distance(playerXz, new Vector2(activeTarget.X, activeTarget.Z));
+        }
+
+        // Only after reaching the final step (28m) and dwelling >= 3.0s without teleporting or finding new targets, return to DungeonScanRoom.
+        if (distToTargetXz <= 1.8f && stepIdx >= probeDistances.Length - 1)
         {
             _vnavmesh.Stop();
             _corridorEndReachedUtc ??= DateTime.UtcNow;
-            if ((DateTime.UtcNow - _corridorEndReachedUtc.Value).TotalSeconds >= 2.5)
+            if ((DateTime.UtcNow - _corridorEndReachedUtc.Value).TotalSeconds >= 3.0)
             {
                 ResetCorridorAdvanceTracking();
                 _dungeonEntryPosition = playerPos;
@@ -4786,8 +4852,73 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
+        // Monitor movement progress: switch MoveTo -> MoveDirect if stalled >= 1.5s (< 0.3m).
+        if (_corridorProgressTimestampUtc != DateTime.MinValue)
+        {
+            var corridorMoved = Vector2.Distance(playerXz, _corridorProgressCheckPosXz);
+            if (corridorMoved >= 0.6f)
+            {
+                _corridorProgressCheckPosXz = playerXz;
+                _corridorProgressTimestampUtc = DateTime.UtcNow;
+                _watchdog.RecordRescueSuccess();
+            }
+            else
+            {
+                var stallSec = (DateTime.UtcNow - _corridorProgressTimestampUtc).TotalSeconds;
+                if (!_corridorUseDirectMove &&
+                    !_vnavmesh.IsPathfinding() &&
+                    stallSec >= 1.5 &&
+                    corridorMoved < 0.3f)
+                {
+                    _vnavmesh.Stop();
+                    _corridorUseDirectMove = true;
+                    _corridorProgressCheckPosXz = playerXz;
+                    _corridorProgressTimestampUtc = DateTime.UtcNow;
+                    _corridorEndReachedUtc = null;
+                    if (!_corridorDirectFallbackLogged)
+                    {
+                        _corridorDirectFallbackLogged = true;
+                        _stats.AddLog($"门后走廊常规寻路 1.5s 位移不足，切换直走穿门踩传送阵 ({stepDist:F0}m)...");
+                    }
+
+                    _vnavmesh.MoveDirect(rawStepTarget, fly: false);
+                    _lastMoveIssuedUtc = DateTime.UtcNow;
+                    return;
+                }
+
+                if (_corridorUseDirectMove && stallSec >= 2.2 && corridorMoved < 0.4f)
+                {
+                    if (stepIdx < probeDistances.Length - 1)
+                    {
+                        _corridorProbeStepIndex = stepIdx + 1;
+                        _corridorProgressCheckPosXz = playerXz;
+                        _corridorProgressTimestampUtc = DateTime.UtcNow;
+                        _lastMoveIssuedUtc = DateTime.MinValue;
+                        return;
+                    }
+
+                    _vnavmesh.Stop();
+                    _corridorEndReachedUtc ??= DateTime.UtcNow;
+                    if ((DateTime.UtcNow - _corridorEndReachedUtc.Value).TotalSeconds >= 3.0)
+                    {
+                        ResetCorridorAdvanceTracking();
+                        _dungeonEntryPosition = playerPos;
+                        ResetDungeonEntryAdvanceTracking();
+                        TransitionTo(HuntState.DungeonScanRoom);
+                    }
+
+                    return;
+                }
+            }
+        }
+
         _corridorEndReachedUtc = null;
-        if (ShouldIssueGroundMove(1.5, 2.5))
+        var shouldDispatch = _corridorUseDirectMove
+            ? ((DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 1.5 &&
+               (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.5))
+            : ShouldIssueGroundMove(1.5, 2.5);
+
+        if (shouldDispatch)
         {
             if (_corridorProgressTimestampUtc == DateTime.MinValue)
             {
@@ -4795,10 +4926,14 @@ public sealed class HuntStateMachine : IDisposable
                 _corridorProgressTimestampUtc = DateTime.UtcNow;
             }
 
-            if (!_vnavmesh.MoveTo(corridorTarget.Value, fly: false))
+            if (_corridorUseDirectMove)
+            {
+                _vnavmesh.MoveDirect(rawStepTarget, fly: false);
+            }
+            else if (!_vnavmesh.MoveTo(activeTarget, fly: false))
             {
                 _corridorUseDirectMove = true;
-                _vnavmesh.MoveDirect(directPadTarget, fly: false);
+                _vnavmesh.MoveDirect(rawStepTarget, fly: false);
             }
 
             _lastMoveIssuedUtc = DateTime.UtcNow;

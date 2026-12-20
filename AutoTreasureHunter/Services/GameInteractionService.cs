@@ -11,6 +11,7 @@ using Dalamud.Memory;
 using Dalamud.Plugin.Services;
 using ECommons;
 using ECommons.Automation;
+using ECommons.Automation.UIInput;
 using ECommons.DalamudServices;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
@@ -181,6 +182,30 @@ public sealed unsafe class GameInteractionService
         "起点",
         "入口",
         "Start",
+        "大",
+        "小",
+        "高",
+        "低",
+        "强欲",
+        "High",
+        "Low",
+        "Higher",
+        "Lower",
+    ];
+
+    private static readonly string[] TreasureHighLowDeclinePrimaryKeywords =
+    [
+        "不挑战解除陷阱",
+        "不挑战",
+        "放弃",
+        "Give Up",
+        "Decline",
+        "Quit",
+    ];
+
+    private static readonly string[] TreasureHighLowDeclineSecondaryKeywords =
+    [
+        "No",
     ];
 
     private static readonly string[] DoorExcludeKeywords =
@@ -602,6 +627,18 @@ public sealed unsafe class GameInteractionService
                 }
             }
 
+            if (addon->NoButton != null && expectedSubstrings is not { Length: > 0 })
+            {
+                var noText = ExtractButtonLabel(addon->NoButton);
+                var yesText = addon->YesButton != null ? ExtractButtonLabel(addon->YesButton) : string.Empty;
+                if (ContainsAnyKeyword(noText, TreasureHighLowDeclinePrimaryKeywords) ||
+                    yesText.Contains("挑战解除陷阱", StringComparison.Ordinal))
+                {
+                    Callback.Fire(&addon->AtkUnitBase, true, 1);
+                    return true;
+                }
+            }
+
             if (addon->ConfirmCheckBox != null)
             {
                 var checkBoxOwner = addon->ConfirmCheckBox->AtkComponentButton.AtkComponentBase.OwnerNode;
@@ -630,6 +667,190 @@ public sealed unsafe class GameInteractionService
         closedAny |= TryCloseAddonByName("TreasureMap");
         closedAny |= TryCloseAddonByName("AreaMap");
         return closedAny;
+    }
+
+    public bool IsTreasureHighLowOpen() => IsAddonVisibleAndReady("TreasureHighLow");
+
+    public bool TryDeclineTreasureHighLow(int attemptIndex, out string diag)
+    {
+        diag = string.Empty;
+
+        try
+        {
+            if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("TreasureHighLow", out var addon) ||
+                addon == null ||
+                !addon->IsVisible ||
+                !GenericHelpers.IsAddonReady(addon))
+            {
+                diag = "TreasureHighLow 窗口未打开或尚未就绪";
+                return false;
+            }
+
+            var buttons = new List<AddonButtonCandidate>();
+            CollectVisibleButtonsFromUld(&addon->UldManager, buttons, depth: 0, maxDepth: 3);
+
+            var buttonsSummary = buttons.Count == 0
+                ? "无可见按钮"
+                : string.Join(" | ", buttons.Select(static (b, idx) =>
+                    $"#{idx}(id={b.NodeId},en={b.IsEnabled}):{b.Text}"));
+
+            var matchedIndex = -1;
+            for (var i = 0; i < buttons.Count; i++)
+            {
+                var text = buttons[i].Text;
+                if (!string.IsNullOrWhiteSpace(text) &&
+                    ContainsAnyKeyword(text, TreasureHighLowDeclinePrimaryKeywords))
+                {
+                    matchedIndex = i;
+                    break;
+                }
+            }
+
+            if (matchedIndex < 0)
+            {
+                for (var i = 0; i < buttons.Count; i++)
+                {
+                    var text = buttons[i].Text;
+                    if (!string.IsNullOrWhiteSpace(text) &&
+                        !text.StartsWith("挑战", StringComparison.Ordinal) &&
+                        ContainsAnyKeyword(text, TreasureHighLowDeclineSecondaryKeywords))
+                    {
+                        matchedIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            var mode = Math.Abs(attemptIndex) % 3;
+            if (matchedIndex >= 0)
+            {
+                var matched = buttons[matchedIndex];
+                if (!matched.IsEnabled && attemptIndex == 0)
+                {
+                    diag = $"匹配到按钮 #{matchedIndex} [{matched.Text}] 但尚未激活 (buttons=[{buttonsSummary}])";
+                    return false;
+                }
+
+                string methodUsed;
+                switch (mode)
+                {
+                    case 0:
+                        matched.Button->ClickAddonButton(addon);
+                        methodUsed = "ClickAddonButton";
+                        break;
+                    case 1:
+                        matched.Button->ClickAddonButton(addon);
+                        Callback.Fire(addon, true, 1);
+                        methodUsed = "ClickAddonButton + Callback(1)";
+                        break;
+                    default:
+                        Callback.Fire(addon, true, 0, 1);
+                        methodUsed = "Callback(0, 1)";
+                        break;
+                }
+
+                diag = $"已触发 #{matchedIndex} [{matched.Text}] ({methodUsed}, buttons=[{buttonsSummary}])";
+                _log.Information($"[TreasureHighLow] {diag}");
+                return true;
+            }
+
+            if (attemptIndex == 0)
+            {
+                diag = $"暂未匹配到【不挑战解除陷阱】按钮文本 (buttons=[{buttonsSummary}])";
+                return false;
+            }
+
+            string fallbackMethod;
+            if (mode == 1)
+            {
+                Callback.Fire(addon, true, 1);
+                fallbackMethod = "Callback(1)";
+            }
+            else
+            {
+                Callback.Fire(addon, true, 0, 1);
+                fallbackMethod = "Callback(0, 1)";
+            }
+
+            diag = $"未匹配到按钮文本，执行兜底 {fallbackMethod} (buttons=[{buttonsSummary}])";
+            _log.Warning($"[TreasureHighLow] {diag}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, $"TryDeclineTreasureHighLow failed (attempt={attemptIndex}).");
+            diag = $"处理 TreasureHighLow 异常: {ex.Message}";
+            return false;
+        }
+    }
+
+    private readonly struct AddonButtonCandidate(AtkComponentButton* button, uint nodeId, bool isEnabled, string text)
+    {
+        public AtkComponentButton* Button { get; } = button;
+        public uint NodeId { get; } = nodeId;
+        public bool IsEnabled { get; } = isEnabled;
+        public string Text { get; } = text;
+    }
+
+    private static string ExtractButtonLabel(AtkComponentButton* btn)
+    {
+        if (btn == null)
+        {
+            return string.Empty;
+        }
+
+        var text = btn->ButtonTextNode != null
+            ? ReadCString(btn->ButtonTextNode->NodeText.StringPtr).Trim()
+            : string.Empty;
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            text = ExtractAllTextFromComponent(&btn->AtkComponentBase, maxDepth: 3).Trim();
+        }
+
+        return text;
+    }
+
+    private static void CollectVisibleButtonsFromUld(
+        AtkUldManager* uld,
+        List<AddonButtonCandidate> results,
+        int depth,
+        int maxDepth)
+    {
+        if (uld == null || depth > maxDepth || uld->NodeList == null)
+        {
+            return;
+        }
+
+        var count = uld->NodeListCount;
+        for (var i = 0; i < count; i++)
+        {
+            var node = uld->NodeList[i];
+            if (node == null || !node->IsVisible() || (int)node->Type < 1000)
+            {
+                continue;
+            }
+
+            var compNode = (AtkComponentNode*)node;
+            var comp = compNode->Component;
+            if (comp == null)
+            {
+                continue;
+            }
+
+            if (comp->GetComponentType() == ComponentType.Button)
+            {
+                var btn = (AtkComponentButton*)comp;
+                var text = ExtractButtonLabel(btn);
+                results.Add(new AddonButtonCandidate(btn, node->NodeId, btn->IsEnabled, text));
+                continue;
+            }
+
+            if (depth < maxDepth)
+            {
+                CollectVisibleButtonsFromUld(&comp->UldManager, results, depth + 1, maxDepth);
+            }
+        }
     }
 
     public bool CanLeaveDuty()
@@ -1908,20 +2129,18 @@ public sealed unsafe class GameInteractionService
 
                 var horizDist = Vector2.Distance(playerXz, new Vector2(obj.Position.X, obj.Position.Z));
 
-                // (a) Same-floor non-exit EventObj (|dY| <= 5m): prefer entry teleporter keywords, then other named non-exit EventObjs
-                // (excluding shortcuts/spawn markers, doors, chests, and underfoot objects < 1.5m).
+                // (a) Same-floor non-exit EventObj (|dY| <= 5m): strictly match DungeonEntryTeleporterKeywords only.
+                // Never fall back to arbitrary named EventObjs (prevents locking onto [大]/[小] High/Low markers or decorations).
                 if (obj.ObjectKind == ObjectKind.EventObj &&
                     MathF.Abs(obj.Position.Y - playerPos.Y) <= 5f &&
                     !string.IsNullOrEmpty(name) &&
+                    ContainsAnyKeyword(name, DungeonEntryTeleporterKeywords) &&
                     !ContainsAnyKeyword(name, DungeonEntryExcludeKeywords) &&
                     !ContainsAnyKeyword(name, DoorKeywords) &&
                     !ContainsAnyKeyword(name, ChestKeywords) &&
                     horizDist >= 1.5f)
                 {
-                    var hasTeleporterKeyword = ContainsAnyKeyword(name, DungeonEntryTeleporterKeywords);
-                    var priority = hasTeleporterKeyword
-                        ? (obj.IsTargetable ? 0 : 1)
-                        : (obj.IsTargetable ? 2 : 3);
+                    var priority = obj.IsTargetable ? 0 : 1;
 
                     if (priority < bestSameFloorPriority ||
                         (priority == bestSameFloorPriority && dist < bestSameFloorDist))
