@@ -333,6 +333,15 @@ public sealed class MainWindow : Window
                     _manualGroup = _config.Groups[0];
                 }
 
+                if (_manualTerritoryId == 0)
+                {
+                    var currentTerritory = _interaction.GetCurrentTerritoryId();
+                    if (currentTerritory != 0 && _resolver.GetZoneByTerritory(currentTerritory) != null)
+                    {
+                        _manualTerritoryId = currentTerritory;
+                    }
+                }
+
                 var selectedZone = _manualTerritoryId != 0 ? _resolver.GetZoneByTerritory(_manualTerritoryId) : null;
                 var preview = selectedZone != null ? $"{selectedZone.ZoneName} (#{selectedZone.TerritoryTypeId})" : "点击选择地图...";
 

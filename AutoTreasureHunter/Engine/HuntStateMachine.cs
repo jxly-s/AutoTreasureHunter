@@ -4183,18 +4183,20 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (Vector3.Distance(GetPlayerPosition(), portal.Position) > 3.2f)
+        var portalPlayerPos = GetPlayerPosition();
+        var portalDist = Vector3.Distance(portalPlayerPos, portal.Position);
+        if (portalDist > 3.2f)
         {
-            if (ShouldIssueGroundMove(1.5, 3.0))
-            {
-                var dest = _vnavmesh.PointOnFloor(portal.Position, false, 3f) ?? portal.Position;
-                _vnavmesh.MoveTo(dest, fly: false);
-                _lastMoveIssuedUtc = DateTime.UtcNow;
-            }
-
+            IssueSafeApproachToTarget(
+                portal,
+                portalPlayerPos,
+                portalDist,
+                interactRange: 3.2f,
+                initialLogMessage: null);
             return;
         }
 
+        ResetApproachTracking();
         if (_vnavmesh.IsMovingOrPathfinding())
         {
             _vnavmesh.Stop();
@@ -5271,7 +5273,14 @@ public sealed class HuntStateMachine : IDisposable
             _selectedDoorId = door.GameObjectId;
             _selectedDoorPosition = door.Position;
             _preDoorPlayerPosition = GetPlayerPosition();
-            _stats.AddLog($"按选门策略 [{_config.DoorPreference}] 锁定目标门：{door.Name.TextValue}");
+            var doorPrefLabel = _config.DoorPreference switch
+            {
+                DoorPreference.Left => "固定左门",
+                DoorPreference.Right => "固定右门",
+                DoorPreference.Random => "随机选门",
+                _ => _config.DoorPreference.ToString(),
+            };
+            _stats.AddLog($"按选门策略 [{doorPrefLabel}] 锁定目标门：{door.Name.TextValue}");
         }
 
         if (!door.IsTargetable)
@@ -5283,18 +5292,20 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (Vector3.Distance(GetPlayerPosition(), door.Position) > 3.2f)
+        var doorPlayerPos = GetPlayerPosition();
+        var doorDist = Vector3.Distance(doorPlayerPos, door.Position);
+        if (doorDist > 3.2f)
         {
-            if (ShouldIssueGroundMove(1.5, 3.0))
-            {
-                var dest = _vnavmesh.PointOnFloor(door.Position, false, 3f) ?? door.Position;
-                _vnavmesh.MoveTo(dest, fly: false);
-                _lastMoveIssuedUtc = DateTime.UtcNow;
-            }
-
+            IssueSafeApproachToTarget(
+                door,
+                doorPlayerPos,
+                doorDist,
+                interactRange: 3.2f,
+                initialLogMessage: null);
             return;
         }
 
+        ResetApproachTracking();
         _vnavmesh.Stop();
         _selectedDoorPosition = door.Position;
 
@@ -5652,18 +5663,20 @@ public sealed class HuntStateMachine : IDisposable
         if (exitObj != null)
         {
             _dungeonExitObjectId = exitObj.GameObjectId;
-            if (Vector3.Distance(GetPlayerPosition(), exitObj.Position) > 3.2f)
+            var exitPlayerPos = GetPlayerPosition();
+            var exitDist = Vector3.Distance(exitPlayerPos, exitObj.Position);
+            if (exitDist > 3.2f)
             {
-                if (ShouldIssueGroundMove(1.5, 3.0))
-                {
-                    var dest = _vnavmesh.PointOnFloor(exitObj.Position, false, 3.5f) ?? exitObj.Position;
-                    _vnavmesh.MoveTo(dest, fly: false);
-                    _lastMoveIssuedUtc = DateTime.UtcNow;
-                }
-
+                IssueSafeApproachToTarget(
+                    exitObj,
+                    exitPlayerPos,
+                    exitDist,
+                    interactRange: 3.2f,
+                    initialLogMessage: null);
                 return;
             }
 
+            ResetApproachTracking();
             _vnavmesh.Stop();
             if (_condition[ConditionFlag.OccupiedInEvent] || _condition[ConditionFlag.Occupied33])
             {
@@ -5731,7 +5744,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_condition[ConditionFlag.InCombat])
         {
-            var enemy = _interaction.FindNearbyHostileEnemy(40f);
+            var enemy = _interaction.FindNearbyHostileEnemy(40f, aggroOnly: true);
             if (enemy != null && (_targetManager.Target == null || _targetManager.Target.IsDead || !_targetManager.Target.IsTargetable))
             {
                 _targetManager.Target = enemy;
@@ -5746,6 +5759,7 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         _combat.DisengageCombat();
+        _interaction.ClearTarget();
         var resumeTarget = _interruptedState ?? HuntState.PreCheckBagAndDurability;
         _interruptedState = null;
         _stats.AddLog($"野外遇敌已解决，恢复执行 [{resumeTarget.GetDisplayName()}]。");
@@ -5963,23 +5977,5 @@ public sealed class HuntStateMachine : IDisposable
 
         _lastActionAttemptUtc = DateTime.UtcNow;
         return true;
-    }
-
-    private uint GetAetheryteTerritoryId(uint aetheryteId)
-    {
-        try
-        {
-            var sheet = _dataManager.GetExcelSheet<Aetheryte>();
-            if (sheet != null && sheet.TryGetRow(aetheryteId, out var row))
-            {
-                return row.Territory.RowId;
-            }
-        }
-        catch (Exception ex)
-        {
-            _log.Debug(ex, $"Failed to resolve TerritoryId for AetheryteId={aetheryteId}.");
-        }
-
-        return 0;
     }
 }

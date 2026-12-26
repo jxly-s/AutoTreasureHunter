@@ -63,6 +63,8 @@ public sealed unsafe class InteractionService
 
     public Vector3 GetPlayerPosition() => _objectTable.LocalPlayer?.Position ?? Vector3.Zero;
 
+    public uint GetCurrentTerritoryId() => _clientState.TerritoryType;
+
     public bool IsPlayerAvailable() => _objectTable.LocalPlayer != null && _objectTable.LocalPlayer.IsValid();
 
     public bool IsInCombat() => _condition[ConditionFlag.InCombat];

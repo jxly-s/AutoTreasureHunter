@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
-    <Version>0.2.3.0</Version>
+    <Version>0.2.4.0</Version>
     <Authors>QuickGoto</Authors>
     <Description>FF14 快捷传送与自动寻路导航插件：自由收藏 NPC、物体、当前坐标、插旗点或手填地图坐标，分组管理并配合悬浮快捷栏一键传送寻路及可选自动交互。</Description>
     <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>

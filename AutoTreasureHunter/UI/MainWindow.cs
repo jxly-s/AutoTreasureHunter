@@ -60,7 +60,6 @@ public sealed class MainWindow : Window
     private bool _telegramTesting;
     private string _discordTestStatus = string.Empty;
     private bool _discordTesting;
-    private bool _cwWorldTreeExpanded;
 
     public MainWindow(
         IDalamudPluginInterface pluginInterface,
@@ -857,8 +856,7 @@ public sealed class MainWindow : Window
                         ImGui.EndCombo();
                     }
 
-                    _cwWorldTreeExpanded = ImGui.TreeNode("选择参与跨服的大区服务器（取消勾选则跳过）");
-                    if (_cwWorldTreeExpanded)
+                    if (ImGui.TreeNode("选择参与跨服的大区服务器（取消勾选则跳过）"))
                     {
                         var dcWorlds = _crossWorldMarket.GetSameDataCenterWorlds();
                         foreach (var w in dcWorlds)
