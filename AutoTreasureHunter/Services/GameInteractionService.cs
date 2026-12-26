@@ -43,6 +43,7 @@ public enum MarketBuyAttemptStatus
 {
     ClickedPurchase,
     WaitingForListings,
+    NoListings,
     PriceParseFailed,
     ExceededMaxPrice,
 }
@@ -1263,6 +1264,9 @@ public sealed unsafe class GameInteractionService
             if (resultAddon->Results == null || resultsLen <= 0)
             {
                 ReadInfoProxyMarketState(out var emptyProxyWaiting, out var emptyProxyCount);
+                status = !emptyProxyWaiting && emptyProxyCount == 0
+                    ? MarketBuyAttemptStatus.NoListings
+                    : MarketBuyAttemptStatus.WaitingForListings;
                 var reason = emptyProxyWaiting
                     ? "服务器正在返回挂单列表"
                     : "挂单列表尚未填充或当前暂无在售挂单";

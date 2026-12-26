@@ -169,8 +169,7 @@ public sealed class MainWindow : Window
     private void DrawHeroControlCard()
     {
         var hasPause = !string.IsNullOrWhiteSpace(_stateMachine.LastPauseReason);
-        var heroH = hasPause ? 150f : 118f;
-        if (AthTheme.BeginCard("##ATH_HeroCard", height: heroH, scrollable: hasPause))
+        if (AthTheme.BeginAutoCard("##ATH_HeroCard", initialHeight: hasPause ? 148f : 120f))
         {
             var state = _stateMachine.CurrentState;
             var tierInfo = TreasureMapData.GetInfo(_config.SelectedMapTier);
@@ -184,16 +183,29 @@ public sealed class MainWindow : Window
                 _ => (AthTheme.Emerald, new Vector4(0.20f, 0.83f, 0.60f, 0.16f)),
             };
 
-            AthTheme.DrawPillBadge(state.GetDisplayName(), stateColor, stateBg, withDot: true);
-            ImGui.SameLine(0, 8f);
+            var availMaxX = ImGui.GetWindowPos().X + ImGui.GetWindowContentRegionMax().X;
+            var stateLabel = state.GetDisplayName();
+            AthTheme.DrawPillBadge(stateLabel, stateColor, stateBg, withDot: true);
+
+            var tierEstW = ImGui.CalcTextSize(tierInfo.DisplayName).X + 20f;
+            if (ImGui.GetItemRectMax().X + 8f + tierEstW < availMaxX)
+            {
+                ImGui.SameLine(0, 8f);
+            }
+
             AthTheme.DrawPillBadge(tierInfo.DisplayName, AthTheme.GoldBright, AthTheme.GoldSoft);
 
             var (curWorldId, curWorldName, homeWorldId, homeWorldName, _) = _crossWorldMarket.GetPlayerWorldInfo();
             if (!string.IsNullOrEmpty(curWorldName))
             {
-                ImGui.SameLine(0, 8f);
                 var isHome = homeWorldId == 0 || curWorldId == homeWorldId;
                 var worldLabel = isHome ? $"{curWorldName} · 本服" : $"{curWorldName} · 跨服(本:{homeWorldName})";
+                var worldEstW = ImGui.CalcTextSize(worldLabel).X + 20f;
+                if (ImGui.GetItemRectMax().X + 8f + worldEstW < availMaxX)
+                {
+                    ImGui.SameLine(0, 8f);
+                }
+
                 AthTheme.DrawPillBadge(
                     worldLabel,
                     isHome ? AthTheme.TextMuted : AthTheme.Amber,
@@ -206,12 +218,8 @@ public sealed class MainWindow : Window
             {
                 var targetText = $"藏宝点：{target.ZoneName}  ({target.WorldPosition.X:F1}, {target.WorldPosition.Y:F1}, {target.WorldPosition.Z:F1})  [{target.Source}]";
                 ImGui.PushStyleColor(ImGuiCol.Text, AthTheme.Sky);
-                ImGui.TextUnformatted(targetText);
+                ImGui.TextWrapped(targetText);
                 ImGui.PopStyleColor();
-                if (ImGui.IsItemHovered())
-                {
-                    ImGui.SetTooltip(targetText);
-                }
             }
             else
             {
@@ -276,7 +284,7 @@ public sealed class MainWindow : Window
             }
         }
 
-        AthTheme.EndCard();
+        AthTheme.EndAutoCard();
     }
 
     private void DrawKpiCardsRow()
@@ -613,7 +621,7 @@ public sealed class MainWindow : Window
 
     private void DrawMapTierCard()
     {
-        if (AthTheme.BeginCard("##ATH_CfgMap", height: 78f))
+        if (AthTheme.BeginAutoCard("##ATH_CfgMap", initialHeight: 78f))
         {
             AthTheme.DrawCardTitle("1. 宝图档位选择");
             var currentInfo = TreasureMapData.GetInfo(_config.SelectedMapTier);
@@ -638,13 +646,12 @@ public sealed class MainWindow : Window
             }
         }
 
-        AthTheme.EndCard();
+        AthTheme.EndAutoCard();
     }
 
     private void DrawGearsetCard()
     {
-        var gearH = _config.AutoSwitchGearset ? 114f : 74f;
-        if (AthTheme.BeginCard("##ATH_CfgGearset", height: gearH))
+        if (AthTheme.BeginAutoCard("##ATH_CfgGearset", initialHeight: _config.AutoSwitchGearset ? 114f : 74f))
         {
             AthTheme.DrawCardTitle("2. 启动自动切换职业套装");
             var autoSwitch = _config.AutoSwitchGearset;
@@ -697,23 +704,12 @@ public sealed class MainWindow : Window
             }
         }
 
-        AthTheme.EndCard();
+        AthTheme.EndAutoCard();
     }
 
     private void DrawRestockCard()
     {
-        var showMail = _config.EmptyMapRestockMode is EmptyMapRestockMode.MailThenMarket or EmptyMapRestockMode.MailOnly;
-        var showMarket = _config.EmptyMapRestockMode is EmptyMapRestockMode.MailThenMarket or EmptyMapRestockMode.MarketDirect;
-        var restockH = 116f;
-        if (showMail) { restockH += 36f; }
-        if (showMarket) { restockH += 120f; }
-        if (showMarket && _config.EnableCrossWorldMarket)
-        {
-            var dcCount = _crossWorldMarket.GetSameDataCenterWorlds().Count;
-            restockH += 216f + 30f + (_cwWorldTreeExpanded ? Math.Max(1, dcCount) * 30f : 0f);
-        }
-
-        if (AthTheme.BeginCard("##ATH_CfgRestock", height: restockH, scrollable: false))
+        if (AthTheme.BeginAutoCard("##ATH_CfgRestock", initialHeight: 260f))
         {
             AthTheme.DrawCardTitle("3. 三级自动补货与跨服比价设置");
             var saddlebag = _config.EnableSaddlebagRestock;
@@ -891,12 +887,12 @@ public sealed class MainWindow : Window
             }
         }
 
-        AthTheme.EndCard();
+        AthTheme.EndAutoCard();
     }
 
     private void DrawCombatCard()
     {
-        if (AthTheme.BeginCard("##ATH_CfgCombat", height: 112f))
+        if (AthTheme.BeginAutoCard("##ATH_CfgCombat", initialHeight: 112f))
         {
             AthTheme.DrawCardTitle("4. 战斗循环与 AI 走位设置");
             ImGui.SetNextItemWidth(280f);
@@ -922,12 +918,12 @@ public sealed class MainWindow : Window
             }
         }
 
-        AthTheme.EndCard();
+        AthTheme.EndAutoCard();
     }
 
     private void DrawDungeonStrategyCard()
     {
-        if (AthTheme.BeginCard("##ATH_CfgDungeon", height: 78f))
+        if (AthTheme.BeginAutoCard("##ATH_CfgDungeon", initialHeight: 78f))
         {
             AthTheme.DrawCardTitle("5. 宝物库副本选门策略");
             ImGui.SetNextItemWidth(280f);
@@ -946,12 +942,12 @@ public sealed class MainWindow : Window
             }
         }
 
-        AthTheme.EndCard();
+        AthTheme.EndAutoCard();
     }
 
     private void DrawSafetyAndFallbackCard()
     {
-        if (AthTheme.BeginCard("##ATH_CfgSafety", height: 295f))
+        if (AthTheme.BeginAutoCard("##ATH_CfgSafety", initialHeight: 340f))
         {
             AthTheme.DrawCardTitle("6. 防呆保护与阵亡回城设置");
             var minSlots = _config.MinFreeBagSlots;
@@ -992,14 +988,14 @@ public sealed class MainWindow : Window
                 ImGui.EndCombo();
             }
 
-            ImGui.BeginDisabled(_config.FallbackDestination != FallbackDestination.Aetheryte);
-            if (DrawAetheryteCombo("安全回城目标大水晶", _config.FallbackAetheryteId, out var newFallbackAetheryte))
+            if (_config.FallbackDestination == FallbackDestination.Aetheryte)
             {
-                _config.FallbackAetheryteId = newFallbackAetheryte;
-                SaveConfig();
+                if (DrawAetheryteCombo("安全回城目标大水晶", _config.FallbackAetheryteId, out var newFallbackAetheryte))
+                {
+                    _config.FallbackAetheryteId = newFallbackAetheryte;
+                    SaveConfig();
+                }
             }
-
-            ImGui.EndDisabled();
             ImGui.Separator();
 
             var actionDelayMs = _config.ActionDelayMs;
@@ -1021,15 +1017,12 @@ public sealed class MainWindow : Window
             AthTheme.DrawColoredText(AthTheme.TextDim, "防止各步骤瞬间秒触发，推荐 800ms + 300ms 随机浮动");
         }
 
-        AthTheme.EndCard();
+        AthTheme.EndAutoCard();
     }
 
     private void DrawNotificationCard()
     {
-        var tgExtra = _config.EnableTelegramPush ? (76f + (string.IsNullOrEmpty(_telegramTestStatus) ? 0f : 24f)) : 0f;
-        var dcExtra = _config.EnableDiscordPush ? (42f + (string.IsNullOrEmpty(_discordTestStatus) ? 0f : 24f)) : 0f;
-        var notifyH = 152f + tgExtra + dcExtra;
-        if (AthTheme.BeginCard("##ATH_CfgNotify", height: notifyH))
+        if (AthTheme.BeginAutoCard("##ATH_CfgNotify", initialHeight: 180f))
         {
             AthTheme.DrawCardTitle("7. 系统提示音与远程告警推送");
             var enableBeep = _config.EnableSystemBeep;
@@ -1120,7 +1113,7 @@ public sealed class MainWindow : Window
             }
         }
 
-        AthTheme.EndCard();
+        AthTheme.EndAutoCard();
     }
 
     private bool DrawAetheryteCombo(string label, uint selectedId, out uint updatedId)

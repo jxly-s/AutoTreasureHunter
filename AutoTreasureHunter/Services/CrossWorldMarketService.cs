@@ -444,6 +444,23 @@ public sealed class CrossWorldMarketService : IDisposable
         }
     }
 
+    public void RecordSoldOut(uint worldId, string worldName)
+    {
+        if (worldId == 0)
+        {
+            return;
+        }
+
+        lock (_ledgerLock)
+        {
+            var rec = GetOrCreateUnlocked(worldId, worldName);
+            rec.ObservedLowestPrice = null;
+            rec.ObservedAffordableCount = 0;
+            rec.Status = WorldPriceStatus.Overpriced;
+            rec.UpdatedUtc = DateTime.UtcNow;
+        }
+    }
+
     public string OnFullLoadCompleted(
         uint currentWorldId,
         string currentWorldName,

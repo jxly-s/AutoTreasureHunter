@@ -202,6 +202,9 @@ public sealed class HuntStateMachine : IDisposable
     private DateTime _cwUniversalisStartedUtc = DateTime.MinValue;
     private bool _cwMidPurchaseContinuation;
     private int _cwLastObservedBuyPrice;
+    private int _cwLastRemainingLowestPrice;
+    private int _cwLastRemainingAffordableCount;
+    private bool _cwHasRemainingSnapshot;
     private bool _marketFromMailFallback;
 
     public HuntStateMachine(
@@ -755,6 +758,9 @@ public sealed class HuntStateMachine : IDisposable
         _cwUniversalisStartedUtc = DateTime.MinValue;
         _cwMidPurchaseContinuation = false;
         _cwLastObservedBuyPrice = 0;
+        _cwLastRemainingLowestPrice = 0;
+        _cwLastRemainingAffordableCount = 0;
+        _cwHasRemainingSnapshot = false;
         _rescueNudgeUntilUtc = DateTime.MinValue;
         _nextActionAllowedAtUtc = DateTime.MinValue;
     }
@@ -1349,6 +1355,9 @@ public sealed class HuntStateMachine : IDisposable
         _marketDiagLogged = false;
         _cwMidPurchaseContinuation = false;
         _cwLastObservedBuyPrice = 0;
+        _cwLastRemainingLowestPrice = 0;
+        _cwLastRemainingAffordableCount = 0;
+        _cwHasRemainingSnapshot = false;
         _marketFromMailFallback = fromMailFallback;
         _marketPackStage = DetermineNextMarketPackStage(tierInfo.ItemId);
         ResetMarketSearchTracking();
@@ -1397,16 +1406,22 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         // For major cities, only skip teleport when TerritoryType strictly matches the target city.
-        // For PersonalHouse / FreeCompanyHouse (targetTerritoryId == 0), always teleport via Lifestream.
-        var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(_config.MarketRestockDestination);
+        // When currently visiting another world with a housing destination, route to Limsa Lower Decks market board
+        // on the current world instead of bouncing back home.
+        var effectiveDest = GetEffectiveMarketRestockDestination(out var divertedFromHouse);
+        var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(effectiveDest);
         if (targetTerritoryId != 0 && _clientState.TerritoryType == targetTerritoryId)
         {
-            _stats.AddLog($"当前已身处目标主城 [{_config.MarketRestockDestination.GetDisplayName()}]，直接前往市场布告板购买 [{tierInfo.DisplayName}]（买1入鞍囊 → 买1原地解读 → 买1入主背包）。");
+            _stats.AddLog(divertedFromHouse
+                ? $"跨服状态下改用当前服海都市场布告板购买 [{tierInfo.DisplayName}]（买1入鞍囊 → 买1原地解读 → 买1入主背包）。"
+                : $"当前已身处目标主城 [{effectiveDest.GetDisplayName()}]，直接前往市场布告板购买 [{tierInfo.DisplayName}]（买1入鞍囊 → 买1原地解读 → 买1入主背包）。");
             TransitionTo(HuntState.RestockMarketNavToBoard);
             return;
         }
 
-        _stats.AddLog($"前往 [{_config.MarketRestockDestination.GetDisplayName()}] 市场布告板购买 [{tierInfo.DisplayName}]（买1入鞍囊 → 买1原地解读 → 买1入主背包）。");
+        _stats.AddLog(divertedFromHouse
+            ? $"跨服状态下自动改用当前服 [{effectiveDest.GetDisplayName()}] 市场布告板购买 [{tierInfo.DisplayName}]（买1入鞍囊 → 买1原地解读 → 买1入主背包）。"
+            : $"前往 [{effectiveDest.GetDisplayName()}] 市场布告板购买 [{tierInfo.DisplayName}]（买1入鞍囊 → 买1原地解读 → 买1入主背包）。");
         TransitionTo(HuntState.RestockMarketTeleport);
     }
 
@@ -1437,6 +1452,9 @@ public sealed class HuntStateMachine : IDisposable
         _cwTravelIssued = false;
         _cwTravelIssuedUtc = DateTime.MinValue;
         _cwMidPurchaseContinuation = preserveStage;
+        _cwLastRemainingLowestPrice = 0;
+        _cwLastRemainingAffordableCount = 0;
+        _cwHasRemainingSnapshot = false;
         _interaction.CloseContextMenu();
         _interaction.CloseMailAddons();
         _interaction.CloseMarketAddons();
@@ -1509,7 +1527,8 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(_config.MarketRestockDestination);
+        var effectiveDest = GetEffectiveMarketRestockDestination(out _);
+        var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(effectiveDest);
         if (targetTerritoryId != 0 && _clientState.TerritoryType == targetTerritoryId)
         {
             TransitionTo(HuntState.RestockMarketNavToBoard);
@@ -1745,10 +1764,42 @@ public sealed class HuntStateMachine : IDisposable
         }
     }
 
+    private TreasureRestockDestination GetEffectiveMarketRestockDestination(out bool divertedFromHouse)
+    {
+        if (!_crossWorldMarket.IsOnHomeWorld() &&
+            _config.MarketRestockDestination is TreasureRestockDestination.PersonalHouse or TreasureRestockDestination.FreeCompanyHouse)
+        {
+            divertedFromHouse = true;
+            return TreasureRestockDestination.LimsaLominsa;
+        }
+
+        divertedFromHouse = false;
+        return _config.MarketRestockDestination;
+    }
+
     private void HandleAllWorldsOverpriced(MapTierInfo tierInfo)
     {
+        if (_mapResolver.HasActiveDecipheredMap())
+        {
+            _stats.AddLog($"全大区市场均无低于限价的 [{tierInfo.DisplayName}]，但身上已持有已解读宝图，先出发挖掘现有宝图！");
+            if (_config.CrossWorldPostBuyBehavior == CrossWorldPostBuyBehavior.ReturnHomeImmediately &&
+                !_crossWorldMarket.IsOnHomeWorld())
+            {
+                BeginCrossWorldReturnHome(
+                    nextState: HuntState.ResolveMapCoords,
+                    pauseOnArrival: false,
+                    alertTitle: string.Empty,
+                    alertReason: string.Empty,
+                    logReason: "按策略先返回本服，再出发挖掘已解读宝图...");
+                return;
+            }
+
+            TransitionTo(HuntState.ResolveMapCoords);
+            return;
+        }
+
         var title = "全大区市场宝图超限价";
-        var reason = $"同大区全部可用服务器的 [{tierInfo.DisplayName}] 最低价均高于设定上限 {_config.MaxMarketUnitPrice:N0} 金币（或跨服失败），已返回本服并暂停。";
+        var reason = $"同大区全部可用服务器的 [{tierInfo.DisplayName}] 最低价均高于设定上限 {_config.MaxMarketUnitPrice:N0} 金币（或断货/跨服失败），已返回本服并暂停。";
         if (!_crossWorldMarket.IsOnHomeWorld())
         {
             BeginCrossWorldReturnHome(
@@ -1772,6 +1823,11 @@ public sealed class HuntStateMachine : IDisposable
         {
             remPrice = p;
             remCount = c;
+        }
+        else if (_cwHasRemainingSnapshot)
+        {
+            remPrice = _cwLastRemainingLowestPrice;
+            remCount = _cwLastRemainingAffordableCount;
         }
         else if (_cwLastObservedBuyPrice > 0)
         {
@@ -2574,20 +2630,8 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        var destination = _config.MarketRestockDestination;
+        var destination = GetEffectiveMarketRestockDestination(out var divertedFromHouse);
         var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(destination);
-
-        if (destination is TreasureRestockDestination.PersonalHouse or TreasureRestockDestination.FreeCompanyHouse &&
-            !_crossWorldMarket.IsOnHomeWorld())
-        {
-            BeginCrossWorldReturnHome(
-                nextState: HuntState.RestockMarketTeleport,
-                pauseOnArrival: false,
-                alertTitle: string.Empty,
-                alertReason: string.Empty,
-                logReason: $"市场板目的地为 [{destination.GetDisplayName()}]，当前处于跨服状态，先自动返回本服...");
-            return;
-        }
 
         // Major city: only consider arrived when TerritoryType strictly matches the target city.
         // Never skip teleport merely because a market board happens to be nearby.
@@ -2618,7 +2662,9 @@ public sealed class HuntStateMachine : IDisposable
 
         if (CanAttemptAction(2.0))
         {
-            _stats.AddLog($"传送前往市场买图目的地：{destination.GetDisplayName()}...");
+            _stats.AddLog(divertedFromHouse
+                ? $"跨服状态下改用当前服海都市场布告板：{destination.GetDisplayName()}..."
+                : $"传送前往市场买图目的地：{destination.GetDisplayName()}...");
             _marketTeleportOriginTerritoryId = _clientState.TerritoryType;
             var dispatched = destination switch
             {
@@ -3102,6 +3148,15 @@ public sealed class HuntStateMachine : IDisposable
                         {
                             remLow = nextLow;
                             remCnt = nextCnt;
+                            _cwLastRemainingLowestPrice = nextLow;
+                            _cwLastRemainingAffordableCount = nextCnt;
+                            _cwHasRemainingSnapshot = true;
+                        }
+                        else
+                        {
+                            _cwLastRemainingLowestPrice = 0;
+                            _cwLastRemainingAffordableCount = 0;
+                            _cwHasRemainingSnapshot = false;
                         }
 
                         _crossWorldMarket.RecordLiveObservation(cwId, cwName, remLow, remCnt, maxUnitPrice);
@@ -3150,6 +3205,16 @@ public sealed class HuntStateMachine : IDisposable
             }
 
             if (!_marketBuyClickedForCurrentStage &&
+                _lastMarketBuyStatus == MarketBuyAttemptStatus.NoListings &&
+                (DateTime.UtcNow - _marketResultOpenedUtc).TotalSeconds >= 3.5)
+            {
+                if (TryHopCrossWorldOnUnavailable(tierInfo, "当前暂无在售挂单"))
+                {
+                    return;
+                }
+            }
+
+            if (!_marketBuyClickedForCurrentStage &&
                 !_marketResultDiagLogged &&
                 (DateTime.UtcNow - _marketResultOpenedUtc).TotalSeconds >= 3.0)
             {
@@ -3158,6 +3223,7 @@ public sealed class HuntStateMachine : IDisposable
                 {
                     MarketBuyAttemptStatus.PriceParseFailed => "价格解析失败",
                     MarketBuyAttemptStatus.ExceededMaxPrice => "最低价超过上限",
+                    MarketBuyAttemptStatus.NoListings => "当前暂无在售挂单",
                     _ => "等待挂单加载",
                 };
                 var detailText = string.IsNullOrWhiteSpace(_lastMarketBuyDiag)
@@ -3212,6 +3278,11 @@ public sealed class HuntStateMachine : IDisposable
 
             if (_marketSearchAttempts >= 3)
             {
+                if (resultCount == 0 && TryHopCrossWorldOnUnavailable(tierInfo, "搜索无匹配在售结果"))
+                {
+                    return;
+                }
+
                 _interaction.CloseMarketAddons();
                 ResetMarketSearchTracking();
                 PauseAndAlert(
@@ -3250,6 +3321,30 @@ public sealed class HuntStateMachine : IDisposable
                 ScheduleActionDelay();
             }
         }
+    }
+
+    private bool TryHopCrossWorldOnUnavailable(MapTierInfo tierInfo, string reasonDesc)
+    {
+        if (!_config.EnableCrossWorldMarket)
+        {
+            return false;
+        }
+
+        var (cwId, cwName, _, _, _) = _crossWorldMarket.GetPlayerWorldInfo();
+        _crossWorldMarket.RecordSoldOut(cwId, cwName);
+        _interaction.CloseMarketAddons();
+        ResetMarketSearchTracking();
+        ResetMarketResultTracking();
+
+        if (_crossWorldMarket.SelectNextCandidateWorld(cwId, _config.MaxMarketUnitPrice, out var nextId, out var nextName, out var reason))
+        {
+            _stats.AddLog($"[{cwName}] {reasonDesc}，已标记跳过并保留当前打包进度，自动前往海都大水晶跨服至 [{nextName}]（{reason}）...");
+            StartCrossWorldTravelTo(nextId, nextName, preserveStage: true);
+            return true;
+        }
+
+        HandleAllWorldsOverpriced(tierInfo);
+        return true;
     }
 
     private void ResetMarketSearchTracking()

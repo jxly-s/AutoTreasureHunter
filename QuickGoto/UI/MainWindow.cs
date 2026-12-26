@@ -440,7 +440,7 @@ public sealed class MainWindow : Window
 
     private void DrawGroupAndEntryListCard()
     {
-        var listCardHeight = MathF.Max(190f, ImGui.GetContentRegionAvail().Y - 140f);
+        var listCardHeight = MathF.Max(_manualExpanded ? 115f : 185f, ImGui.GetContentRegionAvail().Y - (_manualExpanded ? 118f : 140f));
         if (QgTheme.BeginCard("##QG_ListCard", height: listCardHeight))
         {
             var filterOptions = new List<string>(_config.Groups.Count + 1) { AllGroupsLabel };
@@ -479,11 +479,6 @@ public sealed class MainWindow : Window
                 }
             }
 
-            ImGui.SetNextItemWidth(260);
-            ImGui.InputTextWithHint("##EntrySearch", "搜索名称 / 地图 / 备注...", ref _searchQuery, 64);
-            ImGui.SameLine();
-            QgTheme.DrawColoredText(QgTheme.TextDim, $"共 {_config.Entries.Count} 条");
-
             var filtered = new List<int>();
             var q = _searchQuery.Trim();
             for (var i = 0; i < _config.Entries.Count; i++)
@@ -505,6 +500,14 @@ public sealed class MainWindow : Window
 
                 filtered.Add(i);
             }
+
+            ImGui.SetNextItemWidth(260);
+            ImGui.InputTextWithHint("##EntrySearch", "搜索名称 / 地图 / 备注...", ref _searchQuery, 64);
+            ImGui.SameLine();
+            var countLabel = filtered.Count == _config.Entries.Count
+                ? $"共 {_config.Entries.Count} 条"
+                : $"显示 {filtered.Count} / 共 {_config.Entries.Count} 条";
+            QgTheme.DrawColoredText(QgTheme.TextDim, countLabel);
 
             var innerH = MathF.Max(100f, ImGui.GetContentRegionAvail().Y);
             ImGui.PushStyleColor(ImGuiCol.ChildBg, QgTheme.BgTerminal);
@@ -591,20 +594,28 @@ public sealed class MainWindow : Window
                             }
 
                             ImGui.TableNextColumn();
-                            if (ImGui.SmallButton("↑") && idx > 0)
+                            ImGui.BeginDisabled(fi <= 0);
+                            if (ImGui.SmallButton("↑") && fi > 0)
                             {
-                                (_config.Entries[idx - 1], _config.Entries[idx]) = (_config.Entries[idx], _config.Entries[idx - 1]);
+                                var prevIdx = filtered[fi - 1];
+                                (_config.Entries[prevIdx], _config.Entries[idx]) = (_config.Entries[idx], _config.Entries[prevIdx]);
                                 _config.Save();
                                 removedOrMoved = true;
                             }
 
+                            ImGui.EndDisabled();
+
                             ImGui.SameLine(0, 4f);
-                            if (!removedOrMoved && ImGui.SmallButton("↓") && idx < _config.Entries.Count - 1)
+                            ImGui.BeginDisabled(fi >= filtered.Count - 1);
+                            if (!removedOrMoved && ImGui.SmallButton("↓") && fi < filtered.Count - 1)
                             {
-                                (_config.Entries[idx + 1], _config.Entries[idx]) = (_config.Entries[idx], _config.Entries[idx + 1]);
+                                var nextIdx = filtered[fi + 1];
+                                (_config.Entries[nextIdx], _config.Entries[idx]) = (_config.Entries[idx], _config.Entries[nextIdx]);
                                 _config.Save();
                                 removedOrMoved = true;
                             }
+
+                            ImGui.EndDisabled();
 
                             ImGui.SameLine(0, 4f);
                             if (!removedOrMoved && ImGui.SmallButton("编辑"))

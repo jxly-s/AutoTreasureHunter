@@ -105,7 +105,13 @@ public sealed class NavigationEngine
     {
         ArgumentNullException.ThrowIfNull(entry);
 
+        var wasExternalBusy = !IsBusy && (_vnavmesh.IsMovingOrPathfinding() || _lifestream.IsBusy());
         StopInternal(silent: true);
+
+        if (wasExternalBusy)
+        {
+            AddLog("检测到其他插件正在导航/传送，已中止并接管前往当前目标。");
+        }
 
         _activeEntry = entry.Clone();
         _targetWorldPos = new Vector3(_activeEntry.WorldX, _activeEntry.WorldY, _activeEntry.WorldZ);

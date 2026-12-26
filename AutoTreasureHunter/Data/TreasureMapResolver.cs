@@ -33,6 +33,7 @@ public sealed class TreasureMapResolver
     private readonly IDataManager _dataManager;
     private readonly IPluginLog _log;
     private uint? _cachedTreasureMapIntendedUseId;
+    private Dictionary<uint, uint>? _cachedKeyItemToRank;
 
     public TreasureMapResolver()
         : this(Svc.Data, Svc.Log)
@@ -361,32 +362,8 @@ public sealed class TreasureMapResolver
                 return false;
             }
 
-            var rankSheet = _dataManager.GetExcelSheet<TreasureHuntRank>();
-            if (rankSheet == null)
-            {
-                return false;
-            }
-
-            var keyItemToRank = new Dictionary<uint, uint>();
-            foreach (var rank in rankSheet)
-            {
-                if (rank.RowId == 0)
-                {
-                    continue;
-                }
-
-                if (rank.KeyItemName.RowId != 0)
-                {
-                    keyItemToRank[rank.KeyItemName.RowId] = rank.RowId;
-                }
-
-                if (rank.InstanceMap.RowId != 0)
-                {
-                    keyItemToRank[rank.InstanceMap.RowId] = rank.RowId;
-                }
-            }
-
-            if (keyItemToRank.Count == 0)
+            var keyItemToRank = GetOrBuildKeyItemToRankMap();
+            if (keyItemToRank == null || keyItemToRank.Count == 0)
             {
                 return false;
             }
@@ -416,6 +393,46 @@ public sealed class TreasureMapResolver
         }
 
         return false;
+    }
+
+    private Dictionary<uint, uint>? GetOrBuildKeyItemToRankMap()
+    {
+        if (_cachedKeyItemToRank is { Count: > 0 })
+        {
+            return _cachedKeyItemToRank;
+        }
+
+        var rankSheet = _dataManager.GetExcelSheet<TreasureHuntRank>();
+        if (rankSheet == null)
+        {
+            return null;
+        }
+
+        var map = new Dictionary<uint, uint>();
+        foreach (var rank in rankSheet)
+        {
+            if (rank.RowId == 0)
+            {
+                continue;
+            }
+
+            if (rank.KeyItemName.RowId != 0)
+            {
+                map[rank.KeyItemName.RowId] = rank.RowId;
+            }
+
+            if (rank.InstanceMap.RowId != 0)
+            {
+                map[rank.InstanceMap.RowId] = rank.RowId;
+            }
+        }
+
+        if (map.Count > 0)
+        {
+            _cachedKeyItemToRank = map;
+        }
+
+        return map;
     }
 
     private unsafe NearestAetheryteResult? TryFindAetheryteViaTelepo(

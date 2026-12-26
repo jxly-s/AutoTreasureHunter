@@ -49,6 +49,8 @@ internal static class AthTheme
 
     private const int PushedColorCount = 34;
     private const int PushedVarCount = 12;
+    private static readonly Dictionary<string, float> AutoCardHeights = new(StringComparer.Ordinal);
+    private static readonly Stack<string> ActiveAutoCardIds = new();
 
     public static void Push()
     {
@@ -279,6 +281,24 @@ internal static class AthTheme
         var effectiveHeight = height > 0f ? height : (autoResize ? 0f : 0f);
         var flags = scrollable ? ImGuiWindowFlags.None : ImGuiWindowFlags.NoScrollbar;
         return ImGui.BeginChild(id, new Vector2(0, effectiveHeight), true, flags);
+    }
+
+    public static bool BeginAutoCard(string id, float initialHeight = 80f)
+    {
+        var height = AutoCardHeights.TryGetValue(id, out var cached) ? cached : initialHeight;
+        ActiveAutoCardIds.Push(id);
+        return BeginCard(id, height: MathF.Max(48f, height), autoResize: false, scrollable: false);
+    }
+
+    public static void EndAutoCard()
+    {
+        var measured = ImGui.GetCursorPosY() + ImGui.GetStyle().WindowPadding.Y + 2f;
+        if (ActiveAutoCardIds.TryPop(out var id) && measured > 24f)
+        {
+            AutoCardHeights[id] = MathF.Max(48f, MathF.Ceiling(measured));
+        }
+
+        EndCard();
     }
 
     public static void EndCard()
