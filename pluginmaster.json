@@ -3,7 +3,7 @@
     "Author": "AutoTreasureHunter",
     "Name": "AutoTreasureHunter",
     "InternalName": "AutoTreasureHunter",
-    "AssemblyVersion": "0.1.18.0",
+    "AssemblyVersion": "0.1.19.0",
     "Description": "《最终幻想14》国服单人自动挖宝与宝物库下底（选门型/转盘型）流程调度器，通过 IPC 与指令联动 vnavmesh、Lifestream、RSR/AEAssist/Wrath Combo 与 BossMod AI。",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/jxly-s/AutoTreasureHunter",
@@ -20,10 +20,10 @@
     "CanUnloadAsync": false,
     "LoadPriority": 0,
     "Punchline": "FF14 国服单人自动挖宝与宝物库下底流程调度器",
-    "DownloadLinkInstall": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.2.0/latest.zip",
-    "DownloadLinkTesting": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.2.0/latest.zip",
-    "DownloadLinkUpdate": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.2.0/latest.zip",
-    "LastUpdate": 1798320230,
+    "DownloadLinkInstall": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.2.1/latest.zip",
+    "DownloadLinkTesting": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.2.1/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.2.1/latest.zip",
+    "LastUpdate": 1798321602,
     "DownloadCount": 0
   },
   {
@@ -48,10 +48,10 @@
     "CanUnloadAsync": false,
     "LoadPriority": 0,
     "Punchline": "自由收藏 NPC/坐标，快捷栏一键传送寻路与自动交互",
-    "DownloadLinkInstall": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.2.0/QuickGoto.zip",
-    "DownloadLinkTesting": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.2.0/QuickGoto.zip",
-    "DownloadLinkUpdate": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.2.0/QuickGoto.zip",
-    "LastUpdate": 1798320230,
+    "DownloadLinkInstall": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.2.1/QuickGoto.zip",
+    "DownloadLinkTesting": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.2.1/QuickGoto.zip",
+    "DownloadLinkUpdate": "https://github.com/jxly-s/AutoTreasureHunter/releases/download/v0.2.1/QuickGoto.zip",
+    "LastUpdate": 1798321602,
     "DownloadCount": 0
   }
 ]
