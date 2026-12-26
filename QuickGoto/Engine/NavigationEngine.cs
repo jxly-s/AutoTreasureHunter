@@ -1,0 +1,726 @@
+using System.Numerics;
+using Dalamud.Plugin.Services;
+using QuickGoto.Data;
+using QuickGoto.IPC;
+using QuickGoto.Services;
+
+namespace QuickGoto.Engine;
+
+public enum NavState
+{
+    Idle,
+    PreCheck,
+    Teleporting,
+    WaitingZoneAndNavmesh,
+    ResolvingFloor,
+    Mounting,
+    Navigating,
+    Dismounting,
+    Interacting,
+}
+
+public sealed class NavigationEngine
+{
+    private const double TickIntervalMs = 200.0;
+    private const int MaxLogEntries = 100;
+    private const int MaxInteractAttempts = 3;
+    private const float SameZoneTeleportMinDistance = 120f;
+    private const float SameZoneTeleportRatio = 0.5f;
+
+    private readonly Configuration _config;
+    private readonly IClientState _clientState;
+    private readonly IPluginLog _log;
+    private readonly ZoneResolver _resolver;
+    private readonly VnavmeshIpc _vnavmesh;
+    private readonly LifestreamIpc _lifestream;
+    private readonly InteractionService _interaction;
+
+    private readonly List<string> _logs = [];
+    private readonly Lock _logLock = new();
+
+    private DateTime _lastTickUtc = DateTime.MinValue;
+    private DateTime _stateEnteredUtc = DateTime.UtcNow;
+    private DateTime _lastActionUtc = DateTime.MinValue;
+    private DateTime _lastMoveIssuedUtc = DateTime.MinValue;
+    private DateTime _lastProgressCheckUtc = DateTime.MinValue;
+    private Vector3 _lastProgressPos;
+
+    private WaypointEntry? _activeEntry;
+    private Vector3 _targetWorldPos;
+    private bool _floorResolved;
+    private bool _teleportIssued;
+    private bool _teleportAttemptedThisRun;
+    private bool _usedDirectMoveFallback;
+    private int _mountAttempts;
+    private int _stuckCount;
+    private int _interactAttempts;
+    private uint _originTerritoryId;
+
+    public NavigationEngine(
+        Configuration config,
+        IClientState clientState,
+        IPluginLog log,
+        ZoneResolver resolver,
+        VnavmeshIpc vnavmesh,
+        LifestreamIpc lifestream,
+        InteractionService interaction)
+    {
+        _config = config;
+        _clientState = clientState;
+        _log = log;
+        _resolver = resolver;
+        _vnavmesh = vnavmesh;
+        _lifestream = lifestream;
+        _interaction = interaction;
+    }
+
+    public NavState State { get; private set; } = NavState.Idle;
+
+    public WaypointEntry? ActiveEntry => _activeEntry;
+
+    public bool IsBusy => State != NavState.Idle;
+
+    public string StatusText { get; private set; } = "空闲";
+
+    public float RemainingDistance { get; private set; }
+
+    public IReadOnlyList<string> GetLogsSnapshot()
+    {
+        lock (_logLock)
+        {
+            return [.. _logs];
+        }
+    }
+
+    public void ClearLogs()
+    {
+        lock (_logLock)
+        {
+            _logs.Clear();
+        }
+    }
+
+    public void StartNavigation(WaypointEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+
+        StopInternal(silent: true);
+
+        _activeEntry = entry.Clone();
+        _targetWorldPos = new Vector3(_activeEntry.WorldX, _activeEntry.WorldY, _activeEntry.WorldZ);
+        _floorResolved = _activeEntry.HasExactWorldY;
+        _teleportIssued = false;
+        _teleportAttemptedThisRun = false;
+        _usedDirectMoveFallback = false;
+        _mountAttempts = 0;
+        _stuckCount = 0;
+        _interactAttempts = 0;
+        _originTerritoryId = _clientState.TerritoryType;
+        _lastActionUtc = DateTime.MinValue;
+        _lastMoveIssuedUtc = DateTime.MinValue;
+        _lastProgressCheckUtc = DateTime.MinValue;
+        _lastProgressPos = _interaction.GetPlayerPosition();
+
+        AddLog($"开始前往：[{_activeEntry.Name}] ({_activeEntry.ZoneName} {_activeEntry.MapX:F1}, {_activeEntry.MapY:F1})");
+        TransitionTo(NavState.PreCheck, $"准备前往：{_activeEntry.Name}");
+    }
+
+    public void Stop(string reason = "已手动停止")
+    {
+        if (State == NavState.Idle && _activeEntry == null)
+        {
+            return;
+        }
+
+        StopInternal(silent: false, reason);
+    }
+
+    public void Update()
+    {
+        var now = DateTime.UtcNow;
+        if ((now - _lastTickUtc).TotalMilliseconds < TickIntervalMs)
+        {
+            return;
+        }
+
+        _lastTickUtc = now;
+
+        if (State == NavState.Idle || _activeEntry == null)
+        {
+            return;
+        }
+
+        try
+        {
+            UpdateRemainingDistance();
+
+            switch (State)
+            {
+                case NavState.PreCheck:
+                    TickPreCheck();
+                    break;
+                case NavState.Teleporting:
+                    TickTeleporting();
+                    break;
+                case NavState.WaitingZoneAndNavmesh:
+                    TickWaitingZoneAndNavmesh();
+                    break;
+                case NavState.ResolvingFloor:
+                    TickResolvingFloor();
+                    break;
+                case NavState.Mounting:
+                    TickMounting();
+                    break;
+                case NavState.Navigating:
+                    TickNavigating();
+                    break;
+                case NavState.Dismounting:
+                    TickDismounting();
+                    break;
+                case NavState.Interacting:
+                    TickInteracting();
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, $"NavigationEngine tick error in state {State}.");
+            StopInternal(silent: false, $"导航异常：{ex.Message}");
+        }
+    }
+
+    private void StopInternal(bool silent, string reason = "已停止")
+    {
+        _vnavmesh.Stop();
+        if (_lifestream.IsBusy())
+        {
+            _lifestream.Abort();
+        }
+
+        var prevName = _activeEntry?.Name;
+        State = NavState.Idle;
+        _activeEntry = null;
+        RemainingDistance = 0f;
+        StatusText = "空闲";
+
+        if (!silent)
+        {
+            AddLog(string.IsNullOrEmpty(prevName) ? reason : $"[{prevName}] {reason}");
+        }
+    }
+
+    private void TransitionTo(NavState next, string statusText)
+    {
+        State = next;
+        _stateEnteredUtc = DateTime.UtcNow;
+        StatusText = statusText;
+    }
+
+    private void TickPreCheck()
+    {
+        var entry = _activeEntry!;
+        if (!_interaction.IsPlayerAvailable())
+        {
+            return;
+        }
+
+        if (_interaction.IsBetweenAreas() || _interaction.IsOccupied())
+        {
+            return;
+        }
+
+        if (!_vnavmesh.IsAvailable())
+        {
+            StopInternal(silent: false, "未检测到 vnavmesh 插件，无法自动寻路。");
+            return;
+        }
+
+        var currentTerritory = _clientState.TerritoryType;
+        var playerPos = _interaction.GetPlayerPosition();
+        var needTeleport = false;
+
+        if (!_teleportAttemptedThisRun)
+        {
+            if (currentTerritory != entry.TerritoryTypeId)
+            {
+                needTeleport = true;
+            }
+            else
+            {
+                var directDist = Vector2.Distance(
+                    new Vector2(playerPos.X, playerPos.Z),
+                    new Vector2(_targetWorldPos.X, _targetWorldPos.Z));
+
+                if (directDist > SameZoneTeleportMinDistance)
+                {
+                    var nearestAe = _resolver.FindNearestAetheryte(entry.TerritoryTypeId, _targetWorldPos);
+                    if (nearestAe != null && nearestAe.Distance < directDist * SameZoneTeleportRatio)
+                    {
+                        var aeDistFromPlayer = Vector2.Distance(
+                            new Vector2(playerPos.X, playerPos.Z),
+                            new Vector2(nearestAe.Position.X, nearestAe.Position.Z));
+                        if (aeDistFromPlayer > 45f)
+                        {
+                            needTeleport = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (needTeleport)
+        {
+            _originTerritoryId = currentTerritory;
+            _teleportIssued = false;
+            TransitionTo(NavState.Teleporting, $"正在传送前往：{entry.ZoneName}");
+            return;
+        }
+
+        TransitionTo(NavState.WaitingZoneAndNavmesh, "等待导航网格就绪...");
+    }
+
+    private void TickTeleporting()
+    {
+        var entry = _activeEntry!;
+        if (!_teleportIssued)
+        {
+            if (_interaction.IsInCombat())
+            {
+                StopInternal(silent: false, "处于战斗中，无法传送。");
+                return;
+            }
+
+            if (_interaction.IsCasting() || _interaction.IsBetweenAreas() || _interaction.IsOccupied())
+            {
+                return;
+            }
+
+            var nearestAe = _resolver.FindNearestAetheryte(entry.TerritoryTypeId, _targetWorldPos);
+            if (nearestAe == null)
+            {
+                if (_clientState.TerritoryType == entry.TerritoryTypeId)
+                {
+                    AddLog($"未找到 [{entry.ZoneName}] 可用以太之光，改为当前地图直接寻路。");
+                    _teleportAttemptedThisRun = true;
+                    TransitionTo(NavState.WaitingZoneAndNavmesh, "等待导航网格就绪...");
+                    return;
+                }
+
+                StopInternal(silent: false, $"未找到目标地图 [{entry.ZoneName}] 的可用以太之光，无法跨图传送。");
+                return;
+            }
+
+            if (CanAct(1.5))
+            {
+                AddLog($"通过 Lifestream 传送至最近以太之光：[{nearestAe.Name}] (ID:{nearestAe.AetheryteId})");
+                if (_lifestream.TeleportToAetheryte(nearestAe.AetheryteId))
+                {
+                    _teleportIssued = true;
+                    _teleportAttemptedThisRun = true;
+                    _lastActionUtc = DateTime.UtcNow;
+                }
+                else
+                {
+                    StopInternal(silent: false, $"传送至 [{nearestAe.Name}] 失败（请确认已共鸣该水晶）。");
+                }
+            }
+
+            return;
+        }
+
+        if (_interaction.IsBetweenAreas() || _interaction.IsCasting() || _lifestream.IsBusy())
+        {
+            return;
+        }
+
+        if (_clientState.TerritoryType == entry.TerritoryTypeId)
+        {
+            if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds < 1.2)
+            {
+                return;
+            }
+
+            AddLog($"已抵达目标地图 [{entry.ZoneName}]。");
+            TransitionTo(NavState.WaitingZoneAndNavmesh, "等待导航网格就绪...");
+            return;
+        }
+
+        if (_clientState.TerritoryType != _originTerritoryId)
+        {
+            // Arrived somewhere unexpected; abort rather than looping forever.
+            StopInternal(silent: false, $"传送后地图未匹配预期（当前 TerritoryId={_clientState.TerritoryType}）。");
+            return;
+        }
+
+        if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 20.0)
+        {
+            StopInternal(silent: false, "传送超时，请检查水晶共鸣或传送状态。");
+        }
+    }
+
+    private void TickWaitingZoneAndNavmesh()
+    {
+        if (!_interaction.IsPlayerAvailable() || _interaction.IsBetweenAreas() || _interaction.IsOccupied())
+        {
+            return;
+        }
+
+        if (!_vnavmesh.IsReady())
+        {
+            var progress = _vnavmesh.BuildProgress();
+            StatusText = progress > 0f && progress < 1f
+                ? $"等待导航网格构建 ({progress * 100f:F0}%)..."
+                : "等待导航网格就绪...";
+
+            if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 90.0)
+            {
+                StopInternal(silent: false, "等待 vnavmesh 网格就绪超时。");
+            }
+
+            return;
+        }
+
+        if (!_floorResolved)
+        {
+            TransitionTo(NavState.ResolvingFloor, "正在计算目标地面高度...");
+            return;
+        }
+
+        CheckMountOrNavigate();
+    }
+
+    private void TickResolvingFloor()
+    {
+        var entry = _activeEntry!;
+        var playerY = _interaction.GetPlayerPosition().Y;
+
+        Vector3? resolved = null;
+        float[] probeHeights = [playerY + 20f, 120f, 60f, 20f, 0f, -20f, 200f];
+        foreach (var h in probeHeights)
+        {
+            var probe = new Vector3(_targetWorldPos.X, h, _targetWorldPos.Z);
+            var floor = _vnavmesh.PointOnFloor(probe, allowUnlandable: false, halfExtentXZ: 8f);
+            if (floor.HasValue)
+            {
+                resolved = floor.Value;
+                break;
+            }
+        }
+
+        if (resolved.HasValue)
+        {
+            _targetWorldPos = resolved.Value;
+            AddLog($"已解析目标地面坐标：({resolved.Value.X:F1}, {resolved.Value.Y:F1}, {resolved.Value.Z:F1})");
+        }
+        else
+        {
+            _targetWorldPos = new Vector3(_targetWorldPos.X, playerY, _targetWorldPos.Z);
+            AddLog($"未探测到精确地面高度，使用当前高度 Y={playerY:F1} 前往。");
+        }
+
+        _floorResolved = true;
+        CheckMountOrNavigate();
+    }
+
+    private void CheckMountOrNavigate()
+    {
+        var entry = _activeEntry!;
+        var dist = GetHorizontalOrFullDistance();
+        if (entry.PreferFly &&
+            !_interaction.IsMounted() &&
+            !_interaction.IsInCombat() &&
+            dist > _config.MountDistanceThreshold)
+        {
+            _mountAttempts = 0;
+            TransitionTo(NavState.Mounting, "正在召唤坐骑...");
+            return;
+        }
+
+        BeginNavigating();
+    }
+
+    private void TickMounting()
+    {
+        if (_interaction.IsMounted())
+        {
+            BeginNavigating();
+            return;
+        }
+
+        if (_interaction.IsInCombat() || _mountAttempts >= 2 || (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 6.5)
+        {
+            AddLog("跳过上坐骑，改为步行前往目标。");
+            BeginNavigating();
+            return;
+        }
+
+        if (_interaction.IsCasting())
+        {
+            return;
+        }
+
+        if (CanAct(1.5))
+        {
+            _mountAttempts++;
+            _interaction.Mount();
+            _lastActionUtc = DateTime.UtcNow;
+        }
+    }
+
+    private void BeginNavigating()
+    {
+        _lastMoveIssuedUtc = DateTime.MinValue;
+        _lastProgressCheckUtc = DateTime.UtcNow;
+        _lastProgressPos = _interaction.GetPlayerPosition();
+        _usedDirectMoveFallback = false;
+        _stuckCount = 0;
+        TransitionTo(NavState.Navigating, $"寻路前往：{_activeEntry!.Name}");
+    }
+
+    private void TickNavigating()
+    {
+        var entry = _activeEntry!;
+        if (_interaction.IsBetweenAreas() || _interaction.IsOccupied())
+        {
+            return;
+        }
+
+        var playerPos = _interaction.GetPlayerPosition();
+        var arrivalDist = entry.AutoInteract ? MathF.Max(2.2f, _config.InteractDistance - 0.3f) : 2.5f;
+
+        // If looking for an NPC/Object, snap target position once it enters ObjectTable range.
+        if (entry.TargetType == WaypointTargetType.NpcOrObject)
+        {
+            var foundObj = _interaction.FindTargetNearDestination(entry, 24f);
+            if (foundObj != null)
+            {
+                _targetWorldPos = foundObj.Position;
+                _floorResolved = true;
+            }
+        }
+
+        var dist = GetHorizontalOrFullDistance();
+        if (dist <= arrivalDist)
+        {
+            _vnavmesh.Stop();
+            OnArrived();
+            return;
+        }
+
+        var fly = entry.PreferFly && _interaction.IsMounted() && dist > 15f;
+
+        // Stuck detection with short-range direct-move fallback.
+        if ((DateTime.UtcNow - _lastProgressCheckUtc).TotalSeconds >= 2.5)
+        {
+            var moved = Vector2.Distance(
+                new Vector2(playerPos.X, playerPos.Z),
+                new Vector2(_lastProgressPos.X, _lastProgressPos.Z));
+            _lastProgressPos = playerPos;
+            _lastProgressCheckUtc = DateTime.UtcNow;
+
+            if (moved < 0.8f && !_vnavmesh.IsPathfinding())
+            {
+                _stuckCount++;
+                if (dist <= 18f && !_usedDirectMoveFallback)
+                {
+                    _usedDirectMoveFallback = true;
+                    AddLog($"短距寻路无位移，尝试直线移动至目标 ({dist:F1}m)...");
+                    _vnavmesh.MoveDirect(_targetWorldPos, fly: false);
+                    _lastMoveIssuedUtc = DateTime.UtcNow;
+                    return;
+                }
+
+                if (_stuckCount >= 4)
+                {
+                    StopInternal(silent: false, $"连续 {_stuckCount} 次卡住未移动，已停止导航。");
+                    return;
+                }
+
+                AddLog($"检测到导航卡住 ({_stuckCount}/4)，重新算路...");
+                _vnavmesh.Stop();
+                _lastMoveIssuedUtc = DateTime.MinValue;
+            }
+            else if (moved >= 1.5f)
+            {
+                _stuckCount = 0;
+            }
+        }
+
+        if (ShouldIssueGroundMove(minCooldownSec: 1.5, refreshIntervalSec: 4.0))
+        {
+            var target = _targetWorldPos;
+            if (!fly)
+            {
+                target = _vnavmesh.PointOnFloor(_targetWorldPos, allowUnlandable: false, halfExtentXZ: 3f) ?? _targetWorldPos;
+            }
+
+            _vnavmesh.MoveTo(target, fly: fly);
+            _lastMoveIssuedUtc = DateTime.UtcNow;
+        }
+    }
+
+    private void OnArrived()
+    {
+        var entry = _activeEntry!;
+        if ((_config.AutoDismountOnArrival || entry.AutoInteract) && _interaction.IsMounted())
+        {
+            TransitionTo(NavState.Dismounting, "正在下坐骑...");
+            return;
+        }
+
+        if (entry.AutoInteract)
+        {
+            _interactAttempts = 0;
+            TransitionTo(NavState.Interacting, $"正在交互：{entry.Name}");
+            return;
+        }
+
+        StopInternal(silent: false, "已到达目标地点。");
+    }
+
+    private void TickDismounting()
+    {
+        var entry = _activeEntry!;
+        if (!_interaction.IsMounted())
+        {
+            if (entry.AutoInteract)
+            {
+                _interactAttempts = 0;
+                TransitionTo(NavState.Interacting, $"正在交互：{entry.Name}");
+            }
+            else
+            {
+                StopInternal(silent: false, "已到达目标地点。");
+            }
+
+            return;
+        }
+
+        if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 6.0)
+        {
+            AddLog("下坐骑超时，结束当前导航。");
+            StopInternal(silent: false, "已到达目标地点（未能自动下坐骑）。");
+            return;
+        }
+
+        if (CanAct(0.8))
+        {
+            _interaction.Dismount();
+            _lastActionUtc = DateTime.UtcNow;
+        }
+    }
+
+    private void TickInteracting()
+    {
+        var entry = _activeEntry!;
+        if (_interaction.IsOccupied() || _interaction.IsBetweenAreas())
+        {
+            StopInternal(silent: false, "已触发目标交互。");
+            return;
+        }
+
+        var target = _interaction.FindTargetNearDestination(entry, 20f);
+        if (target == null)
+        {
+            if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 3.5)
+            {
+                StopInternal(silent: false, $"已到达坐标，但附近未找到目标 NPC/物体 [{(string.IsNullOrEmpty(entry.TargetObjectName) ? entry.Name : entry.TargetObjectName)}]。");
+            }
+
+            return;
+        }
+
+        var dist = Vector3.Distance(_interaction.GetPlayerPosition(), target.Position);
+        if (dist > _config.InteractDistance)
+        {
+            if (ShouldIssueGroundMove(minCooldownSec: 1.2, refreshIntervalSec: 2.5))
+            {
+                var floor = _vnavmesh.PointOnFloor(target.Position, allowUnlandable: false, halfExtentXZ: 3f) ?? target.Position;
+                _vnavmesh.MoveTo(floor, fly: false);
+                _lastMoveIssuedUtc = DateTime.UtcNow;
+            }
+
+            return;
+        }
+
+        _vnavmesh.Stop();
+        if (_interactAttempts >= MaxInteractAttempts)
+        {
+            StopInternal(silent: false, $"已到达 [{target.Name.TextValue}] 旁，尝试交互 {MaxInteractAttempts} 次结束。");
+            return;
+        }
+
+        if (CanAct(1.0))
+        {
+            _interactAttempts++;
+            var ok = _interaction.InteractWithObject(target);
+            _lastActionUtc = DateTime.UtcNow;
+            if (ok && _interactAttempts >= 1)
+            {
+                AddLog($"已交互目标：[{target.Name.TextValue}] (第 {_interactAttempts}/{MaxInteractAttempts} 次)");
+                if (_interactAttempts == 1)
+                {
+                    StopInternal(silent: false, "已到达并与目标完成交互。");
+                }
+            }
+        }
+    }
+
+    private bool ShouldIssueGroundMove(double minCooldownSec, double refreshIntervalSec)
+    {
+        var elapsed = (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds;
+        if (elapsed < minCooldownSec)
+        {
+            return false;
+        }
+
+        if (_vnavmesh.IsPathfinding())
+        {
+            return false;
+        }
+
+        return !_vnavmesh.IsRunning() || elapsed >= refreshIntervalSec;
+    }
+
+    private float GetHorizontalOrFullDistance()
+    {
+        var playerPos = _interaction.GetPlayerPosition();
+        if (_floorResolved)
+        {
+            return Vector3.Distance(playerPos, _targetWorldPos);
+        }
+
+        return Vector2.Distance(
+            new Vector2(playerPos.X, playerPos.Z),
+            new Vector2(_targetWorldPos.X, _targetWorldPos.Z));
+    }
+
+    private void UpdateRemainingDistance()
+    {
+        if (_activeEntry == null || _clientState.TerritoryType != _activeEntry.TerritoryTypeId)
+        {
+            RemainingDistance = 0f;
+            return;
+        }
+
+        RemainingDistance = GetHorizontalOrFullDistance();
+    }
+
+    private bool CanAct(double cooldownSec) =>
+        (DateTime.UtcNow - _lastActionUtc).TotalSeconds >= cooldownSec;
+
+    private void AddLog(string message)
+    {
+        var line = $"[{DateTime.Now:HH:mm:ss}] {message}";
+        lock (_logLock)
+        {
+            _logs.Add(line);
+            while (_logs.Count > MaxLogEntries)
+            {
+                _logs.RemoveAt(0);
+            }
+        }
+
+        _log.Info($"[QuickGoto] {message}");
+    }
+}

@@ -45,66 +45,85 @@ jobs:
           dotnet restore AutoTreasureHunter.sln
           dotnet build AutoTreasureHunter.sln -c Release --no-restore --nologo
 
-      - name: Package latest.zip and generate pluginmaster.json
+      - name: Package plugins and generate unified pluginmaster.json
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $outDir = Join-Path $PWD "AutoTreasureHunter\bin\Release"
-          if (-not (Test-Path (Join-Path $outDir "AutoTreasureHunter.dll"))) {
-            $outDir = (Get-ChildItem -Path "AutoTreasureHunter\bin" -Recurse -Filter "AutoTreasureHunter.dll" | Select-Object -First 1).DirectoryName
-          }
-          $pkgDir = Join-Path $PWD "dist\pkg"
-          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
-
-          Copy-Item (Join-Path $outDir "AutoTreasureHunter.dll") $pkgDir -Force
-          Copy-Item (Join-Path $PWD "AutoTreasureHunter\AutoTreasureHunter.json") $pkgDir -Force
-          if (Test-Path (Join-Path $outDir "ECommons.dll")) {
-            Copy-Item (Join-Path $outDir "ECommons.dll") $pkgDir -Force
-          }
-
-          $zipPath = Join-Path $PWD "dist\latest.zip"
-          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-          Compress-Archive -Path (Join-Path $pkgDir "*") -DestinationPath $zipPath -Force
-
-          $manifest = Get-Content (Join-Path $PWD "AutoTreasureHunter\AutoTreasureHunter.json") -Raw | ConvertFrom-Json
           $repo = "${{ github.repository }}"
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $downloadUrl = "https://github.com/$repo/releases/download/${{ github.ref_name }}/latest.zip"
-          } else {
-            $downloadUrl = "https://github.com/$repo/releases/latest/download/latest.zip"
-          }
           $lastUpdate = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $distDir = Join-Path $PWD "dist"
+          if (Test-Path $distDir) { Remove-Item $distDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
-          $entry = [ordered]@{
-            Author = $manifest.Author
-            Name = $manifest.Name
-            InternalName = $manifest.InternalName
-            AssemblyVersion = $manifest.AssemblyVersion
-            Description = $manifest.Description
-            ApplicableVersion = $manifest.ApplicableVersion
-            RepoUrl = "https://github.com/$repo"
-            Tags = $manifest.Tags
-            DalamudApiLevel = [int]$manifest.DalamudApiLevel
-            LoadRequiredState = [int]$manifest.LoadRequiredState
-            LoadSync = [bool]$manifest.LoadSync
-            CanUnloadAsync = [bool]$manifest.CanUnloadAsync
-            LoadPriority = [int]$manifest.LoadPriority
-            Punchline = $manifest.Punchline
-            DownloadLinkInstall = $downloadUrl
-            DownloadLinkTesting = $downloadUrl
-            DownloadLinkUpdate = $downloadUrl
-            LastUpdate = $lastUpdate
-            DownloadCount = 0
+          $plugins = @(
+            @{ Project = "AutoTreasureHunter"; ZipName = "latest.zip" },
+            @{ Project = "QuickGoto"; ZipName = "QuickGoto.zip" }
+          )
+
+          $entries = @()
+          foreach ($p in $plugins) {
+            $proj = $p.Project
+            $zipName = $p.ZipName
+            $dllName = "$proj.dll"
+            $jsonName = "$proj.json"
+
+            $outDir = Join-Path $PWD "$proj\bin\Release"
+            if (-not (Test-Path (Join-Path $outDir $dllName))) {
+              $outDir = (Get-ChildItem -Path "$proj\bin" -Recurse -Filter $dllName | Select-Object -First 1).DirectoryName
+            }
+            $pkgDir = Join-Path $distDir "pkg-$proj"
+            New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+
+            Copy-Item (Join-Path $outDir $dllName) $pkgDir -Force
+            Copy-Item (Join-Path $PWD "$proj\$jsonName") $pkgDir -Force
+            if (Test-Path (Join-Path $outDir "ECommons.dll")) {
+              Copy-Item (Join-Path $outDir "ECommons.dll") $pkgDir -Force
+            }
+
+            $zipPath = Join-Path $distDir $zipName
+            if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+            Compress-Archive -Path (Join-Path $pkgDir "*") -DestinationPath $zipPath -Force
+
+            $manifest = Get-Content (Join-Path $PWD "$proj\$jsonName") -Raw | ConvertFrom-Json
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $downloadUrl = "https://github.com/$repo/releases/download/${{ github.ref_name }}/$zipName"
+            } else {
+              $downloadUrl = "https://github.com/$repo/releases/latest/download/$zipName"
+            }
+
+            $entries += [ordered]@{
+              Author = $manifest.Author
+              Name = $manifest.Name
+              InternalName = $manifest.InternalName
+              AssemblyVersion = $manifest.AssemblyVersion
+              Description = $manifest.Description
+              ApplicableVersion = $manifest.ApplicableVersion
+              RepoUrl = "https://github.com/$repo"
+              Tags = $manifest.Tags
+              DalamudApiLevel = [int]$manifest.DalamudApiLevel
+              LoadRequiredState = [int]$manifest.LoadRequiredState
+              LoadSync = [bool]$manifest.LoadSync
+              CanUnloadAsync = [bool]$manifest.CanUnloadAsync
+              LoadPriority = [int]$manifest.LoadPriority
+              Punchline = $manifest.Punchline
+              DownloadLinkInstall = $downloadUrl
+              DownloadLinkTesting = $downloadUrl
+              DownloadLinkUpdate = $downloadUrl
+              LastUpdate = $lastUpdate
+              DownloadCount = 0
+            }
           }
-          $masterJson = ConvertTo-Json @($entry) -Depth 6
-          Set-Content -Path (Join-Path $PWD "dist\pluginmaster.json") -Value $masterJson -Encoding UTF8
+
+          $masterJson = ConvertTo-Json @($entries) -Depth 6
+          Set-Content -Path (Join-Path $distDir "pluginmaster.json") -Value $masterJson -Encoding UTF8
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AutoTreasureHunter-dist
+          name: plugins-dist
           path: |
             dist/latest.zip
+            dist/QuickGoto.zip
             dist/pluginmaster.json
 
       - name: Publish GitHub Release (on tag push)
@@ -113,6 +132,7 @@ jobs:
         with:
           files: |
             dist/latest.zip
+            dist/QuickGoto.zip
             dist/pluginmaster.json
           generate_release_notes: true
 

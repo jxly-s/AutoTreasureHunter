@@ -4,6 +4,8 @@ VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AutoTreasureHunter", "AutoTreasureHunter\AutoTreasureHunter.csproj", "{A7C9E1B4-3F2A-4D8E-9C61-5B4E2F8A1D30}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "QuickGoto", "QuickGoto\QuickGoto.csproj", "{D4E2F8A1-7B3C-4E91-8A52-1C9D3F7E4B60}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -14,6 +16,10 @@ Global
 		{A7C9E1B4-3F2A-4D8E-9C61-5B4E2F8A1D30}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{A7C9E1B4-3F2A-4D8E-9C61-5B4E2F8A1D30}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{A7C9E1B4-3F2A-4D8E-9C61-5B4E2F8A1D30}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D4E2F8A1-7B3C-4E91-8A52-1C9D3F7E4B60}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D4E2F8A1-7B3C-4E91-8A52-1C9D3F7E4B60}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D4E2F8A1-7B3C-4E91-8A52-1C9D3F7E4B60}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D4E2F8A1-7B3C-4E91-8A52-1C9D3F7E4B60}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

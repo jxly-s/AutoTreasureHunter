@@ -1,0 +1,188 @@
+using System.Text.Json.Serialization;
+using Dalamud.Configuration;
+using Dalamud.Plugin;
+
+namespace QuickGoto;
+
+public enum WaypointTargetType
+{
+    Coordinate = 0,
+    NpcOrObject = 1,
+}
+
+public sealed class WaypointEntry
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+
+    public string Name { get; set; } = string.Empty;
+
+    public string Group { get; set; } = Configuration.DefaultGroupName;
+
+    public WaypointTargetType TargetType { get; set; } = WaypointTargetType.Coordinate;
+
+    public uint TerritoryTypeId { get; set; }
+
+    public uint MapId { get; set; }
+
+    public string ZoneName { get; set; } = string.Empty;
+
+    public float WorldX { get; set; }
+
+    public float WorldY { get; set; }
+
+    public float WorldZ { get; set; }
+
+    public float MapX { get; set; }
+
+    public float MapY { get; set; }
+
+    public bool HasExactWorldY { get; set; }
+
+    public string TargetObjectName { get; set; } = string.Empty;
+
+    public uint TargetDataId { get; set; }
+
+    public bool AutoInteract { get; set; }
+
+    public bool ShowInQuickBar { get; set; } = true;
+
+    public bool PreferFly { get; set; } = true;
+
+    public string Notes { get; set; } = string.Empty;
+
+    public WaypointEntry Clone() => new()
+    {
+        Id = Id,
+        Name = Name,
+        Group = Group,
+        TargetType = TargetType,
+        TerritoryTypeId = TerritoryTypeId,
+        MapId = MapId,
+        ZoneName = ZoneName,
+        WorldX = WorldX,
+        WorldY = WorldY,
+        WorldZ = WorldZ,
+        MapX = MapX,
+        MapY = MapY,
+        HasExactWorldY = HasExactWorldY,
+        TargetObjectName = TargetObjectName,
+        TargetDataId = TargetDataId,
+        AutoInteract = AutoInteract,
+        ShowInQuickBar = ShowInQuickBar,
+        PreferFly = PreferFly,
+        Notes = Notes,
+    };
+}
+
+public sealed class Configuration : IPluginConfiguration
+{
+    public const string DefaultGroupName = "默认分组";
+
+    public int Version { get; set; } = 1;
+
+    public List<WaypointEntry> Entries { get; set; } = [];
+
+    public List<string> Groups { get; set; } =
+    [
+        DefaultGroupName,
+        "常用NPC",
+        "采集点",
+        "任务点",
+    ];
+
+    public bool ShowQuickBar { get; set; } = true;
+
+    public bool LockQuickBar { get; set; }
+
+    public bool QuickBarShowGroupTabs { get; set; } = true;
+
+    public int QuickBarColumns { get; set; } = 2;
+
+    public float QuickBarAlpha { get; set; } = 0.90f;
+
+    public float MountDistanceThreshold { get; set; } = 25f;
+
+    public float InteractDistance { get; set; } = 3.5f;
+
+    public bool AutoDismountOnArrival { get; set; } = true;
+
+    public bool CloseQuickBarInCombat { get; set; }
+
+    [JsonIgnore]
+    private IDalamudPluginInterface? _pluginInterface;
+
+    public void Initialize(IDalamudPluginInterface pluginInterface)
+    {
+        _pluginInterface = pluginInterface;
+        EnsureDefaults();
+    }
+
+    public void EnsureDefaults()
+    {
+        Groups ??= [];
+        Entries ??= [];
+
+        if (Groups.Count == 0)
+        {
+            Groups.Add(DefaultGroupName);
+            Groups.Add("常用NPC");
+            Groups.Add("采集点");
+            Groups.Add("任务点");
+        }
+
+        // Remove blank or duplicate groups while preserving order.
+        var deduped = new List<string>(Groups.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in Groups)
+        {
+            var g = raw?.Trim();
+            if (!string.IsNullOrEmpty(g) && seen.Add(g))
+            {
+                deduped.Add(g);
+            }
+        }
+
+        if (deduped.Count == 0)
+        {
+            deduped.Add(DefaultGroupName);
+        }
+
+        Groups = deduped;
+
+        foreach (var entry in Entries)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Id))
+            {
+                entry.Id = Guid.NewGuid().ToString("N");
+            }
+
+            if (string.IsNullOrWhiteSpace(entry.Group) || !Groups.Contains(entry.Group))
+            {
+                entry.Group = Groups[0];
+            }
+
+            entry.Name ??= string.Empty;
+            entry.ZoneName ??= string.Empty;
+            entry.TargetObjectName ??= string.Empty;
+            entry.Notes ??= string.Empty;
+        }
+
+        QuickBarColumns = Math.Clamp(QuickBarColumns, 1, 8);
+        QuickBarAlpha = Math.Clamp(QuickBarAlpha, 0.25f, 1.0f);
+        MountDistanceThreshold = Math.Clamp(MountDistanceThreshold, 5f, 150f);
+        InteractDistance = Math.Clamp(InteractDistance, 1.5f, 8.0f);
+    }
+
+    public void Save()
+    {
+        EnsureDefaults();
+        _pluginInterface?.SavePluginConfig(this);
+    }
+
+    public static Configuration Load(IDalamudPluginInterface pluginInterface)
+    {
+        var config = pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        config.Initialize(pluginInterface);
+        return config;
+    }
+}
