@@ -1350,40 +1350,92 @@ public sealed unsafe class GameInteractionService
 
         try
         {
-            var proxy = InfoProxyItemSearch.Instance();
-            if (proxy == null || proxy->WaitingForListings || proxy->ListingCount <= 0)
-            {
-                return false;
-            }
-
-            var listings = proxy->Listings;
             var startIndex = skipFirstListing ? 1 : 0;
-            if (startIndex >= listings.Length)
+
+            // 1. Primary path: InfoProxyItemSearch bounded strictly to proxy->ListingCount
+            //    to avoid reading stale entries left in the fixed-size Listings buffer.
+            var proxy = InfoProxyItemSearch.Instance();
+            if (proxy != null && !proxy->WaitingForListings && proxy->ListingCount > 0)
             {
-                return false;
+                var listings = proxy->Listings;
+                var validCount = Math.Min((int)proxy->ListingCount, listings.Length);
+                if (startIndex < validCount)
+                {
+                    for (var i = startIndex; i < validCount; i++)
+                    {
+                        var rawPrice = listings[i].UnitPrice;
+                        if (rawPrice == 0 || rawPrice > int.MaxValue)
+                        {
+                            continue;
+                        }
+
+                        var price = (int)rawPrice;
+                        if (lowestRemainingPrice == 0 || price < lowestRemainingPrice)
+                        {
+                            lowestRemainingPrice = price;
+                        }
+
+                        if (maxUnitPrice <= 0 || price <= maxUnitPrice)
+                        {
+                            remainingAffordableCount++;
+                        }
+                    }
+
+                    if (lowestRemainingPrice > 0)
+                    {
+                        return true;
+                    }
+                }
             }
 
-            for (var i = startIndex; i < listings.Length; i++)
+            // 2. Fallback path: scan AddonItemSearchResult->Results rows when InfoProxyItemSearch
+            //    is still flagged WaitingForListings or did not expose valid prices.
+            if (GenericHelpers.TryGetAddonByName<AddonItemSearchResult>("ItemSearchResult", out var resultAddon) &&
+                resultAddon != null &&
+                GenericHelpers.IsAddonReady(&resultAddon->AtkUnitBase) &&
+                resultAddon->AtkUnitBase.IsVisible &&
+                resultAddon->Results != null &&
+                resultAddon->Results->ItemRendererList != null)
             {
-                var rawPrice = listings[i].UnitPrice;
-                if (rawPrice == 0 || rawPrice > int.MaxValue)
+                var rowCount = Math.Min(resultAddon->Results->ListLength, 32);
+                for (var i = startIndex; i < rowCount; i++)
                 {
-                    continue;
+                    var renderer = resultAddon->Results->ItemRendererList[i].AtkComponentListItemRenderer;
+                    if (renderer == null)
+                    {
+                        continue;
+                    }
+
+                    var candidates = ExtractNumericCandidatesFromComponent(&renderer->AtkComponentButton.AtkComponentBase, maxDepth: 4);
+                    var rowUnitPrice = 0;
+                    foreach (var candidate in candidates)
+                    {
+                        if (candidate >= 10 && (rowUnitPrice == 0 || candidate < rowUnitPrice))
+                        {
+                            rowUnitPrice = candidate;
+                        }
+                    }
+
+                    if (rowUnitPrice <= 0)
+                    {
+                        continue;
+                    }
+
+                    if (lowestRemainingPrice == 0 || rowUnitPrice < lowestRemainingPrice)
+                    {
+                        lowestRemainingPrice = rowUnitPrice;
+                    }
+
+                    if (maxUnitPrice <= 0 || rowUnitPrice <= maxUnitPrice)
+                    {
+                        remainingAffordableCount++;
+                    }
                 }
 
-                var price = (int)rawPrice;
-                if (lowestRemainingPrice == 0 || price < lowestRemainingPrice)
-                {
-                    lowestRemainingPrice = price;
-                }
-
-                if (maxUnitPrice <= 0 || price <= maxUnitPrice)
-                {
-                    remainingAffordableCount++;
-                }
+                return lowestRemainingPrice > 0;
             }
 
-            return lowestRemainingPrice > 0;
+            return false;
         }
         catch (Exception ex)
         {
@@ -2993,91 +3045,6 @@ public sealed unsafe class GameInteractionService
         }
 
         return purePriceValues;
-    }
-
-    private static class MarketBoardAgentBridge
-    {
-        private static readonly Lock InitLock = new();
-        private static bool _initialized;
-        private static MethodInfo? _instanceMethod;
-        private static MethodInfo? _openForItemMethod;
-
-        public static bool TrySearchByItemId(uint itemId)
-        {
-            if (itemId == 0)
-            {
-                return false;
-            }
-
-            try
-            {
-                EnsureInitialized();
-                if (_instanceMethod == null || _openForItemMethod == null)
-                {
-                    return false;
-                }
-
-                var agentObj = _instanceMethod.Invoke(null, null);
-                if (agentObj == null)
-                {
-                    return false;
-                }
-
-                var parameters = _openForItemMethod.GetParameters();
-                if (parameters.Length == 1 && parameters[0].ParameterType == typeof(uint))
-                {
-                    _openForItemMethod.Invoke(agentObj, [itemId]);
-                    return true;
-                }
-            }
-            catch
-            {
-                // Fall back to ItemSearch UI text input search.
-            }
-
-            return false;
-        }
-
-        private static void EnsureInitialized()
-        {
-            if (_initialized)
-            {
-                return;
-            }
-
-            lock (InitLock)
-            {
-                if (_initialized)
-                {
-                    return;
-                }
-
-                try
-                {
-                    var asm = typeof(ActionManager).Assembly;
-                    var agentType = asm.GetType("FFXIVClientStructs.FFXIV.Client.UI.Agent.AgentItemSearch");
-                    if (agentType != null)
-                    {
-                        _instanceMethod = agentType.GetMethod("Instance", BindingFlags.Public | BindingFlags.Static, Type.EmptyTypes);
-                        _openForItemMethod = agentType.GetMethods(BindingFlags.Public | BindingFlags.Instance)
-                            .FirstOrDefault(m =>
-                                (m.Name.Contains("Item", StringComparison.OrdinalIgnoreCase) ||
-                                 m.Name.Contains("Search", StringComparison.OrdinalIgnoreCase)) &&
-                                m.GetParameters().Length == 1 &&
-                                m.GetParameters()[0].ParameterType == typeof(uint));
-                    }
-                }
-                catch
-                {
-                    _instanceMethod = null;
-                    _openForItemMethod = null;
-                }
-                finally
-                {
-                    _initialized = true;
-                }
-            }
-        }
     }
 
     private static bool ContainsAnyKeyword(string text, ReadOnlySpan<string> keywords)
