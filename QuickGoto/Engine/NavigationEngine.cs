@@ -54,6 +54,7 @@ public sealed class NavigationEngine
     private int _mountAttempts;
     private int _stuckCount;
     private int _interactAttempts;
+    private bool _interactSentPendingConfirm;
     private uint _originTerritoryId;
 
     public NavigationEngine(
@@ -115,6 +116,7 @@ public sealed class NavigationEngine
         _mountAttempts = 0;
         _stuckCount = 0;
         _interactAttempts = 0;
+        _interactSentPendingConfirm = false;
         _originTerritoryId = _clientState.TerritoryType;
         _lastActionUtc = DateTime.MinValue;
         _lastMoveIssuedUtc = DateTime.MinValue;
@@ -447,19 +449,22 @@ public sealed class NavigationEngine
             return;
         }
 
-        if (_interaction.IsInCombat() || _mountAttempts >= 2 || (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 6.5)
+        if (_interaction.IsCasting())
+        {
+            return;
+        }
+
+        var attemptWindowPassed = (DateTime.UtcNow - _lastActionUtc).TotalSeconds >= 2.0;
+        if (_interaction.IsInCombat() ||
+            (_mountAttempts >= 2 && attemptWindowPassed) ||
+            (DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 8.5)
         {
             AddLog("跳过上坐骑，改为步行前往目标。");
             BeginNavigating();
             return;
         }
 
-        if (_interaction.IsCasting())
-        {
-            return;
-        }
-
-        if (CanAct(1.5))
+        if (_mountAttempts < 2 && CanAct(1.5))
         {
             _mountAttempts++;
             _interaction.Mount();
@@ -571,6 +576,7 @@ public sealed class NavigationEngine
         if (entry.AutoInteract)
         {
             _interactAttempts = 0;
+            _interactSentPendingConfirm = false;
             TransitionTo(NavState.Interacting, $"正在交互：{entry.Name}");
             return;
         }
@@ -586,6 +592,7 @@ public sealed class NavigationEngine
             if (entry.AutoInteract)
             {
                 _interactAttempts = 0;
+                _interactSentPendingConfirm = false;
                 TransitionTo(NavState.Interacting, $"正在交互：{entry.Name}");
             }
             else
@@ -646,22 +653,29 @@ public sealed class NavigationEngine
         _vnavmesh.Stop();
         if (_interactAttempts >= MaxInteractAttempts)
         {
-            StopInternal(silent: false, $"已到达 [{target.Name.TextValue}] 旁，尝试交互 {MaxInteractAttempts} 次结束。");
+            if (_interactSentPendingConfirm && (DateTime.UtcNow - _lastActionUtc).TotalSeconds < 1.0)
+            {
+                return;
+            }
+
+            StopInternal(
+                silent: false,
+                _interactSentPendingConfirm
+                    ? "已到达并与目标完成交互。"
+                    : $"已到达 [{target.Name.TextValue}] 旁，尝试交互 {MaxInteractAttempts} 次结束。");
             return;
         }
 
-        if (CanAct(1.0))
+        var retryCooldown = _interactSentPendingConfirm ? 1.2 : 0.8;
+        if (CanAct(retryCooldown))
         {
             _interactAttempts++;
             var ok = _interaction.InteractWithObject(target);
             _lastActionUtc = DateTime.UtcNow;
-            if (ok && _interactAttempts >= 1)
+            if (ok)
             {
-                AddLog($"已交互目标：[{target.Name.TextValue}] (第 {_interactAttempts}/{MaxInteractAttempts} 次)");
-                if (_interactAttempts == 1)
-                {
-                    StopInternal(silent: false, "已到达并与目标完成交互。");
-                }
+                _interactSentPendingConfirm = true;
+                AddLog($"已尝试交互目标：[{target.Name.TextValue}] (第 {_interactAttempts}/{MaxInteractAttempts} 次)");
             }
         }
     }

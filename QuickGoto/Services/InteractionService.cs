@@ -26,7 +26,8 @@ public sealed record CapturedWaypointData(
 
 public sealed unsafe class InteractionService
 {
-    private const uint MountRouletteGeneralActionId = 24;
+    private const uint MountRouletteGeneralActionId = 9;
+    private const uint FlyingMountRouletteGeneralActionId = 24;
     private const uint DismountGeneralActionId = 23;
 
     private readonly IClientState _clientState;
@@ -303,7 +304,12 @@ public sealed unsafe class InteractionService
                 return false;
             }
 
-            return actionManager->UseAction(ActionType.GeneralAction, MountRouletteGeneralActionId);
+            if (actionManager->UseAction(ActionType.GeneralAction, MountRouletteGeneralActionId))
+            {
+                return true;
+            }
+
+            return actionManager->UseAction(ActionType.GeneralAction, FlyingMountRouletteGeneralActionId);
         }
         catch (Exception ex)
         {
@@ -332,7 +338,12 @@ public sealed unsafe class InteractionService
                 return true;
             }
 
-            return actionManager->UseAction(ActionType.GeneralAction, MountRouletteGeneralActionId);
+            if (actionManager->UseAction(ActionType.GeneralAction, MountRouletteGeneralActionId))
+            {
+                return true;
+            }
+
+            return actionManager->UseAction(ActionType.GeneralAction, FlyingMountRouletteGeneralActionId);
         }
         catch (Exception ex)
         {

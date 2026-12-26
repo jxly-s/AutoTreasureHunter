@@ -114,10 +114,11 @@ public sealed class QuickBarWindow : Window
                 _activeGroup = AllGroupsLabel;
             }
 
+            var maxPerRow = Math.Max(3, Math.Clamp(_config.QuickBarColumns, 1, 8) + 1);
             for (var i = 0; i < tabs.Count; i++)
             {
                 var g = tabs[i];
-                if (i > 0)
+                if (i > 0 && i % maxPerRow != 0)
                 {
                     ImGui.SameLine(0, 4f);
                 }
@@ -148,7 +149,7 @@ public sealed class QuickBarWindow : Window
 
         if (items.Count == 0)
         {
-            QgTheme.DrawColoredText(QgTheme.TextDim, "暂无快捷按钮（主界面勾选[栏]）");
+            QgTheme.DrawColoredText(QgTheme.TextDim, "暂无快捷按钮（请在主界面点击条目“编辑”并勾选“显示在悬浮快捷小栏”）");
             return;
         }
 
@@ -180,7 +181,7 @@ public sealed class QuickBarWindow : Window
                     QgTheme.DrawColoredText(QgTheme.TextMuted, $"{entry.ZoneName} ({entry.MapX:F1}, {entry.MapY:F1})");
                     if (entry.AutoInteract)
                     {
-                        QgTheme.DrawColoredText(QgTheme.Emerald, "● 到达自动交互");
+                        QgTheme.DrawPillBadge("到达后自动交互", QgTheme.Emerald, new Vector4(0.20f, 0.83f, 0.60f, 0.14f), withDot: true);
                     }
 
                     if (!string.IsNullOrWhiteSpace(entry.Notes))

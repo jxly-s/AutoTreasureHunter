@@ -272,14 +272,16 @@ public sealed class CrossWorldMarketService : IDisposable
         _queryCts = new CancellationTokenSource();
         var token = _queryCts.Token;
         var worldLookup = dcWorlds.ToDictionary(w => w.WorldId, w => w.WorldName);
-        var url = $"https://universalis.app/api/v2/{Uri.EscapeDataString(dcName)}/{itemId}?listings=25&hq=false";
+        var url = $"https://universalis.app/api/v2/{Uri.EscapeDataString(dcName)}/{itemId}?listings=150&hq=false";
 
         _activeQueryTask = Task.Run(async () =>
         {
             try
             {
                 using var req = new HttpRequestMessage(HttpMethod.Get, url);
-                req.Headers.TryAddWithoutValidation("User-Agent", "AutoTreasureHunter/0.1.19");
+                var asmVer = typeof(Plugin).Assembly.GetName().Version;
+                var ua = asmVer != null ? $"AutoTreasureHunter/{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "AutoTreasureHunter";
+                req.Headers.TryAddWithoutValidation("User-Agent", ua);
                 using var resp = await SharedHttpClient.SendAsync(req, token).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode)
                 {

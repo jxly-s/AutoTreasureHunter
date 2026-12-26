@@ -16,6 +16,7 @@ public sealed class MainWindow : Window
     private sealed record AetheryteOption(uint Id, string DisplayLabel);
 
     private static readonly string[] TabLabels = ["主控台", "插件配置", "跨服账本"];
+    private static readonly string VersionTag = BuildVersionTag();
     private static readonly MapTier[] AllMapTiers = Enum.GetValues<MapTier>();
 
     private static readonly EmptyMapRestockMode[] AllEmptyMapRestockModes =
@@ -59,6 +60,7 @@ public sealed class MainWindow : Window
     private bool _telegramTesting;
     private string _discordTestStatus = string.Empty;
     private bool _discordTesting;
+    private bool _cwWorldTreeExpanded;
 
     public MainWindow(
         IDalamudPluginInterface pluginInterface,
@@ -127,7 +129,7 @@ public sealed class MainWindow : Window
         AthTheme.DrawTopAccentStrip();
         AthTheme.DrawCustomHeader(
             "AutoTreasureHunter",
-            "v0.1.20",
+            VersionTag,
             "单人自动挖宝 · 跨服比价 · 宝物库下底调度器",
             () => IsOpen = false);
 
@@ -166,8 +168,9 @@ public sealed class MainWindow : Window
 
     private void DrawHeroControlCard()
     {
-        var heroH = string.IsNullOrWhiteSpace(_stateMachine.LastPauseReason) ? 116f : 138f;
-        if (AthTheme.BeginCard("##ATH_HeroCard", height: heroH))
+        var hasPause = !string.IsNullOrWhiteSpace(_stateMachine.LastPauseReason);
+        var heroH = hasPause ? 150f : 118f;
+        if (AthTheme.BeginCard("##ATH_HeroCard", height: heroH, scrollable: hasPause))
         {
             var state = _stateMachine.CurrentState;
             var tierInfo = TreasureMapData.GetInfo(_config.SelectedMapTier);
@@ -181,7 +184,7 @@ public sealed class MainWindow : Window
                 _ => (AthTheme.Emerald, new Vector4(0.20f, 0.83f, 0.60f, 0.16f)),
             };
 
-            AthTheme.DrawPillBadge($"● {state.GetDisplayName()}", stateColor, stateBg);
+            AthTheme.DrawPillBadge(state.GetDisplayName(), stateColor, stateBg, withDot: true);
             ImGui.SameLine(0, 8f);
             AthTheme.DrawPillBadge(tierInfo.DisplayName, AthTheme.GoldBright, AthTheme.GoldSoft);
 
@@ -201,18 +204,25 @@ public sealed class MainWindow : Window
             var target = _stateMachine.ActiveTarget;
             if (target != null)
             {
-                AthTheme.DrawColoredText(
-                    AthTheme.Sky,
-                    $"⌖ 藏宝点：{target.ZoneName}  ({target.WorldPosition.X:F1}, {target.WorldPosition.Y:F1}, {target.WorldPosition.Z:F1})  [{target.Source}]");
+                var targetText = $"藏宝点：{target.ZoneName}  ({target.WorldPosition.X:F1}, {target.WorldPosition.Y:F1}, {target.WorldPosition.Z:F1})  [{target.Source}]";
+                ImGui.PushStyleColor(ImGuiCol.Text, AthTheme.Sky);
+                ImGui.TextUnformatted(targetText);
+                ImGui.PopStyleColor();
+                if (ImGui.IsItemHovered())
+                {
+                    ImGui.SetTooltip(targetText);
+                }
             }
             else
             {
-                AthTheme.DrawColoredText(AthTheme.TextDim, "⌖ 当前藏宝点：暂无已解析坐标");
+                AthTheme.DrawColoredText(AthTheme.TextDim, "藏宝点：暂无已解析坐标");
             }
 
-            if (!string.IsNullOrWhiteSpace(_stateMachine.LastPauseReason))
+            if (hasPause)
             {
-                AthTheme.DrawColoredText(AthTheme.Amber, $"! {_stateMachine.LastPauseReason}");
+                ImGui.PushStyleColor(ImGuiCol.Text, AthTheme.Amber);
+                ImGui.TextWrapped($"! {_stateMachine.LastPauseReason}");
+                ImGui.PopStyleColor();
             }
 
             ImGui.Spacing();
@@ -319,10 +329,45 @@ public sealed class MainWindow : Window
             _lastDependencyRefreshUtc = DateTime.UtcNow;
         }
 
-        if (AthTheme.BeginCard("##ATH_DepStrip", height: 70f))
+        var visibleEntries = new List<PluginStatusEntry>();
+        foreach (var entry in _cachedStatuses)
+        {
+            var isSelectedCombat = (entry.InternalName == "RotationSolver" && _config.CombatPlugin == CombatPluginType.RSR) ||
+                                   (entry.InternalName == "AEAssist" && _config.CombatPlugin == CombatPluginType.AEAssist) ||
+                                   (entry.InternalName == "WrathCombo" && _config.CombatPlugin == CombatPluginType.WrathCombo);
+            var isRequiredNow = entry.Category == DependencyCategory.Required ||
+                                isSelectedCombat ||
+                                (entry.Category == DependencyCategory.BossModAi && _config.EnableBossModAi);
+
+            if (entry.IsLoaded || isRequiredNow)
+            {
+                visibleEntries.Add(entry);
+            }
+        }
+
+        // Estimate row wrap count to avoid clipping pills on narrow windows.
+        var estAvail = MathF.Max(220f, ImGui.GetContentRegionAvail().X - 24f);
+        var estCursorX = 0f;
+        var estRows = 1;
+        foreach (var entry in visibleEntries)
+        {
+            var pillW = ImGui.CalcTextSize(entry.InternalName).X + 27f + 6f;
+            if (estCursorX > 0f && estCursorX + pillW > estAvail)
+            {
+                estRows++;
+                estCursorX = pillW;
+            }
+            else
+            {
+                estCursorX += pillW;
+            }
+        }
+
+        var depCardHeight = 46f + estRows * 28f;
+        if (AthTheme.BeginCard("##ATH_DepStrip", height: depCardHeight))
         {
             AthTheme.DrawCardTitle("联动插件", AthTheme.Gold);
-            ImGui.SameLine(ImGui.GetContentRegionAvail().X - 58f);
+            ImGui.SameLine(MathF.Max(140f, ImGui.GetContentRegionMax().X - 76f));
             if (ImGui.SmallButton("重置统计"))
             {
                 _stats.ResetStats();
@@ -330,36 +375,25 @@ public sealed class MainWindow : Window
 
             var availX = ImGui.GetWindowPos().X + ImGui.GetWindowContentRegionMax().X;
             var first = true;
-            foreach (var entry in _cachedStatuses)
+            foreach (var entry in visibleEntries)
             {
-                var isSelectedCombat = (entry.InternalName == "RotationSolver" && _config.CombatPlugin == CombatPluginType.RSR) ||
-                                       (entry.InternalName == "AEAssist" && _config.CombatPlugin == CombatPluginType.AEAssist) ||
-                                       (entry.InternalName == "WrathCombo" && _config.CombatPlugin == CombatPluginType.WrathCombo);
-                var isRequiredNow = entry.Category == DependencyCategory.Required ||
-                                    isSelectedCombat ||
-                                    (entry.Category == DependencyCategory.BossModAi && _config.EnableBossModAi);
-
-                if (!entry.IsLoaded && !isRequiredNow)
-                {
-                    continue;
-                }
-
                 var col = entry.IsLoaded ? AthTheme.Emerald : AthTheme.Rose;
                 var bg = entry.IsLoaded
                     ? new Vector4(0.20f, 0.83f, 0.60f, 0.12f)
                     : new Vector4(0.98f, 0.44f, 0.52f, 0.14f);
                 var shortName = entry.InternalName;
-                var estW = ImGui.CalcTextSize($"● {shortName}").X + 20f;
+                var estW = ImGui.CalcTextSize(shortName).X + 27f;
 
                 if (!first)
                 {
-                    if (ImGui.GetCursorScreenPos().X + ImGui.GetItemRectSize().X + estW + 16f < availX)
+                    var nextX = ImGui.GetItemRectMax().X + 6f + estW;
+                    if (nextX < availX)
                     {
                         ImGui.SameLine(0, 6f);
                     }
                 }
 
-                AthTheme.DrawPillBadge($"● {shortName}", col, bg);
+                AthTheme.DrawPillBadge(shortName, col, bg, withDot: true);
                 if (ImGui.IsItemHovered())
                 {
                     ImGui.BeginTooltip();
@@ -422,7 +456,7 @@ public sealed class MainWindow : Window
 
     private static Vector4 ClassifyLogColor(string line)
     {
-        if (line.Contains("失败") || line.Contains("异常") || line.Contains("超时") || line.Contains("阵亡") || line.Contains("超"))
+        if (line.Contains("失败") || line.Contains("异常") || line.Contains("超时") || line.Contains("阵亡") || line.Contains("超上限") || line.Contains("超出"))
         {
             return AthTheme.Rose;
         }
@@ -479,9 +513,9 @@ public sealed class MainWindow : Window
             }
             else if (ImGui.BeginTable("##ATH_CW_Ledger", 5, ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.ScrollY))
             {
-                ImGui.TableSetupColumn("服务器", ImGuiTableColumnFlags.WidthFixed, 115f);
-                ImGui.TableSetupColumn("Uni 参考价", ImGuiTableColumnFlags.WidthFixed, 92f);
-                ImGui.TableSetupColumn("实测最低价", ImGuiTableColumnFlags.WidthFixed, 95f);
+                ImGui.TableSetupColumn("服务器", ImGuiTableColumnFlags.WidthFixed, 130f);
+                ImGui.TableSetupColumn("查价参考", ImGuiTableColumnFlags.WidthFixed, 86f);
+                ImGui.TableSetupColumn("实测最低价", ImGuiTableColumnFlags.WidthFixed, 92f);
                 ImGui.TableSetupColumn("剩余低价数", ImGuiTableColumnFlags.WidthFixed, 82f);
                 ImGui.TableSetupColumn("状态");
                 ImGui.TableHeadersRow();
@@ -491,33 +525,44 @@ public sealed class MainWindow : Window
                     ImGui.TableNextRow();
                     ImGui.TableNextColumn();
                     var excluded = _config.ExcludedCrossWorldIds.Contains(rec.WorldId);
-                    var worldPrefix = rec.WorldId == curId ? "▸ " : rec.WorldId == homeId ? "★ " : "  ";
-                    AthTheme.DrawColoredText(excluded ? AthTheme.TextDim : AthTheme.TextPrimary, $"{worldPrefix}{rec.WorldName}");
+                    var isCurrent = rec.WorldId == curId;
+                    var isHome = rec.WorldId == homeId;
+                    var worldSuffix = isCurrent && isHome ? " (当前/本服)" : isCurrent ? " (当前)" : isHome ? " (本服)" : string.Empty;
+                    var worldCol = excluded ? AthTheme.TextDim : (isCurrent ? AthTheme.GoldBright : AthTheme.TextPrimary);
+                    AthTheme.DrawColoredText(worldCol, $"{rec.WorldName}{worldSuffix}");
 
                     ImGui.TableNextColumn();
-                    AthTheme.DrawColoredText(AthTheme.TextMuted, rec.UniversalisMinPrice.HasValue ? $"{rec.UniversalisMinPrice.Value:N0}" : "—");
+                    AthTheme.DrawColoredText(AthTheme.TextMuted, rec.UniversalisMinPrice.HasValue ? $"{rec.UniversalisMinPrice.Value:N0}" : "-");
+                    if (ImGui.IsItemHovered())
+                    {
+                        ImGui.SetTooltip("Universalis 大区参考最低价（不含税标价）");
+                    }
 
                     ImGui.TableNextColumn();
                     var obsColor = rec.ObservedLowestPrice.HasValue
                         ? (_config.MaxMarketUnitPrice > 0 && rec.ObservedLowestPrice.Value > _config.MaxMarketUnitPrice ? AthTheme.Rose : AthTheme.Emerald)
                         : AthTheme.TextDim;
-                    AthTheme.DrawColoredText(obsColor, rec.ObservedLowestPrice.HasValue ? $"{rec.ObservedLowestPrice.Value:N0}" : "—");
+                    AthTheme.DrawColoredText(obsColor, rec.ObservedLowestPrice.HasValue ? $"{rec.ObservedLowestPrice.Value:N0}" : "-");
 
                     ImGui.TableNextColumn();
-                    AthTheme.DrawColoredText(AthTheme.TextMuted, rec.ObservedLowestPrice.HasValue ? $"{rec.ObservedAffordableCount}" : "—");
+                    AthTheme.DrawColoredText(AthTheme.TextMuted, rec.ObservedLowestPrice.HasValue ? $"{rec.ObservedAffordableCount}" : "-");
 
                     ImGui.TableNextColumn();
-                    var (label, col, bg) = excluded
-                        ? ("已排除", AthTheme.TextDim, new Vector4(1f, 1f, 1f, 0.04f))
+                    var (label, col, bg, tip) = excluded
+                        ? ("已排除", AthTheme.TextDim, new Vector4(1f, 1f, 1f, 0.04f), "已在配置中手动排除，不参与跨服买图")
                         : rec.Status switch
                         {
-                            WorldPriceStatus.Affordable => ("仍有低价", AthTheme.Emerald, new Vector4(0.20f, 0.83f, 0.60f, 0.14f)),
-                            WorldPriceStatus.Overpriced => ("超上限跳过", AthTheme.Rose, new Vector4(0.98f, 0.44f, 0.52f, 0.14f)),
-                            WorldPriceStatus.TravelFailed => ("跨服失败", AthTheme.Rose, new Vector4(0.98f, 0.44f, 0.52f, 0.14f)),
-                            WorldPriceStatus.VisitedFullLoad => ("已买满跳过", AthTheme.Amber, new Vector4(0.98f, 0.75f, 0.14f, 0.14f)),
-                            _ => ("未查价", AthTheme.TextMuted, new Vector4(1f, 1f, 1f, 0.04f)),
+                            WorldPriceStatus.Affordable => ("仍有低价", AthTheme.Emerald, new Vector4(0.20f, 0.83f, 0.60f, 0.14f), "该服实测仍有不高于限价的挂单"),
+                            WorldPriceStatus.Overpriced => ("超上限跳过", AthTheme.Rose, new Vector4(0.98f, 0.44f, 0.52f, 0.14f), "该服最低挂单高于设定限价，过期前跳过"),
+                            WorldPriceStatus.TravelFailed => ("跨服失败", AthTheme.Rose, new Vector4(0.98f, 0.44f, 0.52f, 0.14f), "跨服排队超时或失败，过期前跳过"),
+                            WorldPriceStatus.VisitedFullLoad => ("已买满跳过", AthTheme.Amber, new Vector4(0.98f, 0.75f, 0.14f, 0.14f), "已在该服买满 3 张，按策略下次去下一服务器"),
+                            _ => ("未查价", AthTheme.TextMuted, new Vector4(1f, 1f, 1f, 0.04f), "本轮尚未到该服市场板实测查价"),
                         };
                     AthTheme.DrawPillBadge(label, col, bg);
+                    if (ImGui.IsItemHovered())
+                    {
+                        ImGui.SetTooltip(tip);
+                    }
                 }
 
                 ImGui.EndTable();
@@ -591,7 +636,7 @@ public sealed class MainWindow : Window
 
     private void DrawGearsetCard()
     {
-        var gearH = _config.AutoSwitchGearset ? 114f : 78f;
+        var gearH = _config.AutoSwitchGearset ? 114f : 74f;
         if (AthTheme.BeginCard("##ATH_CfgGearset", height: gearH))
         {
             AthTheme.DrawCardTitle("2. 启动自动切换职业套装");
@@ -602,47 +647,47 @@ public sealed class MainWindow : Window
                 SaveConfig();
             }
 
-            ImGui.BeginDisabled(!_config.AutoSwitchGearset);
-            var selectedGearset = _cachedGearsets.FirstOrDefault(g => g.Id == _config.TargetGearsetId);
-            var previewText = selectedGearset != null
-                ? $"#{selectedGearset.Id + 1} {selectedGearset.Name} (iLv {selectedGearset.ItemLevel})"
-                : $"套装 #{_config.TargetGearsetId + 1} (点击右侧刷新)";
-
-            ImGui.SetNextItemWidth(260f);
-            if (ImGui.BeginCombo("目标套装", previewText))
+            if (_config.AutoSwitchGearset)
             {
-                foreach (var gs in _cachedGearsets)
+                var selectedGearset = _cachedGearsets.FirstOrDefault(g => g.Id == _config.TargetGearsetId);
+                var previewText = selectedGearset != null
+                    ? $"#{selectedGearset.Id + 1} {selectedGearset.Name} (iLv {selectedGearset.ItemLevel})"
+                    : $"套装 #{_config.TargetGearsetId + 1} (点击右侧刷新)";
+
+                ImGui.SetNextItemWidth(260f);
+                if (ImGui.BeginCombo("目标套装", previewText))
                 {
-                    var label = $"#{gs.Id + 1} {gs.Name} (iLv {gs.ItemLevel})";
-                    if (ImGui.Selectable(label, gs.Id == _config.TargetGearsetId))
+                    foreach (var gs in _cachedGearsets)
                     {
-                        _config.TargetGearsetId = gs.Id;
+                        var label = $"#{gs.Id + 1} {gs.Name} (iLv {gs.ItemLevel})";
+                        if (ImGui.Selectable(label, gs.Id == _config.TargetGearsetId))
+                        {
+                            _config.TargetGearsetId = gs.Id;
+                            SaveConfig();
+                        }
+                    }
+
+                    ImGui.EndCombo();
+                }
+
+                ImGui.SameLine();
+                if (ImGui.Button("刷新"))
+                {
+                    RefreshGearsets();
+                }
+
+                ImGui.SameLine();
+                if (ImGui.Button("设为当前"))
+                {
+                    RefreshGearsets();
+                    var currentId = _gearsetService.GetCurrentGearsetId();
+                    if (currentId >= 0)
+                    {
+                        _config.TargetGearsetId = currentId;
                         SaveConfig();
                     }
                 }
-
-                ImGui.EndCombo();
             }
-
-            ImGui.SameLine();
-            if (ImGui.Button("刷新"))
-            {
-                RefreshGearsets();
-            }
-
-            ImGui.SameLine();
-            if (ImGui.Button("设为当前"))
-            {
-                RefreshGearsets();
-                var currentId = _gearsetService.GetCurrentGearsetId();
-                if (currentId >= 0)
-                {
-                    _config.TargetGearsetId = currentId;
-                    SaveConfig();
-                }
-            }
-
-            ImGui.EndDisabled();
         }
 
         AthTheme.EndCard();
@@ -652,11 +697,16 @@ public sealed class MainWindow : Window
     {
         var showMail = _config.EmptyMapRestockMode is EmptyMapRestockMode.MailThenMarket or EmptyMapRestockMode.MailOnly;
         var showMarket = _config.EmptyMapRestockMode is EmptyMapRestockMode.MailThenMarket or EmptyMapRestockMode.MarketDirect;
-        var restockH = 114f;
+        var restockH = 116f;
         if (showMail) { restockH += 36f; }
-        if (showMarket) { restockH += 116f; }
-        if (showMarket && _config.EnableCrossWorldMarket) { restockH += 215f + (_config.ExcludedCrossWorldIds.Count >= 0 ? 32f : 0f); }
-        if (AthTheme.BeginCard("##ATH_CfgRestock", height: restockH, scrollable: true))
+        if (showMarket) { restockH += 120f; }
+        if (showMarket && _config.EnableCrossWorldMarket)
+        {
+            var dcCount = _crossWorldMarket.GetSameDataCenterWorlds().Count;
+            restockH += 216f + 30f + (_cwWorldTreeExpanded ? Math.Max(1, dcCount) * 30f : 0f);
+        }
+
+        if (AthTheme.BeginCard("##ATH_CfgRestock", height: restockH, scrollable: false))
         {
             AthTheme.DrawCardTitle("3. 三级自动补货与跨服比价设置");
             var saddlebag = _config.EnableSaddlebagRestock;
@@ -767,7 +817,7 @@ public sealed class MainWindow : Window
                     }
 
                     ImGui.SetNextItemWidth(340f);
-                    if (ImGui.BeginCombo("停止 / 暂停时已查价记录处理", _config.CrossWorldStopPolicy.GetDisplayName()))
+                    if (ImGui.BeginCombo("停止运行时已查价记录处理", _config.CrossWorldStopPolicy.GetDisplayName()))
                     {
                         foreach (var p in Enum.GetValues<CrossWorldStopHistoryPolicy>())
                         {
@@ -804,7 +854,8 @@ public sealed class MainWindow : Window
                         ImGui.EndCombo();
                     }
 
-                    if (ImGui.TreeNode("选择参与跨服的大区服务器（取消勾选则跳过）"))
+                    _cwWorldTreeExpanded = ImGui.TreeNode("选择参与跨服的大区服务器（取消勾选则跳过）");
+                    if (_cwWorldTreeExpanded)
                     {
                         var dcWorlds = _crossWorldMarket.GetSameDataCenterWorlds();
                         foreach (var w in dcWorlds)
@@ -971,7 +1022,9 @@ public sealed class MainWindow : Window
 
     private void DrawNotificationCard()
     {
-        var notifyH = 165f + (_config.EnableTelegramPush ? 78f : 0f) + (_config.EnableDiscordPush ? 46f : 0f);
+        var tgExtra = _config.EnableTelegramPush ? (76f + (string.IsNullOrEmpty(_telegramTestStatus) ? 0f : 24f)) : 0f;
+        var dcExtra = _config.EnableDiscordPush ? (42f + (string.IsNullOrEmpty(_discordTestStatus) ? 0f : 24f)) : 0f;
+        var notifyH = 152f + tgExtra + dcExtra;
         if (AthTheme.BeginCard("##ATH_CfgNotify", height: notifyH))
         {
             AthTheme.DrawCardTitle("7. 系统提示音与远程告警推送");
@@ -997,37 +1050,38 @@ public sealed class MainWindow : Window
                 SaveConfig();
             }
 
-            ImGui.BeginDisabled(!_config.EnableTelegramPush);
-            var tgToken = _config.TelegramBotToken;
-            ImGui.SetNextItemWidth(320f);
-            if (ImGui.InputText("Telegram Bot Token", ref tgToken, 512, ImGuiInputTextFlags.Password))
+            if (_config.EnableTelegramPush)
             {
-                _config.TelegramBotToken = tgToken.Trim();
-                SaveConfig();
+                var tgToken = _config.TelegramBotToken;
+                ImGui.SetNextItemWidth(320f);
+                if (ImGui.InputText("Telegram Bot Token", ref tgToken, 512, ImGuiInputTextFlags.Password))
+                {
+                    _config.TelegramBotToken = tgToken.Trim();
+                    SaveConfig();
+                }
+
+                var tgChatId = _config.TelegramChatId;
+                ImGui.SetNextItemWidth(220f);
+                if (ImGui.InputText("Telegram Chat ID", ref tgChatId, 128))
+                {
+                    _config.TelegramChatId = tgChatId.Trim();
+                    SaveConfig();
+                }
+
+                ImGui.SameLine();
+                ImGui.BeginDisabled(_telegramTesting);
+                if (ImGui.Button("测试 Telegram"))
+                {
+                    _ = TriggerTelegramTestAsync();
+                }
+
+                ImGui.EndDisabled();
+                if (!string.IsNullOrEmpty(_telegramTestStatus))
+                {
+                    AthTheme.DrawColoredText(AthTheme.Sky, _telegramTestStatus);
+                }
             }
 
-            var tgChatId = _config.TelegramChatId;
-            ImGui.SetNextItemWidth(220f);
-            if (ImGui.InputText("Telegram Chat ID", ref tgChatId, 128))
-            {
-                _config.TelegramChatId = tgChatId.Trim();
-                SaveConfig();
-            }
-
-            ImGui.SameLine();
-            ImGui.BeginDisabled(_telegramTesting);
-            if (ImGui.Button("测试 Telegram"))
-            {
-                _ = TriggerTelegramTestAsync();
-            }
-
-            ImGui.EndDisabled();
-            if (!string.IsNullOrEmpty(_telegramTestStatus))
-            {
-                AthTheme.DrawColoredText(AthTheme.Sky, _telegramTestStatus);
-            }
-
-            ImGui.EndDisabled();
             ImGui.Separator();
 
             var enableDiscord = _config.EnableDiscordPush;
@@ -1037,29 +1091,29 @@ public sealed class MainWindow : Window
                 SaveConfig();
             }
 
-            ImGui.BeginDisabled(!_config.EnableDiscordPush);
-            var webhookUrl = _config.DiscordWebhookUrl;
-            ImGui.SetNextItemWidth(340f);
-            if (ImGui.InputText("Discord Webhook URL", ref webhookUrl, 1024, ImGuiInputTextFlags.Password))
+            if (_config.EnableDiscordPush)
             {
-                _config.DiscordWebhookUrl = webhookUrl.Trim();
-                SaveConfig();
-            }
+                var webhookUrl = _config.DiscordWebhookUrl;
+                ImGui.SetNextItemWidth(340f);
+                if (ImGui.InputText("Discord Webhook URL", ref webhookUrl, 1024, ImGuiInputTextFlags.Password))
+                {
+                    _config.DiscordWebhookUrl = webhookUrl.Trim();
+                    SaveConfig();
+                }
 
-            ImGui.SameLine();
-            ImGui.BeginDisabled(_discordTesting);
-            if (ImGui.Button("测试 Discord"))
-            {
-                _ = TriggerDiscordTestAsync();
-            }
+                ImGui.SameLine();
+                ImGui.BeginDisabled(_discordTesting);
+                if (ImGui.Button("测试 Discord"))
+                {
+                    _ = TriggerDiscordTestAsync();
+                }
 
-            ImGui.EndDisabled();
-            if (!string.IsNullOrEmpty(_discordTestStatus))
-            {
-                AthTheme.DrawColoredText(AthTheme.Sky, _discordTestStatus);
+                ImGui.EndDisabled();
+                if (!string.IsNullOrEmpty(_discordTestStatus))
+                {
+                    AthTheme.DrawColoredText(AthTheme.Sky, _discordTestStatus);
+                }
             }
-
-            ImGui.EndDisabled();
         }
 
         AthTheme.EndCard();
@@ -1250,6 +1304,12 @@ public sealed class MainWindow : Window
         FallbackDestination.Aetheryte => "指定以太之光大水晶",
         _ => dest.ToString(),
     };
+
+    private static string BuildVersionTag()
+    {
+        var ver = typeof(Plugin).Assembly.GetName().Version;
+        return ver != null ? $"v{ver.Major}.{ver.Minor}.{ver.Build}" : "v0.0.0";
+    }
 
     private static string FormatTimeSpan(TimeSpan span) =>
         span.TotalHours >= 1.0

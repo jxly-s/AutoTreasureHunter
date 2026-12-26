@@ -167,7 +167,13 @@ internal static class QgTheme
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, RoseBg);
         ImGui.PushStyleColor(ImGuiCol.ButtonActive, RoseHover);
         ImGui.PushStyleColor(ImGuiCol.Border, BorderSubtle);
-        var closed = ImGui.Button("×##QG_CloseBtn", new Vector2(28f, 28f));
+        var closed = ImGui.Button("##QG_CloseBtn", new Vector2(28f, 28f));
+        var btnMin = ImGui.GetItemRectMin();
+        var btnMax = ImGui.GetItemRectMax();
+        var btnCenter = (btnMin + btnMax) * 0.5f;
+        var xCol = ImGui.ColorConvertFloat4ToU32(ImGui.IsItemHovered() ? TextPrimary : TextMuted);
+        draw.AddLine(new Vector2(btnCenter.X - 4.5f, btnCenter.Y - 4.5f), new Vector2(btnCenter.X + 4.5f, btnCenter.Y + 4.5f), xCol, 1.6f);
+        draw.AddLine(new Vector2(btnCenter.X + 4.5f, btnCenter.Y - 4.5f), new Vector2(btnCenter.X - 4.5f, btnCenter.Y + 4.5f), xCol, 1.6f);
         ImGui.PopStyleColor(4);
         if (closed)
         {
@@ -239,30 +245,40 @@ internal static class QgTheme
         return nextIndex;
     }
 
-    public static void DrawPillBadge(string text, Vector4 textColor, Vector4 bgColor)
+    public static void DrawPillBadge(string text, Vector4 textColor, Vector4 bgColor, bool withDot = false)
     {
         var draw = ImGui.GetWindowDrawList();
         var textSize = ImGui.CalcTextSize(text);
         var padX = 7f;
         var padY = 2f;
+        var dotExtra = withDot ? 11f : 0f;
         var pos = ImGui.GetCursorScreenPos();
-        var rectMax = new Vector2(pos.X + textSize.X + padX * 2f, pos.Y + textSize.Y + padY * 2f);
+        var totalW = textSize.X + padX * 2f + dotExtra;
+        var totalH = textSize.Y + padY * 2f;
+        var rectMax = new Vector2(pos.X + totalW, pos.Y + totalH);
         var borderCol = new Vector4(textColor.X, textColor.Y, textColor.Z, 0.40f);
 
         draw.AddRectFilled(pos, rectMax, ImGui.ColorConvertFloat4ToU32(bgColor), 99f);
         draw.AddRect(pos, rectMax, ImGui.ColorConvertFloat4ToU32(borderCol), 99f, ImDrawFlags.None, 1f);
-        draw.AddText(new Vector2(pos.X + padX, pos.Y + padY), ImGui.ColorConvertFloat4ToU32(textColor), text);
-        ImGui.Dummy(new Vector2(textSize.X + padX * 2f, textSize.Y + padY * 2f));
+        if (withDot)
+        {
+            var dotCenter = new Vector2(pos.X + padX + 3.2f, pos.Y + totalH * 0.5f);
+            draw.AddCircleFilled(dotCenter, 3.2f, ImGui.ColorConvertFloat4ToU32(textColor));
+        }
+
+        draw.AddText(new Vector2(pos.X + padX + dotExtra, pos.Y + padY), ImGui.ColorConvertFloat4ToU32(textColor), text);
+        ImGui.Dummy(new Vector2(totalW, totalH));
     }
 
-    public static bool BeginCard(string id, float height = 0f, bool autoResize = false)
+    public static bool BeginCard(string id, float height = 0f, bool autoResize = false, bool scrollable = false)
     {
         ImGui.PushStyleColor(ImGuiCol.ChildBg, BgCard);
         ImGui.PushStyleColor(ImGuiCol.Border, BorderCard);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(12f, 10f));
         ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 10f);
         var effectiveHeight = height > 0f ? height : (autoResize ? 0f : 0f);
-        return ImGui.BeginChild(id, new Vector2(0, effectiveHeight), true, ImGuiWindowFlags.NoScrollbar);
+        var flags = scrollable ? ImGuiWindowFlags.None : ImGuiWindowFlags.NoScrollbar;
+        return ImGui.BeginChild(id, new Vector2(0, effectiveHeight), true, flags);
     }
 
     public static void EndCard()

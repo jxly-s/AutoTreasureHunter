@@ -202,6 +202,7 @@ public sealed class HuntStateMachine : IDisposable
     private DateTime _cwUniversalisStartedUtc = DateTime.MinValue;
     private bool _cwMidPurchaseContinuation;
     private int _cwLastObservedBuyPrice;
+    private bool _marketFromMailFallback;
 
     public HuntStateMachine(
         Configuration config,
@@ -1329,6 +1330,7 @@ public sealed class HuntStateMachine : IDisposable
         _marketDiagLogged = false;
         _cwMidPurchaseContinuation = false;
         _cwLastObservedBuyPrice = 0;
+        _marketFromMailFallback = fromMailFallback;
         _marketPackStage = DetermineNextMarketPackStage(tierInfo.ItemId);
         ResetMarketSearchTracking();
 
@@ -1351,6 +1353,12 @@ public sealed class HuntStateMachine : IDisposable
                 {
                     _stats.AddLog($"当前服 [{curWorldName}] 非最优或已超上限，直飞 [{nextName}]（{reason}）。");
                     StartCrossWorldTravelTo(nextId, nextName, preserveStage: false);
+                    return;
+                }
+
+                if (_crossWorldMarket.IsWorldSkipped(curWorldId, out _))
+                {
+                    HandleAllWorldsOverpriced(tierInfo);
                     return;
                 }
             }
@@ -1464,6 +1472,22 @@ public sealed class HuntStateMachine : IDisposable
                 StartCrossWorldTravelTo(nextId, nextName, preserveStage: false);
                 return;
             }
+
+            if (_crossWorldMarket.IsWorldSkipped(curWorldId, out _))
+            {
+                HandleAllWorldsOverpriced(tierInfo);
+                return;
+            }
+        }
+
+        var canReuseMailArrival = _marketFromMailFallback &&
+                                  _mailRestockArrivedAtDestination &&
+                                  _config.MarketRestockDestination == _config.MailRestockDestination;
+        if (canReuseMailArrival)
+        {
+            _stats.AddLog($"市场板目的地 [{_config.MarketRestockDestination.GetDisplayName()}] 与本轮刚到达的邮箱目的地一致，免重复传送，直接寻找市场布告板购买 [{tierInfo.DisplayName}]。");
+            TransitionTo(HuntState.RestockMarketNavToBoard);
+            return;
         }
 
         var targetTerritoryId = _mapResolver.GetRestockDestinationTerritoryId(_config.MarketRestockDestination);
