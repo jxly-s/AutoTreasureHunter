@@ -2,7 +2,7 @@
   "Author": "QuickGoto",
   "Name": "QuickGoto",
   "InternalName": "QuickGoto",
-  "AssemblyVersion": "0.1.0.0",
+  "AssemblyVersion": "0.2.0.0",
   "Description": "《最终幻想14》快捷传送与自动寻路导航插件：支持一键收藏选中 NPC/物体、当前站立位置、地图插旗点或手动搜索地图输入坐标；支持分组管理、悬浮快捷小栏、跨图自动选最近以太之光传送（Lifestream）、飞行寻路（vnavmesh）与可选到达自动交互。",
   "ApplicableVersion": "any",
   "RepoUrl": "https://github.com/jxly-s/AutoTreasureHunter",
