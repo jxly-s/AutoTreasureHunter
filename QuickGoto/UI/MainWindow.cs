@@ -28,6 +28,9 @@ public sealed class MainWindow : Window
     private string _feedbackMessage = string.Empty;
     private Vector4 _feedbackColor = QgTheme.Emerald;
     private DateTime _feedbackUntilUtc = DateTime.MinValue;
+    private bool _cachedVnavOk;
+    private bool _cachedLifeOk;
+    private DateTime _lastDepCheckUtc = DateTime.MinValue;
 
     // Manual add form
     private string _manualZoneSearch = string.Empty;
@@ -127,12 +130,25 @@ public sealed class MainWindow : Window
         DrawEditModal();
     }
 
+    public void ShowExternalFeedback(string message, bool isError = false)
+    {
+        SetFeedback(message, isError);
+    }
+
     private void DrawStatusStripCard()
     {
         if (QgTheme.BeginCard("##QG_StatusCard", height: 72f))
         {
-            var vnavOk = _vnavmesh.IsAvailable();
-            var lifeOk = _lifestream.IsAvailable();
+            var now = DateTime.UtcNow;
+            if ((now - _lastDepCheckUtc).TotalSeconds >= 1.0)
+            {
+                _cachedVnavOk = _vnavmesh.IsAvailable();
+                _cachedLifeOk = _lifestream.IsAvailable();
+                _lastDepCheckUtc = now;
+            }
+
+            var vnavOk = _cachedVnavOk;
+            var lifeOk = _cachedLifeOk;
 
             QgTheme.DrawPillBadge(
                 vnavOk ? "vnavmesh" : "vnavmesh 缺失",
@@ -538,7 +554,13 @@ public sealed class MainWindow : Window
                             {
                                 ImGui.BeginTooltip();
                                 ImGui.TextUnformatted(entry.Name);
-                                QgTheme.DrawColoredText(QgTheme.TextMuted, $"{entry.ZoneName} ({entry.MapX:F1}, {entry.MapY:F1})");
+                                QgTheme.DrawColoredText(QgTheme.TextMuted, $"{entry.ZoneName} ({entry.MapX:F1}, {entry.MapY:F1})  ·  分组：{entry.Group}");
+                                if (!string.IsNullOrWhiteSpace(entry.TargetObjectName) &&
+                                    !string.Equals(entry.TargetObjectName, entry.Name, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    QgTheme.DrawColoredText(QgTheme.Amber, $"目标物体：{entry.TargetObjectName}");
+                                }
+
                                 if (!string.IsNullOrWhiteSpace(entry.Notes))
                                 {
                                     ImGui.TextUnformatted(entry.Notes);
@@ -865,19 +887,47 @@ public sealed class MainWindow : Window
                     }
                     else
                     {
+                        var added = 0;
+                        var skipped = 0;
                         foreach (var item in imported)
                         {
+                            if (item == null || item.TerritoryTypeId == 0)
+                            {
+                                skipped++;
+                                continue;
+                            }
+
                             item.Id = Guid.NewGuid().ToString("N");
-                            if (!string.IsNullOrWhiteSpace(item.Group) && !_config.Groups.Contains(item.Group))
+                            item.Group = string.IsNullOrWhiteSpace(item.Group) ? _config.Groups[0] : item.Group.Trim();
+                            if (!_config.Groups.Contains(item.Group))
                             {
                                 _config.Groups.Add(item.Group);
                             }
 
+                            item.ZoneName = string.IsNullOrWhiteSpace(item.ZoneName)
+                                ? _resolver.GetZoneName(item.TerritoryTypeId)
+                                : item.ZoneName.Trim();
+                            item.Name = string.IsNullOrWhiteSpace(item.Name)
+                                ? $"{item.ZoneName} ({item.MapX:F1}, {item.MapY:F1})"
+                                : item.Name.Trim();
+                            item.TargetObjectName = item.TargetObjectName?.Trim() ?? string.Empty;
+                            item.Notes = item.Notes?.Trim() ?? string.Empty;
+
                             _config.Entries.Add(item);
+                            added++;
                         }
 
-                        _config.Save();
-                        SetFeedback($"已导入 {imported.Count} 条快捷地点。");
+                        if (added > 0)
+                        {
+                            _config.Save();
+                            SetFeedback(skipped > 0
+                                ? $"已导入 {added} 条快捷地点（忽略 {skipped} 条无效数据）。"
+                                : $"已导入 {added} 条快捷地点。");
+                        }
+                        else
+                        {
+                            SetFeedback($"剪贴板中未找到有效快捷地点（忽略 {skipped} 条无效数据）。", isError: true);
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -998,6 +1048,32 @@ public sealed class MainWindow : Window
         if (ImGui.InputText("目标物体名（可选）", ref objName, 64))
         {
             _editingEntry.TargetObjectName = objName;
+        }
+
+        var editX = _editingEntry.MapX;
+        var editY = _editingEntry.MapY;
+        var coordsChanged = false;
+        ImGui.SetNextItemWidth(110);
+        if (ImGui.InputFloat("X##EditX", ref editX, 0f, 0f, "%.1f"))
+        {
+            _editingEntry.MapX = Math.Clamp(editX, 1.0f, 42.0f);
+            coordsChanged = true;
+        }
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(110);
+        if (ImGui.InputFloat("Y##EditY", ref editY, 0f, 0f, "%.1f"))
+        {
+            _editingEntry.MapY = Math.Clamp(editY, 1.0f, 42.0f);
+            coordsChanged = true;
+        }
+
+        if (coordsChanged)
+        {
+            var (wx, wz) = _resolver.MapToWorldCoords(_editingEntry.TerritoryTypeId, _editingEntry.MapX, _editingEntry.MapY);
+            _editingEntry.WorldX = wx;
+            _editingEntry.WorldZ = wz;
+            _editingEntry.HasExactWorldY = false;
         }
 
         var notes = _editingEntry.Notes;

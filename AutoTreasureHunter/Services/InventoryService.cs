@@ -9,6 +9,13 @@ using FFXIVClientStructs.FFXIV.Client.UI;
 
 namespace AutoTreasureHunter.Services;
 
+public enum SelfRepairResult
+{
+    InProgress,
+    Unavailable,
+    Failed,
+}
+
 public sealed unsafe class InventoryService
 {
     public static readonly InventoryType[] MainBagContainers =
@@ -216,13 +223,15 @@ public sealed unsafe class InventoryService
         return GetLowestEquippedDurabilityPercent() <= minDurabilityPercent;
     }
 
-    public bool TriggerSelfRepair()
+    public bool TriggerSelfRepair() => TriggerSelfRepairDetailed() == SelfRepairResult.InProgress;
+
+    public SelfRepairResult TriggerSelfRepairDetailed()
     {
         try
         {
             if (_condition[ConditionFlag.InCombat])
             {
-                return false;
+                return SelfRepairResult.Failed;
             }
 
             if (GenericHelpers.TryGetAddonByName<AddonSelectYesno>("SelectYesno", out var yesnoAddon) &&
@@ -230,7 +239,7 @@ public sealed unsafe class InventoryService
                 GenericHelpers.IsAddonReady(&yesnoAddon->AtkUnitBase))
             {
                 Callback.Fire(&yesnoAddon->AtkUnitBase, true, 0);
-                return true;
+                return SelfRepairResult.InProgress;
             }
 
             if (GenericHelpers.TryGetAddonByName<AddonRepair>("Repair", out var repairAddon) &&
@@ -240,25 +249,27 @@ public sealed unsafe class InventoryService
                 if (repairAddon->RepairAllButton != null && !repairAddon->RepairAllButton->IsEnabled)
                 {
                     repairAddon->AtkUnitBase.Close(true);
-                    return false;
+                    return SelfRepairResult.Unavailable;
                 }
 
                 Callback.Fire(&repairAddon->AtkUnitBase, true, 0);
-                return true;
+                return SelfRepairResult.InProgress;
             }
 
             var actionManager = ActionManager.Instance();
             if (actionManager == null)
             {
-                return false;
+                return SelfRepairResult.Failed;
             }
 
-            return actionManager->UseAction(ActionType.GeneralAction, TreasureMapData.RepairGeneralActionId);
+            return actionManager->UseAction(ActionType.GeneralAction, TreasureMapData.RepairGeneralActionId)
+                ? SelfRepairResult.InProgress
+                : SelfRepairResult.Failed;
         }
         catch (Exception ex)
         {
             _log.Error(ex, "TriggerSelfRepair failed.");
-            return false;
+            return SelfRepairResult.Failed;
         }
     }
 

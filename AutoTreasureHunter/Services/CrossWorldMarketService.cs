@@ -64,6 +64,7 @@ public sealed class CrossWorldMarketService : IDisposable
     private uint _cachedDcId;
     private string _cachedDcName = string.Empty;
     private uint _lastUniversalisItemId;
+    private uint _ledgerItemId;
     private DateTime _lastUniversalisSuccessUtc = DateTime.MinValue;
 
     private CancellationTokenSource? _queryCts;
@@ -95,6 +96,38 @@ public sealed class CrossWorldMarketService : IDisposable
     public bool IsQueryInProgress => _activeQueryTask is { IsCompleted: false };
 
     public string LastQuerySummary => _lastQuerySummary;
+
+    public uint LedgerItemId
+    {
+        get
+        {
+            lock (_ledgerLock)
+            {
+                return _ledgerItemId;
+            }
+        }
+    }
+
+    public void EnsureItemScope(uint itemId)
+    {
+        if (itemId == 0)
+        {
+            return;
+        }
+
+        lock (_ledgerLock)
+        {
+            if (_ledgerItemId != 0 && _ledgerItemId != itemId)
+            {
+                _ledger.Clear();
+                _lastUniversalisSuccessUtc = DateTime.MinValue;
+                _lastUniversalisItemId = 0;
+                _lastQuerySummary = string.Empty;
+            }
+
+            _ledgerItemId = itemId;
+        }
+    }
 
     public void Dispose()
     {
@@ -246,6 +279,8 @@ public sealed class CrossWorldMarketService : IDisposable
         {
             return;
         }
+
+        EnsureItemScope(itemId);
 
         var dcWorlds = GetSameDataCenterWorlds();
         var dcName = !string.IsNullOrWhiteSpace(_cachedDcName)
@@ -635,8 +670,10 @@ public sealed class CrossWorldMarketService : IDisposable
         lock (_ledgerLock)
         {
             _ledger.Clear();
+            _ledgerItemId = 0;
             _lastUniversalisSuccessUtc = DateTime.MinValue;
             _lastUniversalisItemId = 0;
+            _lastQuerySummary = string.Empty;
         }
     }
 

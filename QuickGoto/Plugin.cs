@@ -77,11 +77,11 @@ public sealed class Plugin : IDalamudPlugin
 
         CommandManager.AddHandler(CommandPrimary, new CommandInfo(OnMainCommand)
         {
-            HelpMessage = "打开 QuickGoto 快捷传送导航主界面（/qg 同效；/qgbar 切换悬浮快捷栏）",
+            HelpMessage = "打开 QuickGoto 主界面（/qg <地点名> 直达；/qg stop 停止；/qgbar 悬浮栏）",
         });
         CommandManager.AddHandler(CommandShort, new CommandInfo(OnMainCommand)
         {
-            HelpMessage = "打开 QuickGoto 主界面（/qg stop 可停止当前导航）",
+            HelpMessage = "打开 QuickGoto 主界面（/qg <地点名> 直达；/qg stop 停止；/qgbar 悬浮栏）",
         });
         CommandManager.AddHandler(CommandBar, new CommandInfo(OnBarCommand)
         {
@@ -98,28 +98,79 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
-        Framework.Update -= OnFrameworkUpdate;
-        PluginInterface.UiBuilder.Draw -= DrawUi;
-        PluginInterface.UiBuilder.OpenMainUi -= OpenMainUi;
-        PluginInterface.UiBuilder.OpenConfigUi -= OpenMainUi;
+        try
+        {
+            Framework.Update -= OnFrameworkUpdate;
+            PluginInterface.UiBuilder.Draw -= DrawUi;
+            PluginInterface.UiBuilder.OpenMainUi -= OpenMainUi;
+            PluginInterface.UiBuilder.OpenConfigUi -= OpenMainUi;
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to unhook UI/Framework events during Dispose.");
+        }
 
-        CommandManager.RemoveHandler(CommandPrimary);
-        CommandManager.RemoveHandler(CommandShort);
-        CommandManager.RemoveHandler(CommandBar);
+        try
+        {
+            CommandManager.RemoveHandler(CommandPrimary);
+            CommandManager.RemoveHandler(CommandShort);
+            CommandManager.RemoveHandler(CommandBar);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to remove command handlers during Dispose.");
+        }
 
-        Engine.Stop("插件卸载");
-        WindowSystem.RemoveAllWindows();
-        ECommonsMain.Dispose();
+        try
+        {
+            Engine.Stop("插件卸载");
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to stop NavigationEngine during Dispose.");
+        }
+
+        try
+        {
+            WindowSystem.RemoveAllWindows();
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to clear WindowSystem during Dispose.");
+        }
+
+        try
+        {
+            ECommonsMain.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to dispose ECommonsMain.");
+        }
     }
 
     private void OnFrameworkUpdate(IFramework framework)
     {
-        Engine.Update();
+        try
+        {
+            Engine.Update();
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Unhandled exception in QuickGoto OnFrameworkUpdate.");
+        }
     }
 
     private void DrawUi()
     {
-        WindowSystem.Draw();
+        try
+        {
+            WindowSystem.Draw();
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Unhandled exception while drawing QuickGoto WindowSystem.");
+        }
     }
 
     private void OpenMainUi()
@@ -129,25 +180,72 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnMainCommand(string command, string args)
     {
-        var trimmed = args.Trim();
-        if (trimmed.Equals("stop", StringComparison.OrdinalIgnoreCase))
+        try
         {
-            Engine.Stop("已通过命令停止导航");
-            return;
-        }
+            var trimmed = args?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                MainWindow.Toggle();
+                return;
+            }
 
-        if (trimmed.Equals("bar", StringComparison.OrdinalIgnoreCase))
+            if (trimmed.Equals("stop", StringComparison.OrdinalIgnoreCase))
+            {
+                Engine.Stop("已通过命令停止导航");
+                return;
+            }
+
+            if (trimmed.Equals("bar", StringComparison.OrdinalIgnoreCase))
+            {
+                ToggleQuickBar();
+                return;
+            }
+
+            var query = trimmed.StartsWith("goto ", StringComparison.OrdinalIgnoreCase)
+                ? trimmed[5..].Trim()
+                : trimmed;
+
+            if (string.IsNullOrEmpty(query))
+            {
+                MainWindow.Toggle();
+                return;
+            }
+
+            var match = FindWaypointByQuery(query);
+            if (match != null)
+            {
+                Engine.StartNavigation(match);
+                return;
+            }
+
+            Log.Warning($"[QuickGoto] 未找到匹配地点：{query}");
+            MainWindow.IsOpen = true;
+            MainWindow.ShowExternalFeedback($"未找到匹配地点：{query}", isError: true);
+        }
+        catch (Exception ex)
         {
-            ToggleQuickBar();
-            return;
+            Log.Error(ex, $"Error executing command '{command} {args}'.");
         }
+    }
 
-        MainWindow.Toggle();
+    private WaypointEntry? FindWaypointByQuery(string query)
+    {
+        var entries = Configuration.Entries;
+        return entries.FirstOrDefault(e => string.Equals(e.Name, query, StringComparison.OrdinalIgnoreCase))
+               ?? entries.FirstOrDefault(e => e.Name.StartsWith(query, StringComparison.OrdinalIgnoreCase))
+               ?? entries.FirstOrDefault(e => e.Name.Contains(query, StringComparison.OrdinalIgnoreCase));
     }
 
     private void OnBarCommand(string command, string args)
     {
-        ToggleQuickBar();
+        try
+        {
+            ToggleQuickBar();
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, $"Error executing command '{command} {args}'.");
+        }
     }
 
     private void ToggleQuickBar()

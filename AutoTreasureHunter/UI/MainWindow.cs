@@ -500,9 +500,12 @@ public sealed class MainWindow : Window
             }
 
             var (curId, _, homeId, homeName, dcName) = _crossWorldMarket.GetPlayerWorldInfo();
+            var boundTierInfo = TreasureMapData.GetInfo(_config.SelectedMapTier);
+            var limitText = _config.MaxMarketUnitPrice > 0 ? $"{_config.MaxMarketUnitPrice:N0} 金币" : "不限";
+            AthTheme.DrawColoredText(AthTheme.TextDim, $"当前宝图：{boundTierInfo.DisplayName}  ·  单张限价：{limitText}（不含税标价）");
             if (!string.IsNullOrEmpty(homeName))
             {
-                AthTheme.DrawColoredText(AthTheme.TextDim, $"当前大区：{dcName}  ·  本服：{homeName}  ·  价格口径：不含税标价 (UnitPrice)");
+                AthTheme.DrawColoredText(AthTheme.TextDim, $"当前大区：{dcName}  ·  本服：{homeName}");
             }
 
             ImGui.Spacing();
@@ -622,8 +625,12 @@ public sealed class MainWindow : Window
                     var info = TreasureMapData.GetInfo(tier);
                     if (ImGui.Selectable(FormatMapTierOptionLabel(info), _config.SelectedMapTier == tier))
                     {
-                        _config.SelectedMapTier = tier;
-                        SaveConfig();
+                        if (_config.SelectedMapTier != tier)
+                        {
+                            _config.SelectedMapTier = tier;
+                            _crossWorldMarket.ClearLedger();
+                            SaveConfig();
+                        }
                     }
                 }
 
@@ -962,16 +969,13 @@ public sealed class MainWindow : Window
                 SaveConfig();
             }
 
-            ImGui.BeginDisabled(!_config.EnableSelfRepair);
             var minDurability = _config.MinDurabilityPercent;
             ImGui.SetNextItemWidth(240f);
-            if (ImGui.SliderInt("触发自我修理耐久阈值 (%)", ref minDurability, 5, 90))
+            if (ImGui.SliderInt("装备低耐久预警 / 自修阈值 (%)", ref minDurability, 5, 90))
             {
                 _config.MinDurabilityPercent = Math.Clamp(minDurability, 1, 99);
                 SaveConfig();
             }
-
-            ImGui.EndDisabled();
 
             ImGui.SetNextItemWidth(280f);
             if (ImGui.BeginCombo("阵亡/翻车安全回城目的地", GetFallbackDestinationLabel(_config.FallbackDestination)))

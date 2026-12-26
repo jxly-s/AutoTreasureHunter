@@ -32,7 +32,9 @@ public sealed class NotificationService : IDisposable
         {
             Timeout = HttpTimeout,
         };
-        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("AutoTreasureHunter", "0.1.0"));
+        var asmVer = typeof(Plugin).Assembly.GetName().Version;
+        var verStr = asmVer != null ? $"{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "0.1.0";
+        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("AutoTreasureHunter", verStr));
     }
 
     public async Task SendAlertAsync(string title, string message, bool beep = true)

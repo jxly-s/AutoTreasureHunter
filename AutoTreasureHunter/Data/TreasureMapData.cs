@@ -116,6 +116,18 @@ public static class CrossWorldPolicyExtensions
     };
 }
 
+public static class FallbackDestinationExtensions
+{
+    public static string GetDisplayName(this FallbackDestination destination) => destination switch
+    {
+        FallbackDestination.PersonalHouse => "个人房屋",
+        FallbackDestination.FreeCompanyHouse => "部队房屋",
+        FallbackDestination.Apartment => "公寓",
+        FallbackDestination.Aetheryte => "指定以太之光大水晶",
+        _ => "指定以太之光大水晶",
+    };
+}
+
 public static class EmptyMapRestockModeExtensions
 {
     public static string GetDisplayName(this EmptyMapRestockMode mode) => mode switch

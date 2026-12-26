@@ -378,7 +378,6 @@ public sealed class HuntStateMachine : IDisposable
             SafeHaltAllActions(abortLifestream: true);
             _currentState = HuntState.Paused;
             _watchdog.Reset();
-            _crossWorldMarket.OnSessionStopped();
             _stats.StopSession();
             _stats.AddLog($"流程已暂停：{normalizedReason}");
         }
@@ -974,7 +973,7 @@ public sealed class HuntStateMachine : IDisposable
                 return;
             }
 
-            _stats.AddLog($"正在执行翻车回城：{_config.FallbackDestination}");
+            _stats.AddLog($"正在执行翻车回城：{_config.FallbackDestination.GetDisplayName()}");
             _lifestream.GoToDestination(_config.FallbackDestination, _config.FallbackAetheryteId);
             _returnHomeDispatched = true;
             _returnHomeDispatchedUtc = DateTime.UtcNow;
@@ -1036,7 +1035,8 @@ public sealed class HuntStateMachine : IDisposable
         HuntState.DungeonMoveCorridor => WatchdogService.PathfindingTimeoutSeconds,
 
         HuntState.DungeonScanRoom or
-        HuntState.DungeonLeaveDuty => 45.0,
+        HuntState.DungeonLeaveDuty or
+        HuntState.DungeonLootAllChests => 45.0,
 
         HuntState.FieldLandAndDismount or
         HuntState.FieldCheckChocobo or
@@ -1046,7 +1046,6 @@ public sealed class HuntStateMachine : IDisposable
         HuntState.FieldWaitPortalScan or
         HuntState.FieldEnterPortal or
         HuntState.DungeonInteractObjective or
-        HuntState.DungeonLootAllChests or
         HuntState.DungeonSelectDoor => WatchdogService.InteractionTimeoutSeconds,
 
         HuntState.RestockMarketCrossWorldTravel or
@@ -1054,12 +1053,13 @@ public sealed class HuntStateMachine : IDisposable
 
         HuntState.RestockMarketUniversalisQuery => 25.0,
 
+        HuntState.RestockMarketBuyFullLoad => 120.0,
+
         HuntState.RestockMailTeleport or
         HuntState.RestockMailInteractMoogle or
         HuntState.RestockMailPackFullLoad or
         HuntState.RestockMarketTeleport or
-        HuntState.RestockMarketInteractBoard or
-        HuntState.RestockMarketBuyFullLoad => WatchdogService.MailTimeoutSeconds,
+        HuntState.RestockMarketInteractBoard => WatchdogService.MailTimeoutSeconds,
 
         HuntState.FieldCombat or
         HuntState.DungeonCombat or
@@ -1075,6 +1075,12 @@ public sealed class HuntStateMachine : IDisposable
 
     private void PerformWatchdogRescue()
     {
+        if (_currentState is HuntState.RestockMarketCrossWorldTravel or HuntState.CrossWorldReturnHome)
+        {
+            _stats.AddLog("跨服排队/回服阶段看门狗触发检查，跳过跳跃位移避免打断 Lifestream。");
+            return;
+        }
+
         if (IsTransitioningOrOccupiedInEvent() ||
             _interaction.IsTreasureHighLowOpen() ||
             (_mapResolver.IsInTreasureDungeon(_clientState.TerritoryType) &&
@@ -1192,16 +1198,21 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         var lowestDurability = _inventory.GetLowestEquippedDurabilityPercent();
-        if (_config.EnableSelfRepair && lowestDurability <= _config.MinDurabilityPercent)
+        if (lowestDurability <= _config.MinDurabilityPercent)
         {
-            if (_inventory.HasDarkMatter())
+            if (_config.EnableSelfRepair && _inventory.HasDarkMatter())
             {
                 _stats.AddLog($"检测到装备最低耐久 ({lowestDurability}%) <= {_config.MinDurabilityPercent}%，执行原地自我修理。");
                 TransitionTo(HuntState.PreCheckSelfRepair);
                 return;
             }
 
-            _stats.AddLog($"装备最低耐久为 {lowestDurability}%，但主背包内未携带暗物质，跳过自我修理。");
+            PauseAndAlert(
+                "装备耐久度过低",
+                !_config.EnableSelfRepair
+                    ? $"检测到装备最低耐久 ({lowestDurability}%) <= 阈值 ({_config.MinDurabilityPercent}%)，未开启原地自我修理，请修理装备后点击【继续】。"
+                    : $"检测到装备最低耐久 ({lowestDurability}%) <= 阈值 ({_config.MinDurabilityPercent}%)，主背包未携带暗物质无法自修，请修理装备后点击【继续】。");
+            return;
         }
 
         TransitionTo(HuntState.RestockCheck);
@@ -1234,14 +1245,21 @@ public sealed class HuntStateMachine : IDisposable
 
         if (!_inventory.HasDarkMatter())
         {
-            _stats.AddLog("暗物质已耗尽，结束自我修理继续流程。");
-            TransitionTo(HuntState.RestockCheck);
+            PauseAndAlert(
+                "暗物质不足，无法完成修理",
+                $"暗物质已耗尽且装备最低耐久仍为 {lowestDurability}%（<= {_config.MinDurabilityPercent}%），请修理装备后点击【继续】。");
             return;
         }
 
         if (CanAttemptAction(0.9))
         {
-            _inventory.TriggerSelfRepair();
+            var repairRes = _inventory.TriggerSelfRepairDetailed();
+            if (repairRes == SelfRepairResult.Unavailable)
+            {
+                PauseAndAlert(
+                    "无法原地自我修理",
+                    $"当前装备最低耐久 {lowestDurability}%，修理界面“全部修理”不可用（可能生产职业等级不足或暗物质等级不匹配），请手动修理装备后点击【继续】。");
+            }
         }
     }
 
@@ -1324,6 +1342,7 @@ public sealed class HuntStateMachine : IDisposable
 
     private void BeginMarketBoardRestock(MapTierInfo tierInfo, bool fromMailFallback = false)
     {
+        _crossWorldMarket.EnsureItemScope(tierInfo.ItemId);
         _marketTeleportIssued = false;
         _marketTeleportIssuedUtc = DateTime.MinValue;
         _marketTeleportOriginTerritoryId = _clientState.TerritoryType;

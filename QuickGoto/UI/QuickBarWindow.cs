@@ -178,7 +178,13 @@ public sealed class QuickBarWindow : Window
                 {
                     ImGui.BeginTooltip();
                     ImGui.TextUnformatted(entry.Name);
-                    QgTheme.DrawColoredText(QgTheme.TextMuted, $"{entry.ZoneName} ({entry.MapX:F1}, {entry.MapY:F1})");
+                    QgTheme.DrawColoredText(QgTheme.TextMuted, $"{entry.ZoneName} ({entry.MapX:F1}, {entry.MapY:F1})  ·  分组：{entry.Group}");
+                    if (!string.IsNullOrWhiteSpace(entry.TargetObjectName) &&
+                        !string.Equals(entry.TargetObjectName, entry.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        QgTheme.DrawColoredText(QgTheme.Amber, $"目标物体：{entry.TargetObjectName}");
+                    }
+
                     if (entry.AutoInteract)
                     {
                         QgTheme.DrawPillBadge("到达后自动交互", QgTheme.Emerald, new Vector4(0.20f, 0.83f, 0.60f, 0.14f), withDot: true);
