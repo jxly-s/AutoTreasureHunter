@@ -18,6 +18,7 @@ public sealed class LifestreamIpc
     private readonly ICallGateSubscriber<string, object> _executeCommand;
     private readonly ICallGateSubscriber<bool> _isBusy;
     private readonly ICallGateSubscriber<uint, byte, bool> _teleport;
+    private readonly ICallGateSubscriber<string, bool> _changeWorld;
     private readonly ICallGateSubscriber<object> _abort;
 
     public LifestreamIpc()
@@ -38,6 +39,7 @@ public sealed class LifestreamIpc
         _executeCommand = _pluginInterface.GetIpcSubscriber<string, object>("Lifestream.ExecuteCommand");
         _isBusy = _pluginInterface.GetIpcSubscriber<bool>("Lifestream.IsBusy");
         _teleport = _pluginInterface.GetIpcSubscriber<uint, byte, bool>("Lifestream.Teleport");
+        _changeWorld = _pluginInterface.GetIpcSubscriber<string, bool>("Lifestream.ChangeWorld");
         _abort = _pluginInterface.GetIpcSubscriber<object>("Lifestream.Abort");
     }
 
@@ -152,6 +154,32 @@ public sealed class LifestreamIpc
             _ => TeleportToAetheryte(
                 aetheryteId != 0 ? aetheryteId : TreasureMapData.LimsaLominsaAetheryteId),
         };
+    }
+
+    public bool ChangeWorld(string worldName)
+    {
+        if (string.IsNullOrWhiteSpace(worldName))
+        {
+            return false;
+        }
+
+        var trimmed = worldName.Trim();
+        if (IsPluginLoaded())
+        {
+            try
+            {
+                if (_changeWorld.InvokeFunc(trimmed))
+                {
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Warning(ex, $"Lifestream.ChangeWorld IPC failed for '{trimmed}'; falling back to ExecuteCommand('/li {trimmed}').");
+            }
+        }
+
+        return ExecuteCommand(trimmed);
     }
 
     public bool IsBusy()

@@ -8,6 +8,7 @@ using Dalamud.Interface.Windowing;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using ECommons;
+using ECommons.DalamudServices;
 
 namespace AutoTreasureHunter;
 
@@ -39,6 +40,7 @@ public sealed class Plugin : IDalamudPlugin
     public GearsetService Gearset { get; }
     public GameInteractionService Interaction { get; }
     public NotificationService Notification { get; }
+    public CrossWorldMarketService CrossWorldMarket { get; }
     public StatsService Stats { get; }
     public WatchdogService Watchdog { get; }
     public HuntStateMachine StateMachine { get; }
@@ -88,6 +90,7 @@ public sealed class Plugin : IDalamudPlugin
         Gearset = new GearsetService(condition, log);
         Interaction = new GameInteractionService(objectTable, targetManager, condition, log);
         Notification = new NotificationService(Configuration, log);
+        CrossWorldMarket = new CrossWorldMarketService(Configuration, objectTable, dataManager, log);
         Stats = new StatsService(log);
         Watchdog = new WatchdogService(log);
 
@@ -109,7 +112,9 @@ public sealed class Plugin : IDalamudPlugin
             Interaction,
             Notification,
             Stats,
-            Watchdog);
+            Watchdog,
+            Svc.DutyState,
+            CrossWorldMarket);
 
         WindowSystem = new WindowSystem(PluginName);
         MainWindow = new MainWindow(
@@ -120,7 +125,8 @@ public sealed class Plugin : IDalamudPlugin
             DependencyChecker,
             Gearset,
             Notification,
-            Stats);
+            Stats,
+            CrossWorldMarket);
         WindowSystem.AddWindow(MainWindow);
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
@@ -175,6 +181,15 @@ public sealed class Plugin : IDalamudPlugin
         catch (Exception ex)
         {
             Log.Warning(ex, "Failed to dispose HuntStateMachine.");
+        }
+
+        try
+        {
+            CrossWorldMarket.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to dispose CrossWorldMarketService.");
         }
 
         try

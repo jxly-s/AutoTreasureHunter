@@ -48,6 +48,7 @@ public sealed class MainWindow : Window
     private readonly GearsetService _gearsetService;
     private readonly NotificationService _notificationService;
     private readonly StatsService _stats;
+    private readonly CrossWorldMarketService _crossWorldMarket;
 
     private IReadOnlyList<PluginStatusEntry> _cachedStatuses = [];
     private DateTime _lastDependencyRefreshUtc = DateTime.MinValue;
@@ -72,7 +73,8 @@ public sealed class MainWindow : Window
         PluginDependencyChecker dependencyChecker,
         GearsetService gearsetService,
         NotificationService notificationService,
-        StatsService stats)
+        StatsService stats,
+        CrossWorldMarketService? crossWorldMarket = null)
         : base("AutoTreasureHunter - 单人自动挖宝与下底控制台###ATH_MainWindow")
     {
         ArgumentNullException.ThrowIfNull(pluginInterface);
@@ -92,6 +94,7 @@ public sealed class MainWindow : Window
         _gearsetService = gearsetService;
         _notificationService = notificationService;
         _stats = stats;
+        _crossWorldMarket = crossWorldMarket ?? new CrossWorldMarketService(config);
 
         Size = new Vector2(600, 690);
         SizeCondition = ImGuiCond.FirstUseEver;
@@ -150,6 +153,8 @@ public sealed class MainWindow : Window
         DrawDependencySection();
         ImGui.Spacing();
         DrawStatsSection();
+        ImGui.Spacing();
+        DrawCrossWorldLedgerSection();
         ImGui.Spacing();
         DrawLogsSection();
     }
@@ -281,6 +286,84 @@ public sealed class MainWindow : Window
         if (!string.IsNullOrWhiteSpace(_stateMachine.LastPauseReason))
         {
             DrawColoredText(ColorYellow, $"提示/原因：{_stateMachine.LastPauseReason}");
+        }
+
+        var (curWorldId, curWorldName, homeWorldId, homeWorldName, dcName) = _crossWorldMarket.GetPlayerWorldInfo();
+        if (!string.IsNullOrEmpty(curWorldName))
+        {
+            var isHome = homeWorldId == 0 || curWorldId == homeWorldId;
+            var worldText = isHome
+                ? $"当前服务器：{curWorldName} (本服{(string.IsNullOrEmpty(dcName) ? string.Empty : $" · {dcName}")})"
+                : $"当前服务器：{curWorldName} (跨服中，本服：{homeWorldName})";
+            DrawColoredText(isHome ? ColorGray : ColorYellow, worldText);
+        }
+    }
+
+    private void DrawCrossWorldLedgerSection()
+    {
+        if (!ImGui.CollapsingHeader("跨服比价服务器账本"))
+        {
+            return;
+        }
+
+        if (ImGui.SmallButton("清空比价记录"))
+        {
+            _crossWorldMarket.ClearLedger();
+        }
+
+        if (!string.IsNullOrWhiteSpace(_crossWorldMarket.LastQuerySummary))
+        {
+            ImGui.SameLine(0, 12);
+            DrawColoredText(ColorGray, _crossWorldMarket.LastQuerySummary);
+        }
+
+        var ledger = _crossWorldMarket.GetLedgerSnapshot();
+        if (ledger.Count == 0)
+        {
+            DrawColoredText(ColorGray, "暂未读取到同大区服务器列表（登录角色后自动加载）。");
+            return;
+        }
+
+        if (ImGui.BeginTable("##ATH_CW_Ledger", 5, ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
+        {
+            ImGui.TableSetupColumn("服务器", ImGuiTableColumnFlags.WidthFixed, 95f);
+            ImGui.TableSetupColumn("Uni参考价", ImGuiTableColumnFlags.WidthFixed, 80f);
+            ImGui.TableSetupColumn("实测最低价", ImGuiTableColumnFlags.WidthFixed, 85f);
+            ImGui.TableSetupColumn("剩余低价数", ImGuiTableColumnFlags.WidthFixed, 75f);
+            ImGui.TableSetupColumn("状态");
+            ImGui.TableHeadersRow();
+
+            foreach (var rec in ledger)
+            {
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                var excluded = _config.ExcludedCrossWorldIds.Contains(rec.WorldId);
+                ImGui.TextUnformatted(excluded ? $"{rec.WorldName}(排)" : rec.WorldName);
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(rec.UniversalisMinPrice.HasValue ? $"{rec.UniversalisMinPrice.Value:N0}" : "-");
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(rec.ObservedLowestPrice.HasValue ? $"{rec.ObservedLowestPrice.Value:N0}" : "-");
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(rec.ObservedLowestPrice.HasValue ? $"{rec.ObservedAffordableCount}" : "-");
+
+                ImGui.TableNextColumn();
+                var (label, color) = excluded
+                    ? ("已手动排除", ColorGray)
+                    : rec.Status switch
+                    {
+                        WorldPriceStatus.Affordable => ("仍有低价", ColorGreen),
+                        WorldPriceStatus.Overpriced => ("已超上限(跳过)", ColorRed),
+                        WorldPriceStatus.TravelFailed => ("跨服失败(跳过)", ColorRed),
+                        WorldPriceStatus.VisitedFullLoad => ("已买满(跳过)", ColorYellow),
+                        _ => ("未查价", ColorGray),
+                    };
+                DrawColoredText(color, label);
+            }
+
+            ImGui.EndTable();
         }
     }
 
@@ -578,7 +661,105 @@ public sealed class MainWindow : Window
                 SaveConfig();
             }
 
-            DrawColoredText(ColorGray, "提示：0=不限价；推荐选利姆萨·罗敏萨大水晶或带市场布告板的住宅区，超过限价将自动暂停");
+            DrawColoredText(ColorGray, "提示：0=不限价；推荐选利姆萨·罗敏萨大水晶或带市场布告板的住宅区");
+
+            ImGui.Spacing();
+            var enableCw = _config.EnableCrossWorldMarket;
+            if (ImGui.Checkbox("超上限时自动前往海都大水晶跨服比价购买", ref enableCw))
+            {
+                _config.EnableCrossWorldMarket = enableCw;
+                SaveConfig();
+            }
+
+            if (_config.EnableCrossWorldMarket)
+            {
+                ImGui.Indent(16f);
+                var enableUni = _config.EnableUniversalisPreCheck;
+                if (ImGui.Checkbox("启用 Universalis 预查价直飞最便宜服务器（失败自动降级顺序轮询）", ref enableUni))
+                {
+                    _config.EnableUniversalisPreCheck = enableUni;
+                    SaveConfig();
+                }
+
+                ImGui.SetNextItemWidth(340f);
+                if (ImGui.BeginCombo("买满 3 张且当前服仍有低价时", _config.CrossWorldFullLoadPolicy.GetDisplayName()))
+                {
+                    foreach (var p in Enum.GetValues<CrossWorldFullLoadHistoryPolicy>())
+                    {
+                        if (ImGui.Selectable(p.GetDisplayName(), _config.CrossWorldFullLoadPolicy == p))
+                        {
+                            _config.CrossWorldFullLoadPolicy = p;
+                            SaveConfig();
+                        }
+                    }
+
+                    ImGui.EndCombo();
+                }
+
+                ImGui.SetNextItemWidth(340f);
+                if (ImGui.BeginCombo("停止 / 暂停时已查价记录处理", _config.CrossWorldStopPolicy.GetDisplayName()))
+                {
+                    foreach (var p in Enum.GetValues<CrossWorldStopHistoryPolicy>())
+                    {
+                        if (ImGui.Selectable(p.GetDisplayName(), _config.CrossWorldStopPolicy == p))
+                        {
+                            _config.CrossWorldStopPolicy = p;
+                            SaveConfig();
+                        }
+                    }
+
+                    ImGui.EndCombo();
+                }
+
+                var expireMin = _config.VisitedWorldCacheExpireMinutes;
+                ImGui.SetNextItemWidth(180f);
+                if (ImGui.InputInt("记录自动过期时间 (分钟，0=永不过期)", ref expireMin, 5, 15))
+                {
+                    _config.VisitedWorldCacheExpireMinutes = Math.Clamp(expireMin, 0, 1440);
+                    SaveConfig();
+                }
+
+                ImGui.SetNextItemWidth(340f);
+                if (ImGui.BeginCombo("跨服买完宝图后所在服策略", _config.CrossWorldPostBuyBehavior.GetDisplayName()))
+                {
+                    foreach (var b in Enum.GetValues<CrossWorldPostBuyBehavior>())
+                    {
+                        if (ImGui.Selectable(b.GetDisplayName(), _config.CrossWorldPostBuyBehavior == b))
+                        {
+                            _config.CrossWorldPostBuyBehavior = b;
+                            SaveConfig();
+                        }
+                    }
+
+                    ImGui.EndCombo();
+                }
+
+                if (ImGui.TreeNode("选择参与跨服的大区服务器（取消勾选则跳过）"))
+                {
+                    var dcWorlds = _crossWorldMarket.GetSameDataCenterWorlds();
+                    foreach (var w in dcWorlds)
+                    {
+                        var included = !_config.ExcludedCrossWorldIds.Contains(w.WorldId);
+                        if (ImGui.Checkbox($"{w.WorldName}##cw_inc_{w.WorldId}", ref included))
+                        {
+                            if (included)
+                            {
+                                _config.ExcludedCrossWorldIds.Remove(w.WorldId);
+                            }
+                            else if (!_config.ExcludedCrossWorldIds.Contains(w.WorldId))
+                            {
+                                _config.ExcludedCrossWorldIds.Add(w.WorldId);
+                            }
+
+                            SaveConfig();
+                        }
+                    }
+
+                    ImGui.TreePop();
+                }
+
+                ImGui.Unindent(16f);
+            }
         }
     }
 

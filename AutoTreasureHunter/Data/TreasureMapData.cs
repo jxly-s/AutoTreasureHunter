@@ -72,6 +72,50 @@ public enum EmptyMapRestockMode
     StopWhenEmpty,
 }
 
+public enum CrossWorldFullLoadHistoryPolicy
+{
+    KeepPreferCurrentWorld,
+    MarkVisitedContinueNext,
+    ClearAll,
+}
+
+public enum CrossWorldStopHistoryPolicy
+{
+    KeepWithExpiry,
+    ClearOnStop,
+}
+
+public enum CrossWorldPostBuyBehavior
+{
+    StayAndHuntAutoReturnWhenNeeded,
+    ReturnHomeImmediately,
+}
+
+public static class CrossWorldPolicyExtensions
+{
+    public static string GetDisplayName(this CrossWorldFullLoadHistoryPolicy policy) => policy switch
+    {
+        CrossWorldFullLoadHistoryPolicy.KeepPreferCurrentWorld => "继续优先留当前服买（保留其余超价跳过记录）",
+        CrossWorldFullLoadHistoryPolicy.MarkVisitedContinueNext => "标记当前服已访问，下次去下一未访问服",
+        CrossWorldFullLoadHistoryPolicy.ClearAll => "买满后自动清空全部已访问记录",
+        _ => "继续优先留当前服买（保留其余超价跳过记录）",
+    };
+
+    public static string GetDisplayName(this CrossWorldStopHistoryPolicy policy) => policy switch
+    {
+        CrossWorldStopHistoryPolicy.KeepWithExpiry => "保留已访问与超价跳过记录（按过期时间失效）",
+        CrossWorldStopHistoryPolicy.ClearOnStop => "停止时自动清空全部已访问记录",
+        _ => "保留已访问与超价跳过记录（按过期时间失效）",
+    };
+
+    public static string GetDisplayName(this CrossWorldPostBuyBehavior behavior) => behavior switch
+    {
+        CrossWorldPostBuyBehavior.StayAndHuntAutoReturnWhenNeeded => "留在当前服直接挖（需回房/邮箱时自动回本服）",
+        CrossWorldPostBuyBehavior.ReturnHomeImmediately => "买完立刻回本服再挖宝",
+        _ => "留在当前服直接挖（需回房/邮箱时自动回本服）",
+    };
+}
+
 public static class EmptyMapRestockModeExtensions
 {
     public static string GetDisplayName(this EmptyMapRestockMode mode) => mode switch

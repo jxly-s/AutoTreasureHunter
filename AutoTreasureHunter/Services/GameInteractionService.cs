@@ -1335,6 +1335,59 @@ public sealed unsafe class GameInteractionService
         }
     }
 
+    public bool TryReadMarketRemainingSummary(
+        int maxUnitPrice,
+        out int lowestRemainingPrice,
+        out int remainingAffordableCount,
+        bool skipFirstListing = false)
+    {
+        lowestRemainingPrice = 0;
+        remainingAffordableCount = 0;
+
+        try
+        {
+            var proxy = InfoProxyItemSearch.Instance();
+            if (proxy == null || proxy->WaitingForListings || proxy->ListingCount <= 0)
+            {
+                return false;
+            }
+
+            var listings = proxy->Listings;
+            var startIndex = skipFirstListing ? 1 : 0;
+            if (startIndex >= listings.Length)
+            {
+                return false;
+            }
+
+            for (var i = startIndex; i < listings.Length; i++)
+            {
+                var rawPrice = listings[i].UnitPrice;
+                if (rawPrice == 0 || rawPrice > int.MaxValue)
+                {
+                    continue;
+                }
+
+                var price = (int)rawPrice;
+                if (lowestRemainingPrice == 0 || price < lowestRemainingPrice)
+                {
+                    lowestRemainingPrice = price;
+                }
+
+                if (maxUnitPrice <= 0 || price <= maxUnitPrice)
+                {
+                    remainingAffordableCount++;
+                }
+            }
+
+            return lowestRemainingPrice > 0;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "TryReadMarketRemainingSummary failed.");
+            return false;
+        }
+    }
+
     public string DescribeNearbyInteractables(float maxRange = 60f)
     {
         var playerPos = GetPlayerPosition();

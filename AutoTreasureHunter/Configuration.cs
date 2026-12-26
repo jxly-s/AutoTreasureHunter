@@ -7,7 +7,7 @@ namespace AutoTreasureHunter;
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 3;
+    public int Version { get; set; } = 4;
 
     public MapTier SelectedMapTier { get; set; } = MapTier.G14;
 
@@ -30,6 +30,20 @@ public sealed class Configuration : IPluginConfiguration
     public TreasureRestockDestination MarketRestockDestination { get; set; } = TreasureRestockDestination.LimsaLominsa;
 
     public int MaxMarketUnitPrice { get; set; } = 100000;
+
+    public bool EnableCrossWorldMarket { get; set; } = true;
+
+    public bool EnableUniversalisPreCheck { get; set; } = true;
+
+    public CrossWorldFullLoadHistoryPolicy CrossWorldFullLoadPolicy { get; set; } = CrossWorldFullLoadHistoryPolicy.KeepPreferCurrentWorld;
+
+    public CrossWorldStopHistoryPolicy CrossWorldStopPolicy { get; set; } = CrossWorldStopHistoryPolicy.KeepWithExpiry;
+
+    public int VisitedWorldCacheExpireMinutes { get; set; } = 30;
+
+    public CrossWorldPostBuyBehavior CrossWorldPostBuyBehavior { get; set; } = CrossWorldPostBuyBehavior.StayAndHuntAutoReturnWhenNeeded;
+
+    public List<uint> ExcludedCrossWorldIds { get; set; } = [];
 
     public CombatPluginType CombatPlugin { get; set; } = CombatPluginType.RSR;
 
@@ -174,6 +188,50 @@ public sealed class Configuration : IPluginConfiguration
         if (!Enum.IsDefined(config.MarketRestockDestination))
         {
             config.MarketRestockDestination = TreasureRestockDestination.LimsaLominsa;
+            needsSave = true;
+        }
+
+        if (config.Version < 4)
+        {
+            config.EnableCrossWorldMarket = true;
+            config.EnableUniversalisPreCheck = true;
+            config.CrossWorldFullLoadPolicy = CrossWorldFullLoadHistoryPolicy.KeepPreferCurrentWorld;
+            config.CrossWorldStopPolicy = CrossWorldStopHistoryPolicy.KeepWithExpiry;
+            config.VisitedWorldCacheExpireMinutes = 30;
+            config.CrossWorldPostBuyBehavior = CrossWorldPostBuyBehavior.StayAndHuntAutoReturnWhenNeeded;
+            config.ExcludedCrossWorldIds ??= [];
+            config.Version = 4;
+            needsSave = true;
+        }
+
+        if (!Enum.IsDefined(config.CrossWorldFullLoadPolicy))
+        {
+            config.CrossWorldFullLoadPolicy = CrossWorldFullLoadHistoryPolicy.KeepPreferCurrentWorld;
+            needsSave = true;
+        }
+
+        if (!Enum.IsDefined(config.CrossWorldStopPolicy))
+        {
+            config.CrossWorldStopPolicy = CrossWorldStopHistoryPolicy.KeepWithExpiry;
+            needsSave = true;
+        }
+
+        if (!Enum.IsDefined(config.CrossWorldPostBuyBehavior))
+        {
+            config.CrossWorldPostBuyBehavior = CrossWorldPostBuyBehavior.StayAndHuntAutoReturnWhenNeeded;
+            needsSave = true;
+        }
+
+        if (config.ExcludedCrossWorldIds == null)
+        {
+            config.ExcludedCrossWorldIds = [];
+            needsSave = true;
+        }
+
+        var clampedExpireMinutes = Math.Clamp(config.VisitedWorldCacheExpireMinutes, 0, 1440);
+        if (clampedExpireMinutes != config.VisitedWorldCacheExpireMinutes)
+        {
+            config.VisitedWorldCacheExpireMinutes = clampedExpireMinutes;
             needsSave = true;
         }
 
