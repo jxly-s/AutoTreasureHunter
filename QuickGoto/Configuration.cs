@@ -1,6 +1,7 @@
 using System.Text.Json.Serialization;
 using Dalamud.Configuration;
 using Dalamud.Plugin;
+using QuickGoto.Data;
 
 namespace QuickGoto;
 
@@ -78,7 +79,7 @@ public sealed class Configuration : IPluginConfiguration
 {
     public const string DefaultGroupName = "默认分组";
 
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 2;
 
     public List<WaypointEntry> Entries { get; set; } = [];
 
@@ -171,6 +172,45 @@ public sealed class Configuration : IPluginConfiguration
         QuickBarAlpha = Math.Clamp(QuickBarAlpha, 0.25f, 1.0f);
         MountDistanceThreshold = Math.Clamp(MountDistanceThreshold, 5f, 150f);
         InteractDistance = Math.Clamp(InteractDistance, 1.5f, 8.0f);
+    }
+
+    public void MigrateCoordinatesIfNeeded(ZoneResolver resolver)
+    {
+        if (Version >= 2)
+        {
+            return;
+        }
+
+        foreach (var entry in Entries)
+        {
+            var zone = resolver.GetZoneByMapId(entry.MapId) ?? resolver.GetZoneByTerritory(entry.TerritoryTypeId);
+            if (zone == null || zone.SizeFactor == 100)
+            {
+                continue;
+            }
+
+            if (entry.HasExactWorldY)
+            {
+                var oldAutoPosName = $"{entry.ZoneName} ({entry.MapX:F1}, {entry.MapY:F1})";
+                var (newMapX, newMapY) = ZoneResolver.WorldToMapCoords(entry.WorldX, entry.WorldZ, zone.SizeFactor, zone.OffsetX, zone.OffsetY);
+                if (string.Equals(entry.Name, oldAutoPosName, StringComparison.Ordinal))
+                {
+                    entry.Name = $"{entry.ZoneName} ({newMapX:F1}, {newMapY:F1})";
+                }
+
+                entry.MapX = newMapX;
+                entry.MapY = newMapY;
+            }
+            else
+            {
+                var (newWx, newWz) = ZoneResolver.MapToWorldCoords(entry.MapX, entry.MapY, zone.SizeFactor, zone.OffsetX, zone.OffsetY);
+                entry.WorldX = newWx;
+                entry.WorldZ = newWz;
+            }
+        }
+
+        Version = 2;
+        Save();
     }
 
     public void Save()

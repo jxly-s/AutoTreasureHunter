@@ -51,6 +51,7 @@ public sealed class NavigationEngine
     private bool _teleportIssued;
     private bool _teleportAttemptedThisRun;
     private bool _usedDirectMoveFallback;
+    private bool _navMoveLogged;
     private int _mountAttempts;
     private int _stuckCount;
     private int _interactAttempts;
@@ -119,6 +120,7 @@ public sealed class NavigationEngine
         _teleportIssued = false;
         _teleportAttemptedThisRun = false;
         _usedDirectMoveFallback = false;
+        _navMoveLogged = false;
         _mountAttempts = 0;
         _stuckCount = 0;
         _interactAttempts = 0;
@@ -484,6 +486,7 @@ public sealed class NavigationEngine
         _lastProgressCheckUtc = DateTime.UtcNow;
         _lastProgressPos = _interaction.GetPlayerPosition();
         _usedDirectMoveFallback = false;
+        _navMoveLogged = false;
         _stuckCount = 0;
         TransitionTo(NavState.Navigating, $"寻路前往：{_activeEntry!.Name}");
     }
@@ -497,7 +500,7 @@ public sealed class NavigationEngine
         }
 
         var playerPos = _interaction.GetPlayerPosition();
-        var arrivalDist = entry.AutoInteract ? MathF.Max(2.2f, _config.InteractDistance - 0.3f) : 2.5f;
+        var arrivalDist = entry.AutoInteract ? MathF.Max(2.0f, _config.InteractDistance - 0.3f) : 1.8f;
 
         // If looking for an NPC/Object, snap target position once it enters ObjectTable range.
         if (entry.TargetType == WaypointTargetType.NpcOrObject)
@@ -565,8 +568,21 @@ public sealed class NavigationEngine
                 target = _vnavmesh.PointOnFloor(_targetWorldPos, allowUnlandable: false, halfExtentXZ: 3f) ?? _targetWorldPos;
             }
 
-            _vnavmesh.MoveTo(target, fly: fly);
+            var moveStarted = _vnavmesh.MoveTo(target, fly: fly);
             _lastMoveIssuedUtc = DateTime.UtcNow;
+
+            if (!_navMoveLogged)
+            {
+                _navMoveLogged = true;
+                AddLog($"已调用 vnavmesh 寻路前往 ({target.X:F1}, {target.Y:F1}, {target.Z:F1})，距离 {dist:F1}m{(fly ? " [飞行]" : "")} (结果: {(moveStarted ? "已启动" : "失败")})");
+            }
+
+            if (!moveStarted && dist <= 18f && !_usedDirectMoveFallback)
+            {
+                _usedDirectMoveFallback = true;
+                AddLog($"vnavmesh 网格寻路未启动，尝试直线移动至目标 ({dist:F1}m)...");
+                _vnavmesh.MoveDirect(_targetWorldPos, fly: false);
+            }
         }
     }
 

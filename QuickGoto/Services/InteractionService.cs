@@ -120,7 +120,7 @@ public sealed unsafe class InteractionService
             }
 
             var territoryId = _clientState.TerritoryType;
-            var zone = resolver.GetZoneByTerritory(territoryId);
+            var zone = resolver.GetCurrentZoneInfo(territoryId);
             var pos = target.Position;
             var (mapX, mapY) = zone != null
                 ? ZoneResolver.WorldToMapCoords(pos.X, pos.Z, zone.SizeFactor, zone.OffsetX, zone.OffsetY)
@@ -166,7 +166,7 @@ public sealed unsafe class InteractionService
             }
 
             var territoryId = _clientState.TerritoryType;
-            var zone = resolver.GetZoneByTerritory(territoryId);
+            var zone = resolver.GetCurrentZoneInfo(territoryId);
             var pos = localPlayer.Position;
             var (mapX, mapY) = zone != null
                 ? ZoneResolver.WorldToMapCoords(pos.X, pos.Z, zone.SizeFactor, zone.OffsetX, zone.OffsetY)

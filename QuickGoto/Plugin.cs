@@ -64,6 +64,7 @@ public sealed class Plugin : IDalamudPlugin
 
         Configuration = Configuration.Load(pluginInterface);
         ZoneResolver = new ZoneResolver(dataManager, log);
+        Configuration.MigrateCoordinatesIfNeeded(ZoneResolver);
         Vnavmesh = new VnavmeshIpc(pluginInterface, log);
         Lifestream = new LifestreamIpc(pluginInterface, commandManager, log);
         Interaction = new InteractionService(clientState, objectTable, targetManager, condition, log);
@@ -71,7 +72,7 @@ public sealed class Plugin : IDalamudPlugin
 
         WindowSystem = new WindowSystem(PluginName);
         MainWindow = new MainWindow(Configuration, ZoneResolver, Vnavmesh, Lifestream, Interaction, Engine);
-        QuickBarWindow = new QuickBarWindow(Configuration, Engine, Interaction, OpenMainUi);
+        QuickBarWindow = new QuickBarWindow(Configuration, ZoneResolver, Engine, Interaction, OpenMainUi);
         WindowSystem.AddWindow(MainWindow);
         WindowSystem.AddWindow(QuickBarWindow);
 

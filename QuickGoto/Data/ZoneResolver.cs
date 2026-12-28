@@ -146,6 +146,48 @@ public sealed class ZoneResolver
         return $"Zone#{territoryId}";
     }
 
+    public unsafe ZoneMapInfo? GetCurrentZoneInfo(uint territoryId)
+    {
+        try
+        {
+            var agent = AgentMap.Instance();
+            if (agent != null && agent->CurrentMapId != 0)
+            {
+                var byMapId = GetZoneByMapId(agent->CurrentMapId);
+                if (byMapId != null)
+                {
+                    return byMapId;
+                }
+
+                var mapSheet = _dataManager.GetExcelSheet<Lumina.Excel.Sheets.Map>();
+                if (mapSheet != null && mapSheet.TryGetRow(agent->CurrentMapId, out var mapRow))
+                {
+                    var zoneName = mapRow.PlaceName.RowId != 0 && mapRow.PlaceName.IsValid
+                        ? mapRow.PlaceName.Value.Name.ToString()
+                        : GetZoneName(territoryId);
+                    if (string.IsNullOrWhiteSpace(zoneName))
+                    {
+                        zoneName = GetZoneName(territoryId);
+                    }
+
+                    return new ZoneMapInfo(
+                        TerritoryTypeId: territoryId != 0 ? territoryId : mapRow.TerritoryType.RowId,
+                        MapId: agent->CurrentMapId,
+                        ZoneName: zoneName,
+                        SizeFactor: mapRow.SizeFactor == 0 ? (ushort)100 : mapRow.SizeFactor,
+                        OffsetX: mapRow.OffsetX,
+                        OffsetY: mapRow.OffsetY);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"GetCurrentZoneInfo failed for TerritoryId={territoryId}.");
+        }
+
+        return GetZoneByTerritory(territoryId);
+    }
+
     public static (float MapX, float MapY) WorldToMapCoords(float worldX, float worldZ, ushort sizeFactor, short offsetX, short offsetY)
     {
         var scale = sizeFactor / 100.0f;
@@ -154,8 +196,8 @@ public sealed class ZoneResolver
             scale = 1.0f;
         }
 
-        var mapX = (41.0f / scale) * ((worldX + offsetX) / 2048.0f + 0.5f) + 1.0f;
-        var mapY = (41.0f / scale) * ((worldZ + offsetY) / 2048.0f + 0.5f) + 1.0f;
+        var mapX = (41.0f / scale) * (((worldX + offsetX) * scale + 1024.0f) / 2048.0f) + 1.0f;
+        var mapY = (41.0f / scale) * (((worldZ + offsetY) * scale + 1024.0f) / 2048.0f) + 1.0f;
         return (MathF.Round(mapX, 2), MathF.Round(mapY, 2));
     }
 
@@ -167,8 +209,8 @@ public sealed class ZoneResolver
             scale = 1.0f;
         }
 
-        var worldX = ((mapX - 1.0f) * scale / 41.0f - 0.5f) * 2048.0f - offsetX;
-        var worldZ = ((mapY - 1.0f) * scale / 41.0f - 0.5f) * 2048.0f - offsetY;
+        var worldX = (((mapX - 1.0f) * scale / 41.0f - 0.5f) * 2048.0f) / scale - offsetX;
+        var worldZ = (((mapY - 1.0f) * scale / 41.0f - 0.5f) * 2048.0f) / scale - offsetY;
         return (worldX, worldZ);
     }
 
