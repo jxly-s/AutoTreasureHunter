@@ -81,4 +81,7 @@ public sealed class NavigationRouter
         UseNavex
             ? _navex.NearestPoint(pos, halfExtentXZ, halfExtentY)
             : _vnavmesh.NearestPoint(pos, halfExtentXZ, halfExtentY);
+
+    public bool? IsGroundConnected(Vector3 from, Vector3 to) =>
+        UseNavex ? _navex.IsGroundConnected(from, to) : null;
 }

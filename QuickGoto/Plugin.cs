@@ -31,6 +31,7 @@ public sealed class Plugin : IDalamudPlugin
 
     public Configuration Configuration { get; }
     public ZoneResolver ZoneResolver { get; }
+    public WorldCatalogService Catalog { get; }
     public VnavmeshIpc Vnavmesh { get; }
     public NavexIpc Navex { get; }
     public NavigationRouter NavRouter { get; }
@@ -69,6 +70,7 @@ public sealed class Plugin : IDalamudPlugin
 
         Configuration = Configuration.Load(pluginInterface);
         ZoneResolver = new ZoneResolver(dataManager, log);
+        Catalog = new WorldCatalogService(dataManager, ZoneResolver, log);
         Configuration.MigrateCoordinatesIfNeeded(ZoneResolver);
         Vnavmesh = new VnavmeshIpc(pluginInterface, log);
         Navex = new NavexIpc(pluginInterface, log);
@@ -78,7 +80,7 @@ public sealed class Plugin : IDalamudPlugin
         Engine = new NavigationEngine(Configuration, clientState, log, ZoneResolver, NavRouter, Lifestream, Interaction);
 
         WindowSystem = new WindowSystem(PluginName);
-        MainWindow = new MainWindow(Configuration, ZoneResolver, NavRouter, Lifestream, Interaction, Engine);
+        MainWindow = new MainWindow(Configuration, ZoneResolver, Catalog, NavRouter, Lifestream, Interaction, Engine);
         QuickBarWindow = new QuickBarWindow(
             Configuration,
             ZoneResolver,

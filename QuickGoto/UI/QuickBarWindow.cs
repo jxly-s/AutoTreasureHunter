@@ -21,6 +21,7 @@ public sealed class QuickBarWindow : Window
     private string _feedbackMessage = string.Empty;
     private Vector4 _feedbackColor = QgTheme.Emerald;
     private DateTime _feedbackUntilUtc = DateTime.MinValue;
+    private string? _draggingEntryId;
 
     public QuickBarWindow(
         Configuration config,
@@ -344,6 +345,32 @@ public sealed class QuickBarWindow : Window
                             _engine.StartNavigation(entry);
                         }
 
+                        var movedInDragDrop = false;
+                        if (ImGui.BeginDragDropSource())
+                        {
+                            ImGui.SetWindowFontScale(_config.UiFontScale);
+                            _draggingEntryId = entry.Id;
+                            ImGui.SetDragDropPayload("QG_BAR_ENTRY", [1], ImGuiCond.None);
+                            ImGui.TextUnformatted($"拖动排序：{entry.Name}");
+                            ImGui.EndDragDropSource();
+                        }
+
+                        if (ImGui.BeginDragDropTarget())
+                        {
+                            var payload = ImGui.AcceptDragDropPayload("QG_BAR_ENTRY");
+                            if (!payload.IsNull && !string.IsNullOrEmpty(_draggingEntryId))
+                            {
+                                if (MoveEntryToTarget(_draggingEntryId, entry.Id))
+                                {
+                                    movedInDragDrop = true;
+                                }
+
+                                _draggingEntryId = null;
+                            }
+
+                            ImGui.EndDragDropTarget();
+                        }
+
                         var zoneDisplay = ZoneResolver.FormatZoneWithWard(
                             entry.ZoneName,
                             entry.TerritoryTypeId,
@@ -418,7 +445,7 @@ public sealed class QuickBarWindow : Window
                             ImGui.EndPopup();
                         }
 
-                        if (deletedInContext)
+                        if (deletedInContext || movedInDragDrop)
                         {
                             break;
                         }
@@ -445,7 +472,7 @@ public sealed class QuickBarWindow : Window
                                 ImGui.TextUnformatted(entry.Notes);
                             }
 
-                            QgTheme.DrawColoredText(QgTheme.TextDim, "左键前往 · 右键菜单");
+                            QgTheme.DrawColoredText(QgTheme.TextDim, "左键前往 · 拖动排序 · 右键菜单");
                             ImGui.EndTooltip();
                         }
                     }
@@ -491,6 +518,29 @@ public sealed class QuickBarWindow : Window
         _config.Entries.Add(entry);
         _config.Save();
         SetFeedback($"已收藏 [{entry.Name}] 至 [{group}]。");
+    }
+
+    private bool MoveEntryToTarget(string sourceId, string targetId)
+    {
+        if (string.IsNullOrEmpty(sourceId) ||
+            string.IsNullOrEmpty(targetId) ||
+            string.Equals(sourceId, targetId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var srcIdx = _config.Entries.FindIndex(e => string.Equals(e.Id, sourceId, StringComparison.Ordinal));
+        var dstIdx = _config.Entries.FindIndex(e => string.Equals(e.Id, targetId, StringComparison.Ordinal));
+        if (srcIdx < 0 || dstIdx < 0 || srcIdx == dstIdx)
+        {
+            return false;
+        }
+
+        var item = _config.Entries[srcIdx];
+        _config.Entries.RemoveAt(srcIdx);
+        _config.Entries.Insert(dstIdx, item);
+        _config.Save();
+        return true;
     }
 
     private void SetFeedback(string message, bool isError = false)

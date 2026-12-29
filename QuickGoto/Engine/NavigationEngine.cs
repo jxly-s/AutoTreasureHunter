@@ -1269,11 +1269,28 @@ public sealed class NavigationEngine
 
                 if (verticalDiff > 1.5f)
                 {
+                    var vDiag = _nav.GetLastDiagnostic();
+                    var vDiagSuffix = string.IsNullOrEmpty(vDiag) ? string.Empty : $" [{vDiag}]";
                     _nav.Stop();
                     var adjustedTarget = ResolveWalkableDestination(_targetWorldPos, strictHeight: true, tryRadialOffsets: true);
-                    AddLog($"存在高低差 (ΔY={verticalDiff:F1}m)，尝试内移目标点并重新由 {_nav.ActiveBackendName} 绕路寻路 ({_stuckCount}/4)...");
-                    _lastMoveIssuedUtc = DateTime.MinValue;
-                    _nav.MoveTo(adjustedTarget, fly: fly, tolerance: navTolerance);
+                    var retryTolerance = MathF.Max(navTolerance, 2.2f + (_stuckCount * 0.9f));
+
+                    if (_stuckCount >= 2 &&
+                        _nav.UseNavex &&
+                        _config.NavBackend == NavBackendKind.Auto &&
+                        _nav.Vnavmesh.IsAvailable())
+                    {
+                        AddLog($"存在高低差 (ΔY={verticalDiff:F1}m)，Navex 多次受阻，自动跨引擎回退 vnavmesh 地面寻路 ({_stuckCount}/4)...{vDiagSuffix}");
+                        _lastMoveIssuedUtc = DateTime.MinValue;
+                        _nav.Vnavmesh.MoveTo(adjustedTarget, fly: false);
+                    }
+                    else
+                    {
+                        AddLog($"存在高低差 (ΔY={verticalDiff:F1}m)，尝试内移目标点并重新由 {_nav.ActiveBackendName} 绕路寻路 (容差 {retryTolerance:F1}m, {_stuckCount}/4)...{vDiagSuffix}");
+                        _lastMoveIssuedUtc = DateTime.MinValue;
+                        _nav.MoveTo(adjustedTarget, fly: fly, tolerance: retryTolerance);
+                    }
+
                     _lastMoveIssuedUtc = DateTime.UtcNow;
                     _lastIssuedTargetPos = adjustedTarget;
                     _lastIssuedDesiredPos = _targetWorldPos;
@@ -1460,6 +1477,7 @@ public sealed class NavigationEngine
                 ?? desired;
         }
 
+        var playerPos = _interaction.GetPlayerPosition();
         Vector3? directCandidate = null;
 
         var nearTight = _nav.NearestPoint(desired, 2.0f, 1.5f);
@@ -1486,60 +1504,98 @@ public sealed class NavigationEngine
             }
         }
 
-        if (directCandidate.HasValue && !tryRadialOffsets)
+        var directConnected = directCandidate.HasValue
+            ? _nav.IsGroundConnected(playerPos, directCandidate.Value)
+            : null;
+
+        if (directCandidate.HasValue && !tryRadialOffsets && directConnected != false)
         {
             return directCandidate.Value;
         }
 
-        ReadOnlySpan<float> radii = [1.5f, 2.8f, 4.5f];
-        Vector3? bestInward = null;
-        var bestInwardDistSq = float.MaxValue;
+        var probeLowerGround = tryRadialOffsets || directConnected == false;
+        var maxAllowedYDiff = probeLowerGround ? 3.5f : 1.8f;
+        ReadOnlySpan<float> radii = [1.5f, 2.8f, 4.5f, 6.0f];
+        ReadOnlySpan<float> yOffsets = probeLowerGround ? [0f, -1.5f] : [0f];
+
+        Vector3? bestConnectedInward = null;
+        var bestConnectedInwardDistSq = float.MaxValue;
+        Vector3? bestConnectedRadial = null;
+        var bestConnectedRadialDistSq = float.MaxValue;
         Vector3? bestAnyRadial = null;
         var bestAnyRadialDistSq = float.MaxValue;
 
         foreach (var r in radii)
         {
-            for (var i = 0; i < 8; i++)
+            for (var i = 0; i < 12; i++)
             {
-                var angle = i * (MathF.PI / 4f);
-                var probe = new Vector3(
-                    desired.X + (MathF.Cos(angle) * r),
-                    desired.Y,
-                    desired.Z + (MathF.Sin(angle) * r));
+                var angle = i * (MathF.PI * 2f / 12f);
+                var cos = MathF.Cos(angle) * r;
+                var sin = MathF.Sin(angle) * r;
 
-                var p = _nav.NearestPoint(probe, 1.5f, 1.5f);
-                if (!p.HasValue || MathF.Abs(p.Value.Y - desired.Y) > 1.8f)
+                foreach (var yOff in yOffsets)
                 {
-                    continue;
-                }
+                    var probe = new Vector3(
+                        desired.X + cos,
+                        desired.Y + yOff,
+                        desired.Z + sin);
 
-                var distSq = Vector3.DistanceSquared(p.Value, desired);
-                if (distSq < bestAnyRadialDistSq)
-                {
-                    bestAnyRadialDistSq = distSq;
-                    bestAnyRadial = p.Value;
-                }
+                    var p = _nav.NearestPoint(probe, 1.5f, 1.5f);
+                    if (!p.HasValue || MathF.Abs(p.Value.Y - desired.Y) > maxAllowedYDiff)
+                    {
+                        continue;
+                    }
 
-                var probeOffsetXZ = Vector2.Distance(
-                    new Vector2(probe.X, probe.Z),
-                    new Vector2(p.Value.X, p.Value.Z));
-                var movedOffLastIssued = _lastMoveIssuedUtc == DateTime.MinValue ||
-                    Vector3.Distance(p.Value, _lastIssuedTargetPos) > 0.5f;
+                    var distSq = Vector3.DistanceSquared(p.Value, desired);
+                    if (distSq < bestAnyRadialDistSq)
+                    {
+                        bestAnyRadialDistSq = distSq;
+                        bestAnyRadial = p.Value;
+                    }
 
-                if (probeOffsetXZ <= 0.8f && movedOffLastIssued && distSq < bestInwardDistSq)
-                {
-                    bestInwardDistSq = distSq;
-                    bestInward = p.Value;
+                    var conn = _nav.IsGroundConnected(playerPos, p.Value);
+                    if (conn == false)
+                    {
+                        continue;
+                    }
+
+                    if (distSq < bestConnectedRadialDistSq)
+                    {
+                        bestConnectedRadialDistSq = distSq;
+                        bestConnectedRadial = p.Value;
+                    }
+
+                    var probeOffsetXZ = Vector2.Distance(
+                        new Vector2(probe.X, probe.Z),
+                        new Vector2(p.Value.X, p.Value.Z));
+                    var movedOffLastIssued = _lastMoveIssuedUtc == DateTime.MinValue ||
+                        Vector3.Distance(p.Value, _lastIssuedTargetPos) > 0.5f;
+
+                    if (probeOffsetXZ <= 0.8f && movedOffLastIssued && distSq < bestConnectedInwardDistSq)
+                    {
+                        bestConnectedInwardDistSq = distSq;
+                        bestConnectedInward = p.Value;
+                    }
                 }
             }
         }
 
-        if (tryRadialOffsets && directCandidate.HasValue)
+        var connectedDirect = directConnected != false ? directCandidate : null;
+        if (tryRadialOffsets || directConnected == false)
         {
-            return bestInward ?? bestAnyRadial ?? directCandidate.Value;
+            return bestConnectedInward
+                ?? bestConnectedRadial
+                ?? connectedDirect
+                ?? bestAnyRadial
+                ?? directCandidate
+                ?? desired;
         }
 
-        return bestAnyRadial ?? directCandidate ?? desired;
+        return bestConnectedRadial
+            ?? connectedDirect
+            ?? bestAnyRadial
+            ?? directCandidate
+            ?? desired;
     }
 
     private bool ShouldIssueGroundMove(double minCooldownSec, double refreshIntervalSec, bool targetChanged = false)

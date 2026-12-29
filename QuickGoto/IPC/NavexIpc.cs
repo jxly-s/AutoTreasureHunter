@@ -19,6 +19,7 @@ public sealed class NavexIpc
     private readonly ICallGateSubscriber<bool> _navIsBuilding;
     private readonly ICallGateSubscriber<float> _navGroundProgress;
     private readonly ICallGateSubscriber<Vector3, Vector3, Vector3?> _groundNearestPoint;
+    private readonly ICallGateSubscriber<Vector3, Vector3, bool> _groundIsConnected;
     private readonly ICallGateSubscriber<Vector2, Vector3?> _resolveWorldXz;
     private readonly ICallGateSubscriber<Vector3, int, float, ulong> _moveTo;
     private readonly ICallGateSubscriber<ulong> _moveCurrentPlanId;
@@ -46,6 +47,7 @@ public sealed class NavexIpc
         _navIsBuilding = _pluginInterface.GetIpcSubscriber<bool>("Navex.Nav.IsBuilding");
         _navGroundProgress = _pluginInterface.GetIpcSubscriber<float>("Navex.Nav.GroundProgress");
         _groundNearestPoint = _pluginInterface.GetIpcSubscriber<Vector3, Vector3, Vector3?>("Navex.Query.Ground.NearestPoint");
+        _groundIsConnected = _pluginInterface.GetIpcSubscriber<Vector3, Vector3, bool>("Navex.Query.Ground.IsConnected");
         _resolveWorldXz = _pluginInterface.GetIpcSubscriber<Vector2, Vector3?>("Navex.Query.ResolveWorldXZ");
         _moveTo = _pluginInterface.GetIpcSubscriber<Vector3, int, float, ulong>("Navex.Move.To");
         _moveCurrentPlanId = _pluginInterface.GetIpcSubscriber<ulong>("Navex.Move.CurrentPlanID");
@@ -349,6 +351,24 @@ public sealed class NavexIpc
         catch (Exception ex)
         {
             _log.Debug(ex, $"Navex.Query.Ground.NearestPoint failed for pos={pos}.");
+            return null;
+        }
+    }
+
+    public bool? IsGroundConnected(Vector3 from, Vector3 to)
+    {
+        try
+        {
+            if (!IsPluginLoaded())
+            {
+                return null;
+            }
+
+            return _groundIsConnected.InvokeFunc(from, to);
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"Navex.Query.Ground.IsConnected failed for from={from}, to={to}.");
             return null;
         }
     }
