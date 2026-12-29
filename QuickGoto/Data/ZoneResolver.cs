@@ -112,7 +112,7 @@ public sealed class ZoneResolver
         foreach (var zone in list)
         {
             if (zone.ZoneName.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ||
-                zone.TerritoryTypeId.ToString().Contains(trimmed, StringComparison.Ordinal))
+                string.Equals(zone.TerritoryTypeId.ToString(), trimmed, StringComparison.Ordinal))
             {
                 matches.Add(zone);
                 if (matches.Count >= limit)

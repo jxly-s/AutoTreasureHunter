@@ -192,7 +192,7 @@ public sealed class WorldCatalogService
             foreach (var tok in tokens)
             {
                 if (!entry.ItemName.Contains(tok, StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(idStr, tok, StringComparison.Ordinal))
+                    !(tok.Length >= 3 && string.Equals(idStr, tok, StringComparison.Ordinal)))
                 {
                     allMatched = false;
                     break;
@@ -206,7 +206,7 @@ public sealed class WorldCatalogService
 
             int score;
             if (string.Equals(entry.ItemName, trimmed, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(idStr, trimmed, StringComparison.Ordinal))
+                (trimmed.Length >= 3 && string.Equals(idStr, trimmed, StringComparison.Ordinal)))
             {
                 score = 0;
             }
