@@ -40,6 +40,13 @@ public enum CombatPluginType
     WrathCombo,
 }
 
+public enum NavBackendKind
+{
+    Auto = 0,
+    Vnavmesh = 1,
+    Navex = 2,
+}
+
 public enum DoorPreference
 {
     Left,

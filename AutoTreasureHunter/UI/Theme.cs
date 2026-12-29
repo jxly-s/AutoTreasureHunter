@@ -134,7 +134,13 @@ internal static class AthTheme
             leftCol);
     }
 
-    public static bool DrawCustomHeader(string title, string versionTag, string subtitle, Action onClose)
+    public static bool DrawCustomHeader(
+        string title,
+        string versionTag,
+        string subtitle,
+        Action onClose,
+        bool isCollapsed = false,
+        Action? onToggleCollapse = null)
     {
         var draw = ImGui.GetWindowDrawList();
         var cursor = ImGui.GetCursorScreenPos();
@@ -162,6 +168,42 @@ internal static class AthTheme
         ImGui.TextUnformatted(subtitle);
         ImGui.PopStyleColor();
         ImGui.EndGroup();
+
+        if (onToggleCollapse != null)
+        {
+            ImGui.SetCursorScreenPos(new Vector2(cursor.X + width - 62f, cursor.Y + 4f));
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(1f, 1f, 1f, 0.04f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, GoldSoft);
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.910f, 0.745f, 0.408f, 0.28f));
+            ImGui.PushStyleColor(ImGuiCol.Border, BorderSubtle);
+            var toggled = ImGui.Button("##ATH_CollapseBtn", new Vector2(28f, 28f));
+            var cHovered = ImGui.IsItemHovered();
+            var cMin = ImGui.GetItemRectMin();
+            var cMax = ImGui.GetItemRectMax();
+            var cCenter = (cMin + cMax) * 0.5f;
+            var cCol = ImGui.ColorConvertFloat4ToU32(cHovered ? GoldBright : TextMuted);
+            if (isCollapsed)
+            {
+                draw.AddLine(new Vector2(cCenter.X - 5f, cCenter.Y - 2f), new Vector2(cCenter.X, cCenter.Y + 3f), cCol, 1.7f);
+                draw.AddLine(new Vector2(cCenter.X, cCenter.Y + 3f), new Vector2(cCenter.X + 5f, cCenter.Y - 2f), cCol, 1.7f);
+            }
+            else
+            {
+                draw.AddLine(new Vector2(cCenter.X - 5f, cCenter.Y + 2f), new Vector2(cCenter.X, cCenter.Y - 3f), cCol, 1.7f);
+                draw.AddLine(new Vector2(cCenter.X, cCenter.Y - 3f), new Vector2(cCenter.X + 5f, cCenter.Y + 2f), cCol, 1.7f);
+            }
+
+            ImGui.PopStyleColor(4);
+            if (cHovered)
+            {
+                ImGui.SetTooltip(isCollapsed ? "展开主界面" : "折叠主界面");
+            }
+
+            if (toggled)
+            {
+                onToggleCollapse();
+            }
+        }
 
         // Custom close button on the right
         ImGui.SetCursorScreenPos(new Vector2(cursor.X + width - 30f, cursor.Y + 4f));
@@ -247,7 +289,7 @@ internal static class AthTheme
         return nextIndex;
     }
 
-    public static void DrawPillBadge(string text, Vector4 textColor, Vector4 bgColor, bool withDot = false)
+    public static void DrawPillBadge(string text, Vector4 textColor, Vector4 bgColor, bool withDot = false, float alignHeight = 0f)
     {
         var draw = ImGui.GetWindowDrawList();
         var textSize = ImGui.CalcTextSize(text);
@@ -257,19 +299,22 @@ internal static class AthTheme
         var pos = ImGui.GetCursorScreenPos();
         var totalW = textSize.X + padX * 2f + dotExtra;
         var totalH = textSize.Y + padY * 2f;
-        var rectMax = new Vector2(pos.X + totalW, pos.Y + totalH);
+        var reservedH = MathF.Max(totalH, alignHeight);
+        var offsetY = (reservedH - totalH) * 0.5f;
+        var pillPos = new Vector2(pos.X, pos.Y + offsetY);
+        var rectMax = new Vector2(pillPos.X + totalW, pillPos.Y + totalH);
         var borderCol = new Vector4(textColor.X, textColor.Y, textColor.Z, 0.40f);
 
-        draw.AddRectFilled(pos, rectMax, ImGui.ColorConvertFloat4ToU32(bgColor), 99f);
-        draw.AddRect(pos, rectMax, ImGui.ColorConvertFloat4ToU32(borderCol), 99f, ImDrawFlags.None, 1f);
+        draw.AddRectFilled(pillPos, rectMax, ImGui.ColorConvertFloat4ToU32(bgColor), 99f);
+        draw.AddRect(pillPos, rectMax, ImGui.ColorConvertFloat4ToU32(borderCol), 99f, ImDrawFlags.None, 1f);
         if (withDot)
         {
-            var dotCenter = new Vector2(pos.X + padX + 3.2f, pos.Y + totalH * 0.5f);
+            var dotCenter = new Vector2(pillPos.X + padX + 3.2f, pillPos.Y + totalH * 0.5f);
             draw.AddCircleFilled(dotCenter, 3.2f, ImGui.ColorConvertFloat4ToU32(textColor));
         }
 
-        draw.AddText(new Vector2(pos.X + padX + dotExtra, pos.Y + padY), ImGui.ColorConvertFloat4ToU32(textColor), text);
-        ImGui.Dummy(new Vector2(totalW, totalH));
+        draw.AddText(new Vector2(pillPos.X + padX + dotExtra, pillPos.Y + padY), ImGui.ColorConvertFloat4ToU32(textColor), text);
+        ImGui.Dummy(new Vector2(totalW, reservedH));
     }
 
     public static bool BeginCard(string id, float height = 0f, bool autoResize = false, bool scrollable = false)
@@ -312,17 +357,23 @@ internal static class AthTheme
         ImGui.PopStyleColor(2);
     }
 
-    public static void DrawCardTitle(string title, Vector4? accent = null)
+    public static void DrawCardTitle(string title, Vector4? accent = null, bool alignToFrame = false)
     {
         var color = accent ?? Gold;
         var draw = ImGui.GetWindowDrawList();
+        var framePadY = alignToFrame ? ImGui.GetStyle().FramePadding.Y : 0f;
         var pos = ImGui.GetCursorScreenPos();
         draw.AddRectFilled(
-            new Vector2(pos.X, pos.Y + 3f),
-            new Vector2(pos.X + 3f, pos.Y + ImGui.GetTextLineHeight() - 2f),
+            new Vector2(pos.X, pos.Y + framePadY + 3f),
+            new Vector2(pos.X + 3f, pos.Y + framePadY + ImGui.GetTextLineHeight() - 2f),
             ImGui.ColorConvertFloat4ToU32(color),
             2f);
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + 9f);
+        if (alignToFrame)
+        {
+            ImGui.AlignTextToFramePadding();
+        }
+
         ImGui.PushStyleColor(ImGuiCol.Text, TextPrimary);
         ImGui.TextUnformatted(title);
         ImGui.PopStyleColor();

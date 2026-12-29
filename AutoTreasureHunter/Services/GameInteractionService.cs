@@ -1233,18 +1233,66 @@ public sealed unsafe class GameInteractionService
         return TryFocusAndRunMarketSearch(exactItemName, attemptNumber: 1, out _);
     }
 
+    public void GetOwnRetainerIdentities(out HashSet<ulong> ownRetainerIds, out HashSet<string> ownRetainerNames)
+    {
+        ownRetainerIds = [];
+        ownRetainerNames = new HashSet<string>(StringComparer.Ordinal);
+
+        try
+        {
+            var rm = RetainerManager.Instance();
+            if (rm == null)
+            {
+                return;
+            }
+
+            var retainers = rm->Retainers;
+            for (var i = 0; i < retainers.Length; i++)
+            {
+                var ret = retainers[i];
+                if (ret.RetainerId != 0)
+                {
+                    ownRetainerIds.Add(ret.RetainerId);
+                }
+
+                var name = DecodeFixedUtf8String(ret.Name);
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    ownRetainerNames.Add(name);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "GetOwnRetainerIdentities failed.");
+        }
+    }
+
     public bool TryBuyLowestMarketListing(int maxUnitPrice, out int unitPrice, out bool exceededMaxPrice) =>
-        TryBuyLowestMarketListing(maxUnitPrice, out unitPrice, out exceededMaxPrice, out _, out _);
+        TryBuyLowestMarketListing(maxUnitPrice, 0, out unitPrice, out exceededMaxPrice, out _, out _, out _, out _);
 
     public bool TryBuyLowestMarketListing(
         int maxUnitPrice,
         out int unitPrice,
         out bool exceededMaxPrice,
         out MarketBuyAttemptStatus status,
+        out string diagnostic) =>
+        TryBuyLowestMarketListing(maxUnitPrice, 0, out unitPrice, out exceededMaxPrice, out _, out _, out status, out diagnostic);
+
+    public bool TryBuyLowestMarketListing(
+        int maxUnitPrice,
+        int startIndex,
+        out int unitPrice,
+        out bool exceededMaxPrice,
+        out int clickedListingIndex,
+        out int skippedOwnRetainerCount,
+        out MarketBuyAttemptStatus status,
         out string diagnostic)
     {
         unitPrice = 0;
         exceededMaxPrice = false;
+        clickedListingIndex = -1;
+        skippedOwnRetainerCount = 0;
         status = MarketBuyAttemptStatus.WaitingForListings;
         diagnostic = string.Empty;
 
@@ -1256,12 +1304,13 @@ public sealed unsafe class GameInteractionService
                 !resultAddon->AtkUnitBase.IsVisible)
             {
                 ReadInfoProxyMarketState(out var earlyProxyWaiting, out var earlyProxyCount);
-                diagnostic = $"ItemSearchResult 窗口尚未就绪 (proxyWaiting={earlyProxyWaiting}, proxyCount={earlyProxyCount}, resultsLen=0, rawFirstRowText=[])";
+                diagnostic = $"ItemSearchResult 窗口尚未就绪 (proxyWaiting={earlyProxyWaiting}, proxyCount={earlyProxyCount}, resultsLen=0)";
                 return false;
             }
 
-            var resultsLen = resultAddon->Results != null ? resultAddon->Results->ListLength : 0;
-            if (resultAddon->Results == null || resultsLen <= 0)
+            var uiList = ResolveMarketResultsList(resultAddon);
+            var resultsLen = uiList != null ? uiList->ListLength : 0;
+            if (uiList == null || resultsLen <= 0)
             {
                 ReadInfoProxyMarketState(out var emptyProxyWaiting, out var emptyProxyCount);
                 status = !emptyProxyWaiting && emptyProxyCount == 0
@@ -1270,71 +1319,112 @@ public sealed unsafe class GameInteractionService
                 var reason = emptyProxyWaiting
                     ? "服务器正在返回挂单列表"
                     : "挂单列表尚未填充或当前暂无在售挂单";
-                diagnostic = $"{reason} (proxyWaiting={emptyProxyWaiting}, proxyCount={emptyProxyCount}, resultsLen={resultsLen}, rawFirstRowText=[])";
+                diagnostic = $"{reason} (proxyWaiting={emptyProxyWaiting}, proxyCount={emptyProxyCount}, resultsLen={resultsLen})";
                 return false;
             }
 
-            if (!TryReadLowestMarketPrice(
-                    resultAddon,
-                    out unitPrice,
-                    out var waitingForListings,
-                    out var proxyWaiting,
-                    out var proxyCount,
-                    out resultsLen,
-                    out var priceSource,
-                    out var rawFirstRowText))
+            GetOwnRetainerIdentities(out var ownRetainerIds, out var ownRetainerNames);
+
+            var proxy = InfoProxyItemSearch.Instance();
+            var proxyWaiting = proxy != null && proxy->WaitingForListings;
+            var proxyCount = proxy != null ? (int)proxy->ListingCount : 0;
+            var proxyValidCount = proxy != null && !proxyWaiting && proxyCount > 0
+                ? Math.Min(proxyCount, proxy->Listings.Length)
+                : 0;
+
+            var maxRows = proxyValidCount > 0
+                ? Math.Min(proxyValidCount, resultsLen)
+                : Math.Min(resultsLen, 100);
+
+            var effectiveStart = Math.Max(0, startIndex);
+            if (effectiveStart >= maxRows)
             {
-                var diagFields = $"proxyWaiting={proxyWaiting}, proxyCount={proxyCount}, resultsLen={resultsLen}, rawFirstRowText=[{rawFirstRowText}]";
-
-                if (maxUnitPrice <= 0 &&
-                    resultAddon->Results != null &&
-                    resultAddon->Results->ListLength > 0 &&
-                    resultAddon->Results->ItemRendererList != null)
-                {
-                    Callback.Fire(&resultAddon->AtkUnitBase, true, 2, 0);
-                    status = MarketBuyAttemptStatus.ClickedPurchase;
-                    diagnostic = $"未解析到单价但无价格上限限制，已直接点击购买第 1 项 ({diagFields})";
-                    _log.Information($"[MarketBoard] Price parse empty but maxUnitPrice={maxUnitPrice} (no limit); clicked listing #0 ({diagFields}).");
-                    return true;
-                }
-
-                if (waitingForListings)
-                {
-                    status = MarketBuyAttemptStatus.WaitingForListings;
-                    diagnostic = $"挂单行渲染组件尚未就绪 ({diagFields})";
-                }
-                else
-                {
-                    status = MarketBuyAttemptStatus.PriceParseFailed;
-                    diagnostic = $"未能从 InfoProxyItemSearch 或 UI 首行提取有效单价 ({diagFields})";
-                }
-
+                status = proxyWaiting ? MarketBuyAttemptStatus.WaitingForListings : MarketBuyAttemptStatus.NoListings;
+                diagnostic = $"起始挂单项 #{effectiveStart + 1} 已超出当前可见挂单数 {maxRows} (proxyWaiting={proxyWaiting}, proxyCount={proxyCount})";
                 return false;
             }
 
-            var fullDiagFields = $"proxyWaiting={proxyWaiting}, proxyCount={proxyCount}, resultsLen={resultsLen}, rawFirstRowText=[{rawFirstRowText}]";
-            if (maxUnitPrice > 0 && unitPrice > maxUnitPrice)
+            var sawUnreadyRenderer = false;
+            var lastRawRowText = string.Empty;
+
+            for (var idx = effectiveStart; idx < maxRows; idx++)
             {
-                exceededMaxPrice = true;
-                status = MarketBuyAttemptStatus.ExceededMaxPrice;
-                diagnostic = $"当前最低单价 {unitPrice:N0} 金币高于设定上限 {maxUnitPrice:N0} 金币（来源: {priceSource}, {fullDiagFields}）";
-                _log.Information($"[MarketBoard] Lowest unit price {unitPrice:N0} exceeded maxUnitPrice {maxUnitPrice:N0} (source={priceSource}, {fullDiagFields}).");
-                return false;
+                if (IsOwnRetainerListingRow(proxy, proxyValidCount, uiList, idx, ownRetainerIds, ownRetainerNames))
+                {
+                    skippedOwnRetainerCount++;
+                    continue;
+                }
+
+                if (!TryReadMarketRowPrice(
+                        proxy,
+                        proxyValidCount,
+                        uiList,
+                        idx,
+                        out var rowPrice,
+                        out var priceSource,
+                        out var rawRowText,
+                        out var hasRenderer))
+                {
+                    if (!string.IsNullOrWhiteSpace(rawRowText))
+                    {
+                        lastRawRowText = rawRowText;
+                    }
+
+                    if (maxUnitPrice <= 0 && hasRenderer)
+                    {
+                        Callback.Fire(&resultAddon->AtkUnitBase, true, 2, idx);
+                        clickedListingIndex = idx;
+                        status = MarketBuyAttemptStatus.ClickedPurchase;
+                        diagnostic = $"未解析到单价但无价格上限限制，已直接点击购买第 {idx + 1} 项 (skippedOwn={skippedOwnRetainerCount})";
+                        _log.Information($"[MarketBoard] Price parse empty but maxUnitPrice=0; clicked listing #{idx} (skippedOwn={skippedOwnRetainerCount}).");
+                        return true;
+                    }
+
+                    sawUnreadyRenderer = !hasRenderer || (string.IsNullOrWhiteSpace(rawRowText) && proxyWaiting);
+                    var diagFields = $"row={idx + 1}, skippedOwn={skippedOwnRetainerCount}, proxyWaiting={proxyWaiting}, proxyCount={proxyCount}, resultsLen={resultsLen}, rawRowText=[{lastRawRowText}]";
+                    if (sawUnreadyRenderer)
+                    {
+                        status = MarketBuyAttemptStatus.WaitingForListings;
+                        diagnostic = $"挂单行渲染组件尚未就绪 ({diagFields})";
+                    }
+                    else
+                    {
+                        status = MarketBuyAttemptStatus.PriceParseFailed;
+                        diagnostic = $"未能提取第 {idx + 1} 项有效单价 ({diagFields})";
+                    }
+
+                    return false;
+                }
+
+                unitPrice = rowPrice;
+                var fullDiagFields = $"row={idx + 1}, skippedOwn={skippedOwnRetainerCount}, proxyWaiting={proxyWaiting}, proxyCount={proxyCount}, resultsLen={resultsLen}, rawRowText=[{rawRowText}]";
+                if (maxUnitPrice > 0 && unitPrice > maxUnitPrice)
+                {
+                    exceededMaxPrice = true;
+                    status = MarketBuyAttemptStatus.ExceededMaxPrice;
+                    diagnostic = $"当前最低可购单价 {unitPrice:N0} 金币（第 {idx + 1} 项，跳过自己雇员 {skippedOwnRetainerCount} 条）高于设定上限 {maxUnitPrice:N0} 金币（来源: {priceSource}, {fullDiagFields}）";
+                    _log.Information($"[MarketBoard] Lowest eligible unit price {unitPrice:N0} at #{idx} exceeded maxUnitPrice {maxUnitPrice:N0} (skippedOwn={skippedOwnRetainerCount}, source={priceSource}).");
+                    return false;
+                }
+
+                Callback.Fire(&resultAddon->AtkUnitBase, true, 2, idx);
+                clickedListingIndex = idx;
+                status = MarketBuyAttemptStatus.ClickedPurchase;
+                diagnostic = $"已点击购买第 {idx + 1} 项，单价 {unitPrice:N0} 金币（跳过自己雇员 {skippedOwnRetainerCount} 条，来源: {priceSource}）";
+                _log.Information($"[MarketBoard] Clicked listing #{idx} at unitPrice={unitPrice:N0} (skippedOwn={skippedOwnRetainerCount}, maxUnitPrice={maxUnitPrice:N0}, source={priceSource}).");
+                return true;
             }
 
-            // Click listing index 0 (lowest unit price) to open the SelectYesno purchase confirmation.
-            Callback.Fire(&resultAddon->AtkUnitBase, true, 2, 0);
-            status = MarketBuyAttemptStatus.ClickedPurchase;
-            diagnostic = $"已点击购买第 1 项，最低单价 {unitPrice:N0} 金币（来源: {priceSource}）";
-            _log.Information($"[MarketBoard] Clicked listing #0 at unitPrice={unitPrice:N0} (maxUnitPrice={maxUnitPrice:N0}, source={priceSource}).");
-            return true;
+            status = MarketBuyAttemptStatus.NoListings;
+            diagnostic = $"从第 {effectiveStart + 1} 项起无可用他方挂单（已跳过自己雇员挂单 {skippedOwnRetainerCount} 条，共 {maxRows} 条）";
+            return false;
         }
         catch (Exception ex)
         {
             _log.Error(ex, "TryBuyLowestMarketListing failed.");
             status = MarketBuyAttemptStatus.PriceParseFailed;
             ReadInfoProxyMarketState(out var errProxyWaiting, out var errProxyCount);
-            diagnostic = $"读取或点击挂单异常: {ex.Message} (proxyWaiting={errProxyWaiting}, proxyCount={errProxyCount}, resultsLen=-1, rawFirstRowText=[])";
+            diagnostic = $"读取或点击挂单异常: {ex.Message} (proxyWaiting={errProxyWaiting}, proxyCount={errProxyCount})";
             return false;
         }
     }
@@ -1343,26 +1433,53 @@ public sealed unsafe class GameInteractionService
         int maxUnitPrice,
         out int lowestRemainingPrice,
         out int remainingAffordableCount,
-        bool skipFirstListing = false)
+        bool skipFirstListing) =>
+        TryReadMarketRemainingSummary(
+            maxUnitPrice,
+            out lowestRemainingPrice,
+            out remainingAffordableCount,
+            startIndex: skipFirstListing ? 1 : 0);
+
+    public bool TryReadMarketRemainingSummary(
+        int maxUnitPrice,
+        out int lowestRemainingPrice,
+        out int remainingAffordableCount,
+        int startIndex = 0)
     {
         lowestRemainingPrice = 0;
         remainingAffordableCount = 0;
 
         try
         {
-            var startIndex = skipFirstListing ? 1 : 0;
+            var effectiveStart = Math.Max(0, startIndex);
+            GetOwnRetainerIdentities(out var ownRetainerIds, out var ownRetainerNames);
+
+            AddonItemSearchResult* readyAddon = null;
+            AtkComponentList* uiList = null;
+            if (GenericHelpers.TryGetAddonByName<AddonItemSearchResult>("ItemSearchResult", out var resultAddon) &&
+                resultAddon != null &&
+                GenericHelpers.IsAddonReady(&resultAddon->AtkUnitBase) &&
+                resultAddon->AtkUnitBase.IsVisible)
+            {
+                readyAddon = resultAddon;
+                uiList = ResolveMarketResultsList(readyAddon);
+            }
 
             // 1. Primary path: InfoProxyItemSearch bounded strictly to proxy->ListingCount
-            //    to avoid reading stale entries left in the fixed-size Listings buffer.
             var proxy = InfoProxyItemSearch.Instance();
             if (proxy != null && !proxy->WaitingForListings && proxy->ListingCount > 0)
             {
                 var listings = proxy->Listings;
                 var validCount = Math.Min((int)proxy->ListingCount, listings.Length);
-                if (startIndex < validCount)
+                if (effectiveStart < validCount)
                 {
-                    for (var i = startIndex; i < validCount; i++)
+                    for (var i = effectiveStart; i < validCount; i++)
                     {
+                        if (IsOwnRetainerListingRow(proxy, validCount, uiList, i, ownRetainerIds, ownRetainerNames))
+                        {
+                            continue;
+                        }
+
                         var rawPrice = listings[i].UnitPrice;
                         if (rawPrice == 0 || rawPrice > int.MaxValue)
                         {
@@ -1388,19 +1505,18 @@ public sealed unsafe class GameInteractionService
                 }
             }
 
-            // 2. Fallback path: scan AddonItemSearchResult->Results rows when InfoProxyItemSearch
-            //    is still flagged WaitingForListings or did not expose valid prices.
-            if (GenericHelpers.TryGetAddonByName<AddonItemSearchResult>("ItemSearchResult", out var resultAddon) &&
-                resultAddon != null &&
-                GenericHelpers.IsAddonReady(&resultAddon->AtkUnitBase) &&
-                resultAddon->AtkUnitBase.IsVisible &&
-                resultAddon->Results != null &&
-                resultAddon->Results->ItemRendererList != null)
+            // 2. Fallback path: scan AddonItemSearchResult->Results rows
+            if (uiList != null && uiList->ItemRendererList != null)
             {
-                var rowCount = Math.Min(resultAddon->Results->ListLength, 32);
-                for (var i = startIndex; i < rowCount; i++)
+                var rowCount = Math.Min(uiList->ListLength, 32);
+                for (var i = effectiveStart; i < rowCount; i++)
                 {
-                    var renderer = resultAddon->Results->ItemRendererList[i].AtkComponentListItemRenderer;
+                    if (IsOwnRetainerListingRow(null, 0, uiList, i, ownRetainerIds, ownRetainerNames))
+                    {
+                        continue;
+                    }
+
+                    var renderer = uiList->ItemRendererList[i].AtkComponentListItemRenderer;
                     if (renderer == null)
                     {
                         continue;
@@ -2749,87 +2865,29 @@ public sealed unsafe class GameInteractionService
         }
     }
 
-    private static bool TryReadLowestMarketPrice(
-        AddonItemSearchResult* resultAddon,
-        out int unitPrice,
-        out bool waitingForListings,
-        out bool proxyWaiting,
-        out int proxyCount,
-        out int resultsLen,
-        out string priceSource,
-        out string rawFirstRowText)
+    private static string DecodeFixedUtf8String(ReadOnlySpan<byte> buffer)
     {
-        unitPrice = 0;
-        waitingForListings = false;
-        proxyWaiting = false;
-        proxyCount = 0;
-        resultsLen = resultAddon != null && resultAddon->Results != null ? resultAddon->Results->ListLength : 0;
-        priceSource = string.Empty;
-        rawFirstRowText = string.Empty;
-
-        // 1. Read structured listing data from InfoProxyItemSearch when ready (!WaitingForListings).
-        //    CRITICAL: Do NOT return false early when WaitingForListings == true, because the UI list
-        //    (resultAddon->Results) may already be populated while WaitingForListings remains true.
-        try
+        var len = 0;
+        while (len < buffer.Length && buffer[len] != 0)
         {
-            var proxy = InfoProxyItemSearch.Instance();
-            if (proxy != null)
-            {
-                proxyWaiting = proxy->WaitingForListings;
-                proxyCount = (int)proxy->ListingCount;
-
-                if (!proxyWaiting && proxyCount > 0)
-                {
-                    var listings = proxy->Listings;
-                    if (listings.Length > 0)
-                    {
-                        var rawPrice = listings[0].UnitPrice;
-                        if (rawPrice > 0 && rawPrice <= int.MaxValue)
-                        {
-                            unitPrice = (int)rawPrice;
-                            priceSource = "InfoProxyItemSearch";
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        catch
-        {
-            // Fall back to AddonItemSearchResult->Results UI parsing below.
+            len++;
         }
 
+        return len <= 0 ? string.Empty : System.Text.Encoding.UTF8.GetString(buffer[..len]).Trim();
+    }
+
+    private static AtkComponentList* ResolveMarketResultsList(AddonItemSearchResult* resultAddon)
+    {
         if (resultAddon == null)
         {
-            waitingForListings = true;
-            return false;
+            return null;
         }
 
-        var foundRowRenderer = false;
-
-        // 2. Primary UI path: directly inspect row 0 of resultAddon->Results.
-        if (resultAddon->Results != null)
+        if (resultAddon->Results != null && resultAddon->Results->ListLength > 0)
         {
-            if (TryExtractLowestPriceFromList(
-                    resultAddon->Results,
-                    out var directPrice,
-                    out var directRowText,
-                    out var hasDirectRenderer))
-            {
-                unitPrice = directPrice;
-                rawFirstRowText = directRowText;
-                priceSource = "AddonItemSearchResult.Results";
-                return true;
-            }
-
-            foundRowRenderer |= hasDirectRenderer;
-            if (!string.IsNullOrWhiteSpace(directRowText))
-            {
-                rawFirstRowText = directRowText;
-            }
+            return resultAddon->Results;
         }
 
-        // 3. Backup UI path: scan resultAddon->AtkUnitBase.UldManager.NodeList for ComponentType.List.
         var uldNodeList = resultAddon->AtkUnitBase.UldManager.NodeList;
         if (uldNodeList != null)
         {
@@ -2843,85 +2901,136 @@ public sealed unsafe class GameInteractionService
                 }
 
                 var compNode = (AtkComponentNode*)node;
-                if (compNode->Component == null || compNode->Component->GetComponentType() != ComponentType.List)
+                if (compNode->Component != null && compNode->Component->GetComponentType() == ComponentType.List)
                 {
-                    continue;
-                }
-
-                var list = (AtkComponentList*)compNode->Component;
-                if (list == resultAddon->Results)
-                {
-                    continue;
-                }
-
-                if (resultsLen <= 0 && list->ListLength > 0)
-                {
-                    resultsLen = list->ListLength;
-                }
-
-                if (TryExtractLowestPriceFromList(
-                        list,
-                        out var fallbackPrice,
-                        out var fallbackRowText,
-                        out var hasFallbackRenderer))
-                {
-                    unitPrice = fallbackPrice;
-                    rawFirstRowText = fallbackRowText;
-                    priceSource = "AddonItemSearchResult.UldList";
-                    return true;
-                }
-
-                foundRowRenderer |= hasFallbackRenderer;
-                if (string.IsNullOrWhiteSpace(rawFirstRowText) && !string.IsNullOrWhiteSpace(fallbackRowText))
-                {
-                    rawFirstRowText = fallbackRowText;
+                    var list = (AtkComponentList*)compNode->Component;
+                    if (list->ListLength > 0)
+                    {
+                        return list;
+                    }
                 }
             }
         }
 
-        if (!foundRowRenderer || (string.IsNullOrWhiteSpace(rawFirstRowText) && proxyWaiting))
+        return resultAddon->Results;
+    }
+
+    private static bool IsOwnRetainerListingRow(
+        InfoProxyItemSearch* proxy,
+        int proxyValidCount,
+        AtkComponentList* uiList,
+        int rowIndex,
+        HashSet<ulong> ownRetainerIds,
+        HashSet<string> ownRetainerNames)
+    {
+        if (ownRetainerIds.Count == 0 && ownRetainerNames.Count == 0)
         {
-            waitingForListings = true;
+            return false;
+        }
+
+        if (proxy != null && rowIndex >= 0 && rowIndex < proxyValidCount)
+        {
+            try
+            {
+                var item = proxy->Listings[rowIndex];
+                if (ownRetainerIds.Count > 0 && item.RetainerId != 0 && ownRetainerIds.Contains(item.RetainerId))
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // Fall back to UI row text inspection below.
+            }
+        }
+
+        if (ownRetainerNames.Count > 0 &&
+            uiList != null &&
+            uiList->ItemRendererList != null &&
+            rowIndex >= 0 &&
+            rowIndex < uiList->ListLength)
+        {
+            var renderer = uiList->ItemRendererList[rowIndex].AtkComponentListItemRenderer;
+            if (renderer != null)
+            {
+                var parts = new List<string>();
+                CollectVisibleTextsFromComponent(&renderer->AtkComponentButton.AtkComponentBase, parts, depth: 0, maxDepth: 4);
+                foreach (var part in parts)
+                {
+                    if (!string.IsNullOrWhiteSpace(part) && ownRetainerNames.Contains(part.Trim()))
+                    {
+                        return true;
+                    }
+                }
+            }
         }
 
         return false;
     }
 
-    private static bool TryExtractLowestPriceFromList(
-        AtkComponentList* list,
-        out int bestPrice,
-        out string rawFirstRowText,
-        out bool hasFirstRenderer)
+    private static bool TryReadMarketRowPrice(
+        InfoProxyItemSearch* proxy,
+        int proxyValidCount,
+        AtkComponentList* uiList,
+        int rowIndex,
+        out int unitPrice,
+        out string priceSource,
+        out string rawRowText,
+        out bool hasRenderer)
     {
-        bestPrice = 0;
-        rawFirstRowText = string.Empty;
-        hasFirstRenderer = false;
+        unitPrice = 0;
+        priceSource = string.Empty;
+        rawRowText = string.Empty;
+        hasRenderer = false;
 
-        if (list == null || list->ListLength <= 0 || list->ItemRendererList == null)
+        if (proxy != null && rowIndex >= 0 && rowIndex < proxyValidCount)
         {
-            return false;
-        }
-
-        var firstRenderer = list->ItemRendererList[0].AtkComponentListItemRenderer;
-        if (firstRenderer == null)
-        {
-            return false;
-        }
-
-        hasFirstRenderer = true;
-        var rowComp = &firstRenderer->AtkComponentButton.AtkComponentBase;
-        rawFirstRowText = ExtractAllTextFromComponent(rowComp, maxDepth: 4);
-        var prices = ExtractNumericCandidatesFromComponent(rowComp, maxDepth: 4);
-
-        foreach (var candidate in prices)
-        {
-            if (candidate >= 10 && (bestPrice == 0 || candidate < bestPrice))
+            try
             {
-                bestPrice = candidate;
+                var rawPrice = proxy->Listings[rowIndex].UnitPrice;
+                if (rawPrice > 0 && rawPrice <= int.MaxValue)
+                {
+                    unitPrice = (int)rawPrice;
+                    priceSource = "InfoProxyItemSearch";
+                    hasRenderer = true;
+                    return true;
+                }
+            }
+            catch
+            {
+                // Fall back to UI row parsing below.
             }
         }
 
-        return bestPrice >= 10;
+        if (uiList != null &&
+            uiList->ItemRendererList != null &&
+            rowIndex >= 0 &&
+            rowIndex < uiList->ListLength)
+        {
+            var renderer = uiList->ItemRendererList[rowIndex].AtkComponentListItemRenderer;
+            if (renderer != null)
+            {
+                hasRenderer = true;
+                var rowComp = &renderer->AtkComponentButton.AtkComponentBase;
+                rawRowText = ExtractAllTextFromComponent(rowComp, maxDepth: 4);
+                var candidates = ExtractNumericCandidatesFromComponent(rowComp, maxDepth: 4);
+                foreach (var candidate in candidates)
+                {
+                    if (candidate >= 10 && (unitPrice == 0 || candidate < unitPrice))
+                    {
+                        unitPrice = candidate;
+                    }
+                }
+
+                if (unitPrice >= 10)
+                {
+                    priceSource = "AddonItemSearchResult.Results";
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static string ExtractAllTextFromComponent(AtkComponentBase* comp, int maxDepth = 4)

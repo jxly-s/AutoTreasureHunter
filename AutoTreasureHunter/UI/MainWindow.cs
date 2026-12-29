@@ -16,6 +16,7 @@ public sealed class MainWindow : Window
     private sealed record AetheryteOption(uint Id, string DisplayLabel);
 
     private static readonly string[] TabLabels = ["主控台", "插件配置", "跨服账本"];
+    private static readonly string[] NavBackendLabels = ["自动选择（优先 vnavmesh）", "vnavmesh", "Navex"];
     private static readonly string VersionTag = BuildVersionTag();
     private static readonly MapTier[] AllMapTiers = Enum.GetValues<MapTier>();
 
@@ -45,12 +46,20 @@ public sealed class MainWindow : Window
     private readonly NotificationService _notificationService;
     private readonly StatsService _stats;
     private readonly CrossWorldMarketService _crossWorldMarket;
+    private readonly NavigationRouter? _nav;
 
     private IReadOnlyList<PluginStatusEntry> _cachedStatuses = [];
+    private IReadOnlyList<DependencyCheckRow> _cachedDepRows = [];
     private DateTime _lastDependencyRefreshUtc = DateTime.MinValue;
     private int _lastRenderedLogCount;
     private bool _autoScrollLogs = true;
     private int _activeTab;
+
+    private bool _isCollapsed;
+    private float _expandedWindowHeight = 720f;
+    private float _lastWindowWidth = 640f;
+    private float _collapsedWindowHeight = 116f;
+    private bool _pendingCollapseResize;
 
     private IReadOnlyList<GearsetInfo> _cachedGearsets = [];
     private bool _gearsetsInitialized;
@@ -70,7 +79,8 @@ public sealed class MainWindow : Window
         GearsetService gearsetService,
         NotificationService notificationService,
         StatsService stats,
-        CrossWorldMarketService? crossWorldMarket = null)
+        CrossWorldMarketService? crossWorldMarket = null,
+        NavigationRouter? nav = null)
         : base("AutoTreasureHunter###ATH_MainWindow")
     {
         ArgumentNullException.ThrowIfNull(pluginInterface);
@@ -91,6 +101,7 @@ public sealed class MainWindow : Window
         _notificationService = notificationService;
         _stats = stats;
         _crossWorldMarket = crossWorldMarket ?? new CrossWorldMarketService(config);
+        _nav = nav;
 
         Flags = ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
         Size = new Vector2(640, 720);
@@ -116,6 +127,25 @@ public sealed class MainWindow : Window
     public override void PreDraw()
     {
         AthTheme.Push();
+        if (_isCollapsed)
+        {
+            var targetCollapsedH = MathF.Max(88f, _collapsedWindowHeight);
+            SizeConstraints = new WindowSizeConstraints
+            {
+                MinimumSize = new Vector2(540f, 88f),
+                MaximumSize = new Vector2(1600f, targetCollapsedH),
+            };
+            Flags |= ImGuiWindowFlags.NoResize;
+        }
+        else
+        {
+            SizeConstraints = new WindowSizeConstraints
+            {
+                MinimumSize = new Vector2(540f, 520f),
+                MaximumSize = new Vector2(1600f, 1400f),
+            };
+            Flags &= ~ImGuiWindowFlags.NoResize;
+        }
     }
 
     public override void PostDraw()
@@ -125,12 +155,57 @@ public sealed class MainWindow : Window
 
     public override void Draw()
     {
+        var currentSize = ImGui.GetWindowSize();
+        if (currentSize.X >= 540f)
+        {
+            _lastWindowWidth = currentSize.X;
+        }
+
+        if (!_isCollapsed && currentSize.Y >= 520f)
+        {
+            _expandedWindowHeight = currentSize.Y;
+        }
+
+        if (_pendingCollapseResize)
+        {
+            var targetH = _isCollapsed
+                ? MathF.Max(88f, _collapsedWindowHeight)
+                : MathF.Max(520f, _expandedWindowHeight);
+            ImGui.SetWindowSize(new Vector2(MathF.Max(540f, _lastWindowWidth), targetH), ImGuiCond.Always);
+            _pendingCollapseResize = false;
+        }
+        else if (_isCollapsed)
+        {
+            var targetH = MathF.Max(88f, _collapsedWindowHeight);
+            if (MathF.Abs(currentSize.Y - targetH) > 1.5f)
+            {
+                ImGui.SetWindowSize(new Vector2(MathF.Max(540f, _lastWindowWidth), targetH), ImGuiCond.Always);
+            }
+        }
+
         AthTheme.DrawTopAccentStrip();
         AthTheme.DrawCustomHeader(
             "AutoTreasureHunter",
             VersionTag,
             "单人自动挖宝 · 跨服比价 · 宝物库下底调度器",
-            () => IsOpen = false);
+            () => IsOpen = false,
+            isCollapsed: _isCollapsed,
+            onToggleCollapse: ToggleCollapsedMode);
+
+        if (_isCollapsed)
+        {
+            ImGui.Spacing();
+            DrawCollapsedFlowBar();
+            var measuredCollapsedH = MathF.Ceiling(ImGui.GetCursorPosY() + ImGui.GetStyle().WindowPadding.Y + 2f);
+            var clampedCollapsedH = Math.Clamp(measuredCollapsedH, 88f, 180f);
+            if (MathF.Abs(clampedCollapsedH - _collapsedWindowHeight) > 1f)
+            {
+                _collapsedWindowHeight = clampedCollapsedH;
+                ImGui.SetWindowSize(new Vector2(MathF.Max(540f, _lastWindowWidth), _collapsedWindowHeight), ImGuiCond.Always);
+            }
+
+            return;
+        }
 
         ImGui.Spacing();
         _activeTab = AthTheme.DrawSegmentedTabs("##ATH_SegTabs", TabLabels, _activeTab);
@@ -148,6 +223,153 @@ public sealed class MainWindow : Window
                 DrawCrossWorldTab();
                 break;
         }
+    }
+
+    private void ToggleCollapsedMode()
+    {
+        var currentSize = ImGui.GetWindowSize();
+        if (currentSize.X >= 540f)
+        {
+            _lastWindowWidth = currentSize.X;
+        }
+
+        if (!_isCollapsed && currentSize.Y >= 520f)
+        {
+            _expandedWindowHeight = currentSize.Y;
+        }
+
+        _isCollapsed = !_isCollapsed;
+        _pendingCollapseResize = true;
+    }
+
+    private void DrawCollapsedFlowBar()
+    {
+        if (AthTheme.BeginCard("##ATH_CollapsedFlowCard", height: 48f))
+        {
+            var state = _stateMachine.CurrentState;
+            var (stateColor, stateBg) = state switch
+            {
+                HuntState.Idle or HuntState.Stopped => (AthTheme.TextMuted, new Vector4(0.58f, 0.64f, 0.73f, 0.14f)),
+                HuntState.Paused => (AthTheme.Amber, new Vector4(0.98f, 0.75f, 0.14f, 0.16f)),
+                HuntState.DeathRecoveryWaitZone or HuntState.DeathRecoveryReturnHome => (AthTheme.Rose, new Vector4(0.98f, 0.44f, 0.52f, 0.16f)),
+                HuntState.GlobalCombatInterrupt or HuntState.FieldCombat or HuntState.DungeonCombat => (AthTheme.Sky, new Vector4(0.38f, 0.78f, 0.98f, 0.16f)),
+                _ => (AthTheme.Emerald, new Vector4(0.20f, 0.83f, 0.60f, 0.16f)),
+            };
+
+            const float rowH = 26f;
+            AthTheme.DrawPillBadge(state.GetDisplayName(), stateColor, stateBg, withDot: true, alignHeight: rowH);
+
+            var isRunning = _stateMachine.IsRunning;
+            var isPaused = _stateMachine.IsPaused;
+            var canStart = !isRunning && !isPaused;
+            var rightButtonsWidth = canStart ? 62f : 128f;
+
+            var summaryColor = AthTheme.TextMuted;
+            string summaryText;
+            if (!string.IsNullOrWhiteSpace(_stateMachine.LastPauseReason))
+            {
+                summaryText = $"! {_stateMachine.LastPauseReason.Trim()}";
+                summaryColor = AthTheme.Amber;
+            }
+            else if (_stateMachine.ActiveTarget is { } target)
+            {
+                summaryText = $"{target.ZoneName} ({target.WorldPosition.X:F1}, {target.WorldPosition.Z:F1})";
+                summaryColor = AthTheme.Sky;
+            }
+            else
+            {
+                var logs = _stats.GetLogsSnapshot();
+                if (logs.Count > 0)
+                {
+                    summaryText = StripLogTimestamp(logs[^1]);
+                    summaryColor = AthTheme.TextPrimary;
+                }
+                else
+                {
+                    summaryText = "就绪，点击右侧启动自动挖宝";
+                }
+            }
+
+            ImGui.SameLine(0, 8f);
+            var textStartPos = ImGui.GetCursorScreenPos();
+            var rightAnchorLocalX = MathF.Max(ImGui.GetCursorPosX() + 40f, ImGui.GetWindowContentRegionMax().X - rightButtonsWidth);
+            var clipMaxX = ImGui.GetWindowPos().X + rightAnchorLocalX - 8f;
+            if (clipMaxX > textStartPos.X + 20f)
+            {
+                var draw = ImGui.GetWindowDrawList();
+                var textY = textStartPos.Y + (rowH - ImGui.GetTextLineHeight()) * 0.5f;
+                draw.PushClipRect(textStartPos, new Vector2(clipMaxX, textStartPos.Y + rowH), true);
+                draw.AddText(new Vector2(textStartPos.X, textY), ImGui.ColorConvertFloat4ToU32(summaryColor), summaryText);
+                draw.PopClipRect();
+            }
+
+            ImGui.SameLine(rightAnchorLocalX);
+            if (canStart)
+            {
+                if (AthTheme.DrawSemanticButton(
+                        "启动##ATH_ColStart",
+                        AthTheme.EmeraldBg,
+                        AthTheme.EmeraldHover,
+                        new Vector4(0.20f, 0.83f, 0.60f, 0.55f),
+                        new Vector2(58f, rowH)))
+                {
+                    _stateMachine.Start();
+                }
+            }
+            else
+            {
+                var pauseLabel = isPaused ? "继续##ATH_ColPause" : "暂停##ATH_ColPause";
+                if (AthTheme.DrawSemanticButton(
+                        pauseLabel,
+                        isPaused ? AthTheme.AmberBg : AthTheme.BgCardAlt,
+                        isPaused ? new Vector4(0.68f, 0.47f, 0.10f, 1.0f) : new Vector4(0.15f, 0.20f, 0.29f, 1.0f),
+                        isPaused ? new Vector4(0.98f, 0.75f, 0.14f, 0.55f) : AthTheme.BorderCard,
+                        new Vector2(58f, rowH)))
+                {
+                    if (isPaused)
+                    {
+                        _stateMachine.Resume();
+                    }
+                    else
+                    {
+                        _stateMachine.Pause("用户手动点击暂停");
+                    }
+                }
+
+                ImGui.SameLine(0, 6f);
+                if (AthTheme.DrawSemanticButton(
+                        "停止##ATH_ColStop",
+                        AthTheme.RoseBg,
+                        AthTheme.RoseHover,
+                        new Vector4(0.98f, 0.44f, 0.52f, 0.55f),
+                        new Vector2(58f, rowH)))
+                {
+                    _stateMachine.Stop("用户手动点击停止");
+                }
+            }
+        }
+
+        AthTheme.EndCard();
+    }
+
+    private static string StripLogTimestamp(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = line.Trim();
+        if (trimmed.StartsWith('['))
+        {
+            var closeIdx = trimmed.IndexOf(']');
+            if (closeIdx > 0 && closeIdx + 1 < trimmed.Length)
+            {
+                return trimmed[(closeIdx + 1)..].TrimStart();
+            }
+        }
+
+        return trimmed;
     }
 
     // =========================================================================
@@ -330,90 +552,132 @@ public sealed class MainWindow : Window
 
     private void DrawDependencyStripCard()
     {
-        if ((DateTime.UtcNow - _lastDependencyRefreshUtc).TotalSeconds >= 1.0 || _cachedStatuses.Count == 0)
+        if ((DateTime.UtcNow - _lastDependencyRefreshUtc).TotalSeconds >= 1.0 || _cachedDepRows.Count == 0)
         {
             _cachedStatuses = _dependencyChecker.GetAllStatuses();
+            _cachedDepRows = _dependencyChecker.EvaluateDependencyRows(_config);
             _lastDependencyRefreshUtc = DateTime.UtcNow;
         }
 
-        var visibleEntries = new List<PluginStatusEntry>();
-        foreach (var entry in _cachedStatuses)
+        var hasMissing = false;
+        var hasWarning = false;
+        foreach (var r in _cachedDepRows)
         {
-            var isSelectedCombat = (entry.InternalName == "RotationSolver" && _config.CombatPlugin == CombatPluginType.RSR) ||
-                                   (entry.InternalName == "AEAssist" && _config.CombatPlugin == CombatPluginType.AEAssist) ||
-                                   (entry.InternalName == "WrathCombo" && _config.CombatPlugin == CombatPluginType.WrathCombo);
-            var isRequiredNow = entry.Category == DependencyCategory.Required ||
-                                isSelectedCombat ||
-                                (entry.Category == DependencyCategory.BossModAi && _config.EnableBossModAi);
-
-            if (entry.IsLoaded || isRequiredNow)
+            if (r.State == DependencyCheckState.Missing)
             {
-                visibleEntries.Add(entry);
+                hasMissing = true;
+            }
+            else if (r.State == DependencyCheckState.Warning)
+            {
+                hasWarning = true;
             }
         }
 
-        // Estimate row wrap count to avoid clipping pills on narrow windows.
-        var estAvail = MathF.Max(220f, ImGui.GetContentRegionAvail().X - 24f);
-        var estCursorX = 0f;
-        var estRows = 1;
-        foreach (var entry in visibleEntries)
+        if (AthTheme.BeginAutoCard("##ATH_DepStrip", initialHeight: 184f))
         {
-            var pillW = ImGui.CalcTextSize(entry.InternalName).X + 27f + 6f;
-            if (estCursorX > 0f && estCursorX + pillW > estAvail)
+            var frameH = ImGui.GetFrameHeight();
+            AthTheme.DrawCardTitle("插件检查", AthTheme.Gold, alignToFrame: true);
+
+            ImGui.SameLine(0, 10f);
+            if (ImGui.SmallButton("立即重检"))
             {
-                estRows++;
-                estCursorX = pillW;
+                _cachedStatuses = _dependencyChecker.GetAllStatuses();
+                _cachedDepRows = _dependencyChecker.EvaluateDependencyRows(_config);
+                _lastDependencyRefreshUtc = DateTime.UtcNow;
+            }
+
+            ImGui.SameLine(0, 8f);
+            var (overallText, overallCol, overallBg) = hasMissing
+                ? ("请检查下方标出项", AthTheme.Rose, new Vector4(0.98f, 0.44f, 0.52f, 0.16f))
+                : hasWarning
+                    ? ("请检查下方标出项", AthTheme.Amber, new Vector4(0.98f, 0.75f, 0.14f, 0.16f))
+                    : ("全部必选已就绪", AthTheme.Emerald, new Vector4(0.20f, 0.83f, 0.60f, 0.14f));
+            AthTheme.DrawPillBadge(overallText, overallCol, overallBg, withDot: true, alignHeight: frameH);
+
+            var resetBtnW = ImGui.CalcTextSize("重置统计").X + ImGui.GetStyle().FramePadding.X * 2f;
+            var rightX = ImGui.GetWindowContentRegionMax().X - resetBtnW;
+            if (rightX > ImGui.GetCursorPosX() + 8f)
+            {
+                ImGui.SameLine(rightX);
             }
             else
             {
-                estCursorX += pillW;
+                ImGui.SameLine(0, 8f);
             }
-        }
 
-        var depCardHeight = 46f + estRows * 28f;
-        if (AthTheme.BeginCard("##ATH_DepStrip", height: depCardHeight))
-        {
-            AthTheme.DrawCardTitle("联动插件", AthTheme.Gold);
-            ImGui.SameLine(MathF.Max(140f, ImGui.GetContentRegionMax().X - 76f));
             if (ImGui.SmallButton("重置统计"))
             {
                 _stats.ResetStats();
             }
 
-            var availX = ImGui.GetWindowPos().X + ImGui.GetWindowContentRegionMax().X;
-            var first = true;
-            foreach (var entry in visibleEntries)
+            ImGui.Spacing();
+            var rowH = MathF.Max(frameH, ImGui.GetTextLineHeight() + 6f);
+            var tableInnerH = 28f + (_cachedDepRows.Count * (rowH + 6f)) + 10f;
+
+            ImGui.PushStyleColor(ImGuiCol.ChildBg, AthTheme.BgTerminal);
+            ImGui.PushStyleColor(ImGuiCol.Border, AthTheme.BorderSubtle);
+            ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 8f);
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f, 6f));
+            if (ImGui.BeginChild("##ATH_DepTableWrap", new Vector2(0, tableInnerH), true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
             {
-                var col = entry.IsLoaded ? AthTheme.Emerald : AthTheme.Rose;
-                var bg = entry.IsLoaded
-                    ? new Vector4(0.20f, 0.83f, 0.60f, 0.12f)
-                    : new Vector4(0.98f, 0.44f, 0.52f, 0.14f);
-                var shortName = entry.InternalName;
-                var estW = ImGui.CalcTextSize(shortName).X + 27f;
-
-                if (!first)
+                const ImGuiTableFlags tableFlags = ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.PadOuterX;
+                if (ImGui.BeginTable("##ATH_DepCheckTable", 5, tableFlags))
                 {
-                    var nextX = ImGui.GetItemRectMax().X + 6f + estW;
-                    if (nextX < availX)
+                    ImGui.TableSetupColumn("功能 / 插件", ImGuiTableColumnFlags.WidthFixed, 148f);
+                    ImGui.TableSetupColumn("类型", ImGuiTableColumnFlags.WidthFixed, 44f);
+                    ImGui.TableSetupColumn("状态", ImGuiTableColumnFlags.WidthFixed, 76f);
+                    ImGui.TableSetupColumn("版本", ImGuiTableColumnFlags.WidthFixed, 68f);
+                    ImGui.TableSetupColumn("说明", ImGuiTableColumnFlags.WidthStretch);
+                    ImGui.TableHeadersRow();
+
+                    foreach (var row in _cachedDepRows)
                     {
-                        ImGui.SameLine(0, 6f);
+                        ImGui.TableNextRow();
+
+                        ImGui.TableNextColumn();
+                        ImGui.AlignTextToFramePadding();
+                        AthTheme.DrawColoredText(AthTheme.TextPrimary, row.PluginSummary);
+
+                        ImGui.TableNextColumn();
+                        ImGui.AlignTextToFramePadding();
+                        AthTheme.DrawColoredText(row.IsRequired ? AthTheme.Gold : AthTheme.TextDim, row.IsRequired ? "必选" : "可选");
+
+                        ImGui.TableNextColumn();
+                        var (pillCol, pillBg) = row.State switch
+                        {
+                            DependencyCheckState.Ready => (AthTheme.Emerald, new Vector4(0.20f, 0.83f, 0.60f, 0.14f)),
+                            DependencyCheckState.Warning => (AthTheme.Amber, new Vector4(0.98f, 0.75f, 0.14f, 0.16f)),
+                            DependencyCheckState.Missing => (AthTheme.Rose, new Vector4(0.98f, 0.44f, 0.52f, 0.16f)),
+                            _ => (AthTheme.TextDim, new Vector4(1f, 1f, 1f, 0.05f)),
+                        };
+                        AthTheme.DrawPillBadge(row.StateLabel, pillCol, pillBg, withDot: true, alignHeight: frameH);
+
+                        ImGui.TableNextColumn();
+                        ImGui.AlignTextToFramePadding();
+                        AthTheme.DrawColoredText(AthTheme.TextMuted, row.VersionText);
+
+                        ImGui.TableNextColumn();
+                        ImGui.AlignTextToFramePadding();
+                        var noteCol = row.State switch
+                        {
+                            DependencyCheckState.Warning => AthTheme.Amber,
+                            DependencyCheckState.Missing => AthTheme.Rose,
+                            DependencyCheckState.Ready => AthTheme.TextMuted,
+                            _ => AthTheme.TextDim,
+                        };
+                        AthTheme.DrawColoredText(noteCol, row.Note);
                     }
-                }
 
-                AthTheme.DrawPillBadge(shortName, col, bg, withDot: true);
-                if (ImGui.IsItemHovered())
-                {
-                    ImGui.BeginTooltip();
-                    ImGui.TextUnformatted(entry.DisplayName);
-                    AthTheme.DrawColoredText(col, entry.StatusText);
-                    ImGui.EndTooltip();
+                    ImGui.EndTable();
                 }
-
-                first = false;
             }
+
+            ImGui.EndChild();
+            ImGui.PopStyleVar(2);
+            ImGui.PopStyleColor(2);
         }
 
-        AthTheme.EndCard();
+        AthTheme.EndAutoCard();
     }
 
     private void DrawLogsCard()
@@ -1000,9 +1264,32 @@ public sealed class MainWindow : Window
 
     private void DrawCombatCard()
     {
-        if (AthTheme.BeginAutoCard("##ATH_CfgCombat", initialHeight: 112f))
+        if (AthTheme.BeginAutoCard("##ATH_CfgCombat", initialHeight: 148f))
         {
-            AthTheme.DrawCardTitle("4. 战斗循环与 AI 走位设置");
+            AthTheme.DrawCardTitle("4. 寻路导航与战斗设置");
+
+            var navBackendIdx = Math.Clamp((int)_config.NavBackend, 0, NavBackendLabels.Length - 1);
+            ImGui.SetNextItemWidth(280f);
+            if (ImGui.BeginCombo("寻路导航插件", NavBackendLabels[navBackendIdx]))
+            {
+                for (var i = 0; i < NavBackendLabels.Length; i++)
+                {
+                    if (ImGui.Selectable(NavBackendLabels[i], navBackendIdx == i))
+                    {
+                        var nextBackend = (NavBackendKind)i;
+                        if (_config.NavBackend != nextBackend)
+                        {
+                            _nav?.Stop();
+                            _config.NavBackend = nextBackend;
+                            SaveConfig();
+                            _lastDependencyRefreshUtc = DateTime.MinValue;
+                        }
+                    }
+                }
+
+                ImGui.EndCombo();
+            }
+
             ImGui.SetNextItemWidth(280f);
             if (ImGui.BeginCombo("自动循环战斗插件", GetCombatPluginLabel(_config.CombatPlugin)))
             {
@@ -1012,6 +1299,7 @@ public sealed class MainWindow : Window
                     {
                         _config.CombatPlugin = type;
                         SaveConfig();
+                        _lastDependencyRefreshUtc = DateTime.MinValue;
                     }
                 }
 
@@ -1023,6 +1311,7 @@ public sealed class MainWindow : Window
             {
                 _config.EnableBossModAi = enableBmAi;
                 SaveConfig();
+                _lastDependencyRefreshUtc = DateTime.MinValue;
             }
         }
 

@@ -66,7 +66,7 @@ public sealed class HuntStateMachine : IDisposable
     private readonly IPluginLog _log;
 
     private readonly TreasureMapResolver _mapResolver;
-    private readonly VnavmeshIpc _vnavmesh;
+    private readonly NavigationRouter _nav;
     private readonly LifestreamIpc _lifestream;
     private readonly CombatOrchestrator _combat;
     private readonly PluginDependencyChecker _dependencyChecker;
@@ -123,6 +123,11 @@ public sealed class HuntStateMachine : IDisposable
     private bool _marketResultDiagLogged;
     private MarketBuyAttemptStatus _lastMarketBuyStatus = MarketBuyAttemptStatus.WaitingForListings;
     private string _lastMarketBuyDiag = string.Empty;
+    private int _marketListingStartIndex;
+    private int _marketLastClickedListingIndex = -1;
+    private int _marketSameListingClickCount;
+    private DateTime _marketLastListingClickUtc = DateTime.MinValue;
+    private int _marketLastClickBagCount;
 
     // Saddlebag window & item sync transient tracking
     private DateTime _saddlebagWindowOpenedUtc = DateTime.MinValue;
@@ -134,6 +139,8 @@ public sealed class HuntStateMachine : IDisposable
     private int _saddlebagWithdrawFailCount;
     private bool _saddlebagMoveDispatched;
     private string _lastSaddlebagContextDiag = string.Empty;
+    private bool _saddlebagVerifiedEmptyThisCycle;
+    private int _saddlebagProbeFailCount;
 
     // Safe approach progress / stall fallback tracking
     private ulong _approachTargetObjectId;
@@ -270,6 +277,51 @@ public sealed class HuntStateMachine : IDisposable
         WatchdogService watchdog,
         IDutyState? dutyState,
         CrossWorldMarketService? crossWorldMarket = null)
+        : this(
+            config,
+            clientState,
+            objectTable,
+            condition,
+            dataManager,
+            targetManager,
+            log,
+            mapResolver,
+            new NavigationRouter(config, vnavmesh, new NavexIpc(Svc.PluginInterface, log)),
+            lifestream,
+            combat,
+            dependencyChecker,
+            inventory,
+            gearset,
+            interaction,
+            notification,
+            stats,
+            watchdog,
+            dutyState,
+            crossWorldMarket)
+    {
+    }
+
+    public HuntStateMachine(
+        Configuration config,
+        IClientState clientState,
+        IObjectTable objectTable,
+        ICondition condition,
+        IDataManager dataManager,
+        ITargetManager targetManager,
+        IPluginLog log,
+        TreasureMapResolver mapResolver,
+        NavigationRouter nav,
+        LifestreamIpc lifestream,
+        CombatOrchestrator combat,
+        PluginDependencyChecker dependencyChecker,
+        InventoryService inventory,
+        GearsetService gearset,
+        GameInteractionService interaction,
+        NotificationService notification,
+        StatsService stats,
+        WatchdogService watchdog,
+        IDutyState? dutyState,
+        CrossWorldMarketService? crossWorldMarket = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(clientState);
@@ -279,7 +331,7 @@ public sealed class HuntStateMachine : IDisposable
         ArgumentNullException.ThrowIfNull(targetManager);
         ArgumentNullException.ThrowIfNull(log);
         ArgumentNullException.ThrowIfNull(mapResolver);
-        ArgumentNullException.ThrowIfNull(vnavmesh);
+        ArgumentNullException.ThrowIfNull(nav);
         ArgumentNullException.ThrowIfNull(lifestream);
         ArgumentNullException.ThrowIfNull(combat);
         ArgumentNullException.ThrowIfNull(dependencyChecker);
@@ -299,7 +351,7 @@ public sealed class HuntStateMachine : IDisposable
         _dutyState = dutyState ?? Svc.DutyState;
         _log = log;
         _mapResolver = mapResolver;
-        _vnavmesh = vnavmesh;
+        _nav = nav;
         _lifestream = lifestream;
         _combat = combat;
         _dependencyChecker = dependencyChecker;
@@ -511,7 +563,7 @@ public sealed class HuntStateMachine : IDisposable
             {
                 _interruptedState = _currentState;
                 _stats.AddLog($"野外遭遇敌袭，打断 [{_currentState.GetDisplayName()}] 进入迎战状态。");
-                _vnavmesh.Stop();
+                _nav.Stop();
                 _lifestream.Abort();
                 if (IsMounted())
                 {
@@ -725,6 +777,8 @@ public sealed class HuntStateMachine : IDisposable
         ResetMarketResultTracking();
         ResetSaddlebagTracking();
         _saddlebagWithdrawFailCount = 0;
+        _saddlebagVerifiedEmptyThisCycle = false;
+        _saddlebagProbeFailCount = 0;
         ResetApproachTracking();
         _fieldTeleportCompleted = false;
         _chocoboSummonAttempts = 0;
@@ -778,11 +832,11 @@ public sealed class HuntStateMachine : IDisposable
 
         try
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
         }
         catch (Exception ex)
         {
-            _log.Debug(ex, "vnavmesh.Stop ignored error during halt.");
+            _log.Debug(ex, $"{_nav.ActiveBackendName}.Stop ignored error during halt.");
         }
 
         if (abortLifestream)
@@ -811,6 +865,12 @@ public sealed class HuntStateMachine : IDisposable
             ResetApproachTracking();
             _highLowDeclineAttempts = 0;
             _wasHighLowActive = false;
+
+            if (nextState == HuntState.PreCheckBagAndDurability)
+            {
+                _saddlebagVerifiedEmptyThisCycle = false;
+                _saddlebagProbeFailCount = 0;
+            }
 
             if (nextState == HuntState.DungeonWaitZoneSettle)
             {
@@ -1099,17 +1159,17 @@ public sealed class HuntStateMachine : IDisposable
         var attempt = _watchdog.ConsecutiveRescueAttempts;
         _stats.AddLog($"看门狗触发自救 ({attempt}/{WatchdogService.MaxRescueAttempts})：停止寻路 + 跳跃微移重算 [{_currentState.GetDisplayName()}]");
 
-        _vnavmesh.Stop();
+        _nav.Stop();
         TryUseJump();
 
         var player = _objectTable.LocalPlayer;
-        if (player != null && player.IsValid() && !_condition[ConditionFlag.InCombat] && _vnavmesh.IsReady())
+        if (player != null && player.IsValid() && !_condition[ConditionFlag.InCombat] && _nav.IsReady())
         {
             var angle = (float)(Random.Shared.NextDouble() * Math.PI * 2.0);
             var offset = new Vector3(MathF.Cos(angle) * 2.5f, 0f, MathF.Sin(angle) * 2.5f);
             var rawNudge = player.Position + offset;
-            var nudgeTarget = _vnavmesh.PointOnFloor(rawNudge, false, 4f) ?? rawNudge;
-            _vnavmesh.MoveTo(nudgeTarget, fly: _condition[ConditionFlag.InFlight]);
+            var nudgeTarget = _nav.PointOnFloor(rawNudge, false, 4f) ?? rawNudge;
+            _nav.MoveTo(nudgeTarget, fly: _condition[ConditionFlag.InFlight]);
             _rescueNudgeUntilUtc = DateTime.UtcNow.AddSeconds(1.2);
         }
 
@@ -1309,11 +1369,23 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         // Tier 2: Chocobo Saddlebag
-        if (_config.EnableSaddlebagRestock && _inventory.CountInSaddlebag(mapItemId) > 0)
+        if (_config.EnableSaddlebagRestock)
         {
-            _stats.AddLog($"从陆行鸟鞍囊提取 [{tierInfo.DisplayName}] 至主背包...");
-            TransitionTo(HuntState.RestockSaddlebagMove);
-            return;
+            if (_inventory.CountInSaddlebag(mapItemId) > 0)
+            {
+                _stats.AddLog($"从陆行鸟鞍囊提取 [{tierInfo.DisplayName}] 至主背包...");
+                TransitionTo(HuntState.RestockSaddlebagMove);
+                return;
+            }
+
+            if (!_saddlebagVerifiedEmptyThisCycle && _saddlebagProbeFailCount < 2)
+            {
+                _stats.AddLog($"主背包无 [{tierInfo.DisplayName}]，先打开陆行鸟鞍囊同步并检查库存...");
+                ResetSaddlebagTracking();
+                _saddlebagWithdrawFailCount = 0;
+                TransitionTo(HuntState.RestockSaddlebagMove);
+                return;
+            }
         }
 
         // Tier 3/4: Empty Bag & Saddlebag Restock Mode Routing
@@ -1877,7 +1949,8 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        var mapItemId = TreasureMapData.GetTierInfo(_config.SelectedMapTier).ItemId;
+        var tierInfo = TreasureMapData.GetTierInfo(_config.SelectedMapTier);
+        var mapItemId = tierInfo.ItemId;
         if (_inventory.CountInMainBag(mapItemId) > 0)
         {
             if (_interaction.IsSaddlebagWindowOpen())
@@ -1932,6 +2005,23 @@ public sealed class HuntStateMachine : IDisposable
         {
             _interaction.CloseContextMenu();
             _interaction.CloseSaddlebagWindow();
+
+            if (!_inventory.IsSaddlebagLoaded() && _saddlebagContextMismatchCount == 0)
+            {
+                _saddlebagProbeFailCount++;
+                if (_saddlebagProbeFailCount >= 2)
+                {
+                    _saddlebagVerifiedEmptyThisCycle = true;
+                    _stats.AddLog($"连续 {_saddlebagProbeFailCount} 次打开陆行鸟鞍囊均未完成库存同步，本轮跳过鞍囊检查并继续后续补货流程。");
+                    TransitionTo(HuntState.RestockCheck);
+                    return;
+                }
+
+                _stats.AddLog($"打开陆行鸟鞍囊同步库存超时（第 {_saddlebagProbeFailCount}/2 次），重新打开鞍囊重试...");
+                ResetSaddlebagTracking();
+                return;
+            }
+
             _saddlebagWithdrawFailCount++;
             var diagInfo = string.IsNullOrWhiteSpace(_lastSaddlebagContextDiag) ? "无附加诊断" : _lastSaddlebagContextDiag;
             if (_saddlebagWithdrawFailCount >= 3)
@@ -1969,15 +2059,18 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         if (!_inventory.IsSaddlebagLoaded() ||
-            (DateTime.UtcNow - _saddlebagWindowOpenedUtc).TotalSeconds < 0.5)
+            (DateTime.UtcNow - _saddlebagWindowOpenedUtc).TotalSeconds < 0.6)
         {
             return;
         }
 
+        _saddlebagProbeFailCount = 0;
         if (_inventory.CountInSaddlebag(mapItemId) <= 0)
         {
+            _saddlebagVerifiedEmptyThisCycle = true;
             _interaction.CloseContextMenu();
             _interaction.CloseSaddlebagWindow();
+            _stats.AddLog($"已打开陆行鸟鞍囊确认当前无 [{tierInfo.DisplayName}]，继续后续补货流程。");
             TransitionTo(HuntState.RestockCheck);
             return;
         }
@@ -2154,7 +2247,7 @@ public sealed class HuntStateMachine : IDisposable
 
     private void TickRestockMailNavToMoogle()
     {
-        if (IsBetweenAreas() || !_vnavmesh.IsReady())
+        if (IsBetweenAreas() || !_nav.IsReady())
         {
             return;
         }
@@ -2167,8 +2260,8 @@ public sealed class HuntStateMachine : IDisposable
             {
                 if (ShouldIssueGroundMove(1.5, 3.5))
                 {
-                    var dest = _vnavmesh.PointOnFloor(anchor, false, 6f) ?? anchor;
-                    _vnavmesh.MoveTo(dest, fly: false);
+                    var dest = _nav.PointOnFloor(anchor, false, 6f) ?? anchor;
+                    _nav.MoveTo(dest, fly: false);
                     _lastMoveIssuedUtc = DateTime.UtcNow;
                 }
 
@@ -2188,7 +2281,7 @@ public sealed class HuntStateMachine : IDisposable
         var dist = Vector3.Distance(GetPlayerPosition(), moogle.Position);
         if (dist <= 3.4f)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             if (IsMounted())
             {
                 if (CanAttemptAction(0.8))
@@ -2206,8 +2299,8 @@ public sealed class HuntStateMachine : IDisposable
 
         if (ShouldIssueGroundMove(1.5, 3.5))
         {
-            var dest = _vnavmesh.PointOnFloor(moogle.Position, false, 3.5f) ?? moogle.Position;
-            _vnavmesh.MoveTo(dest, fly: false);
+            var dest = _nav.PointOnFloor(moogle.Position, false, 3.5f) ?? moogle.Position;
+            _nav.MoveTo(dest, fly: false);
             _lastMoveIssuedUtc = DateTime.UtcNow;
         }
     }
@@ -2347,6 +2440,8 @@ public sealed class HuntStateMachine : IDisposable
 
                     _interaction.CloseContextMenu();
                     _interaction.CloseSaddlebagWindow();
+                    _saddlebagVerifiedEmptyThisCycle = false;
+                    _saddlebagProbeFailCount = 0;
                     if (_saddlebagMoveDispatched)
                     {
                         _stats.AddLog($"邮箱满载打包 [1/3]：已通过右键菜单将 1 张 [{tierInfo.DisplayName}] 存入陆行鸟鞍囊并确认同步。");
@@ -2441,15 +2536,15 @@ public sealed class HuntStateMachine : IDisposable
                     {
                         if (ShouldIssueGroundMove(1.5, 3.0))
                         {
-                            var dest = _vnavmesh.PointOnFloor(moogle.Position, false, 3.5f) ?? moogle.Position;
-                            _vnavmesh.MoveTo(dest, fly: false);
+                            var dest = _nav.PointOnFloor(moogle.Position, false, 3.5f) ?? moogle.Position;
+                            _nav.MoveTo(dest, fly: false);
                             _lastMoveIssuedUtc = DateTime.UtcNow;
                         }
 
                         return;
                     }
 
-                    _vnavmesh.Stop();
+                    _nav.Stop();
                     if (CanAttemptAction(1.2))
                     {
                         _interaction.InteractWithObject(moogle);
@@ -2702,7 +2797,7 @@ public sealed class HuntStateMachine : IDisposable
 
     private void TickRestockMarketNavToBoard()
     {
-        if (IsBetweenAreas() || !_vnavmesh.IsReady())
+        if (IsBetweenAreas() || !_nav.IsReady())
         {
             return;
         }
@@ -2715,8 +2810,8 @@ public sealed class HuntStateMachine : IDisposable
             {
                 if (ShouldIssueGroundMove(1.5, 3.5))
                 {
-                    var dest = _vnavmesh.PointOnFloor(anchor, false, 6f) ?? anchor;
-                    _vnavmesh.MoveTo(dest, fly: false);
+                    var dest = _nav.PointOnFloor(anchor, false, 6f) ?? anchor;
+                    _nav.MoveTo(dest, fly: false);
                     _lastMoveIssuedUtc = DateTime.UtcNow;
                 }
 
@@ -2736,7 +2831,7 @@ public sealed class HuntStateMachine : IDisposable
         var dist = Vector3.Distance(GetPlayerPosition(), board.Position);
         if (dist <= 3.5f)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             if (IsMounted())
             {
                 if (CanAttemptAction(0.8))
@@ -2754,8 +2849,8 @@ public sealed class HuntStateMachine : IDisposable
 
         if (ShouldIssueGroundMove(1.5, 3.5))
         {
-            var dest = _vnavmesh.PointOnFloor(board.Position, false, 3.5f) ?? board.Position;
-            _vnavmesh.MoveTo(dest, fly: false);
+            var dest = _nav.PointOnFloor(board.Position, false, 3.5f) ?? board.Position;
+            _nav.MoveTo(dest, fly: false);
             _lastMoveIssuedUtc = DateTime.UtcNow;
         }
     }
@@ -2871,6 +2966,8 @@ public sealed class HuntStateMachine : IDisposable
 
                     _interaction.CloseContextMenu();
                     _interaction.CloseSaddlebagWindow();
+                    _saddlebagVerifiedEmptyThisCycle = false;
+                    _saddlebagProbeFailCount = 0;
                     if (_saddlebagMoveDispatched)
                     {
                         _stats.AddLog($"市场满载买图 [1/3]：已购买并通过右键菜单将 1 张 [{tierInfo.DisplayName}] 放入陆行鸟鞍囊（已确认服务端同步）。");
@@ -3050,15 +3147,15 @@ public sealed class HuntStateMachine : IDisposable
                 {
                     if (ShouldIssueGroundMove(1.5, 3.0))
                     {
-                        var dest = _vnavmesh.PointOnFloor(board.Position, false, 3.5f) ?? board.Position;
-                        _vnavmesh.MoveTo(dest, fly: false);
+                        var dest = _nav.PointOnFloor(board.Position, false, 3.5f) ?? board.Position;
+                        _nav.MoveTo(dest, fly: false);
                         _lastMoveIssuedUtc = DateTime.UtcNow;
                     }
 
                     return;
                 }
 
-                _vnavmesh.Stop();
+                _nav.Stop();
                 if (CanAttemptAction(1.2))
                 {
                     _interaction.InteractWithObject(board);
@@ -3136,24 +3233,59 @@ public sealed class HuntStateMachine : IDisposable
             }
 
             var maxUnitPrice = _config.MaxMarketUnitPrice;
+            var curBagCount = _inventory.CountInMainBag(tierInfo.ItemId);
+            if (_marketLastClickedListingIndex >= 0 &&
+                _marketSameListingClickCount >= 2 &&
+                (DateTime.UtcNow - _marketLastListingClickUtc).TotalSeconds >= 1.2 &&
+                curBagCount <= _marketLastClickBagCount)
+            {
+                _stats.AddLog($"市场板第 {_marketLastClickedListingIndex + 1} 项点击未弹出购买确认（可能为自己雇员出售或已售罄），自动跳过并尝试下一项！");
+                _marketListingStartIndex = _marketLastClickedListingIndex + 1;
+                _marketLastClickedListingIndex = -1;
+                _marketSameListingClickCount = 0;
+                _marketLastListingClickUtc = DateTime.MinValue;
+                _marketBuyClickedForCurrentStage = false;
+                _marketResultDiagLogged = false;
+            }
+
             if (CanAttemptAction(1.0))
             {
                 if (_interaction.TryBuyLowestMarketListing(
                         maxUnitPrice,
+                        _marketListingStartIndex,
                         out var unitPrice,
                         out var exceeded,
+                        out var clickedListingIndex,
+                        out var skippedOwnRetainerCount,
                         out var buyStatus,
                         out var buyDiag))
                 {
                     _marketBuyClickedForCurrentStage = true;
                     _marketResultDiagLogged = false;
+                    if (_marketLastClickedListingIndex == clickedListingIndex)
+                    {
+                        _marketSameListingClickCount++;
+                    }
+                    else
+                    {
+                        _marketLastClickedListingIndex = clickedListingIndex;
+                        _marketSameListingClickCount = 1;
+                    }
+
+                    _marketLastListingClickUtc = DateTime.UtcNow;
+                    _marketLastClickBagCount = curBagCount;
+                    if (skippedOwnRetainerCount > 0)
+                    {
+                        _stats.AddLog($"已自动跳过 {skippedOwnRetainerCount} 条自己雇员出售的挂单，改为购买第 {clickedListingIndex + 1} 项（单价 {unitPrice:N0} 金币）。");
+                    }
+
                     if (unitPrice > 0)
                     {
                         _cwLastObservedBuyPrice = unitPrice;
                         var (cwId, cwName, _, _, _) = _crossWorldMarket.GetPlayerWorldInfo();
                         var remLow = unitPrice;
                         var remCnt = 0;
-                        if (_interaction.TryReadMarketRemainingSummary(maxUnitPrice, out var nextLow, out var nextCnt, skipFirstListing: true))
+                        if (_interaction.TryReadMarketRemainingSummary(maxUnitPrice, out var nextLow, out var nextCnt, startIndex: clickedListingIndex + 1))
                         {
                             remLow = nextLow;
                             remCnt = nextCnt;
@@ -3169,12 +3301,15 @@ public sealed class HuntStateMachine : IDisposable
                         }
 
                         _crossWorldMarket.RecordLiveObservation(cwId, cwName, remLow, remCnt, maxUnitPrice);
-                        var limitText = maxUnitPrice > 0 ? $"{maxUnitPrice:N0}" : "不限";
-                        _stats.AddLog($"市场板最低单价 {unitPrice:N0} 金币（上限 {limitText}），已点击购买第 1 项。");
+                        if (skippedOwnRetainerCount == 0)
+                        {
+                            var limitText = maxUnitPrice > 0 ? $"{maxUnitPrice:N0}" : "不限";
+                            _stats.AddLog($"市场板最低单价 {unitPrice:N0} 金币（上限 {limitText}），已点击购买第 {clickedListingIndex + 1} 项。");
+                        }
                     }
-                    else
+                    else if (skippedOwnRetainerCount == 0)
                     {
-                        _stats.AddLog("市场板未解析到单价但无价格上限限制，已直接点击购买第 1 项。");
+                        _stats.AddLog($"市场板未解析到单价但无价格上限限制，已直接点击购买第 {clickedListingIndex + 1} 项。");
                     }
 
                     _watchdog.RecordRescueSuccess();
@@ -3371,6 +3506,11 @@ public sealed class HuntStateMachine : IDisposable
         _marketResultDiagLogged = false;
         _lastMarketBuyStatus = MarketBuyAttemptStatus.WaitingForListings;
         _lastMarketBuyDiag = string.Empty;
+        _marketListingStartIndex = 0;
+        _marketLastClickedListingIndex = -1;
+        _marketSameListingClickCount = 0;
+        _marketLastListingClickUtc = DateTime.MinValue;
+        _marketLastClickBagCount = 0;
     }
 
     private void SetMarketPackStage(MarketPackStage stage)
@@ -3471,6 +3611,8 @@ public sealed class HuntStateMachine : IDisposable
         {
             if (_inventory.CountInSaddlebag(mapItemId) > 0)
             {
+                _saddlebagVerifiedEmptyThisCycle = false;
+                _saddlebagProbeFailCount = 0;
                 _interaction.CloseContextMenu();
                 _interaction.CloseSaddlebagWindow();
                 _stats.AddLog($"打开陆行鸟鞍囊后检测到鞍囊内已有 [{tierInfo.DisplayName}]，关闭鞍囊改为直接解读主背包宝图。");
@@ -3725,14 +3867,14 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (!_vnavmesh.IsReady())
+        if (!_nav.IsReady())
         {
             return;
         }
 
         var rawPos = _activeTarget.WorldPosition;
         var floorPos = MathF.Abs(rawPos.Y) > 0.01f
-            ? _vnavmesh.PointOnFloor(rawPos, false, 8f)
+            ? _nav.PointOnFloor(rawPos, false, 8f)
             : null;
 
         _navDestination = floorPos ?? rawPos;
@@ -3754,7 +3896,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (planarDist < 65f && MathF.Abs(_navDestination.Y) < 0.01f)
         {
-            var snapped = _vnavmesh.PointOnFloor(
+            var snapped = _nav.PointOnFloor(
                 new Vector3(_navDestination.X, playerPos.Y + 25f, _navDestination.Z),
                 false,
                 60f);
@@ -3767,7 +3909,7 @@ public sealed class HuntStateMachine : IDisposable
         var verticalOk = MathF.Abs(_navDestination.Y) < 0.01f || MathF.Abs(playerPos.Y - _navDestination.Y) <= 5.5f;
         if (planarDist <= 3.5f && verticalOk)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             TransitionTo(HuntState.FieldLandAndDismount);
             return;
         }
@@ -3779,9 +3921,9 @@ public sealed class HuntStateMachine : IDisposable
         // Distance > 30m: mount up and force flying navigation.
         if (dist3D > 30f && !IsMounted() && !_condition[ConditionFlag.InCombat])
         {
-            if (_vnavmesh.IsMovingOrPathfinding())
+            if (_nav.IsMovingOrPathfinding())
             {
-                _vnavmesh.Stop();
+                _nav.Stop();
             }
 
             if (!IsCasting() && CanAttemptAction(1.2))
@@ -3795,7 +3937,7 @@ public sealed class HuntStateMachine : IDisposable
         var useFly = dist3D > 30f || IsMounted() || _condition[ConditionFlag.InFlight];
         if (ShouldIssueGroundMove(1.5, 4.0))
         {
-            _vnavmesh.MoveTo(_navDestination, fly: useFly);
+            _nav.MoveTo(_navDestination, fly: useFly);
             _lastMoveIssuedUtc = DateTime.UtcNow;
         }
     }
@@ -3805,12 +3947,12 @@ public sealed class HuntStateMachine : IDisposable
         if (_condition[ConditionFlag.InFlight])
         {
             var playerPos = GetPlayerPosition();
-            var ground = _vnavmesh.PointOnFloor(playerPos, false, 35f);
+            var ground = _nav.PointOnFloor(playerPos, false, 35f);
             if (ground.HasValue && playerPos.Y - ground.Value.Y > 3.5f)
             {
                 if (ShouldIssueGroundMove(1.5, 2.5))
                 {
-                    _vnavmesh.MoveTo(ground.Value, fly: true);
+                    _nav.MoveTo(ground.Value, fly: true);
                     _lastMoveIssuedUtc = DateTime.UtcNow;
                 }
 
@@ -3818,9 +3960,9 @@ public sealed class HuntStateMachine : IDisposable
             }
         }
 
-        if (_vnavmesh.IsMovingOrPathfinding())
+        if (_nav.IsMovingOrPathfinding())
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
         }
 
         if (IsMounted() || _condition[ConditionFlag.InFlight])
@@ -3897,7 +4039,7 @@ public sealed class HuntStateMachine : IDisposable
     {
         if (_condition[ConditionFlag.InCombat])
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             if (IsMounted())
             {
                 _interaction.Dismount();
@@ -3961,7 +4103,7 @@ public sealed class HuntStateMachine : IDisposable
         if (dist <= 3.0f)
         {
             ResetApproachTracking();
-            _vnavmesh.Stop();
+            _nav.Stop();
             if (CanAttemptAction(1.2))
             {
                 var ok = _interaction.InteractWithObject(chest);
@@ -3973,10 +4115,10 @@ public sealed class HuntStateMachine : IDisposable
 
     private void TickFieldCombat()
     {
-        // Strict movement exclusivity: vnavmesh MUST stop so BossMod AI controls dodging cleanly.
-        if (_vnavmesh.IsMovingOrPathfinding())
+        // Strict movement exclusivity: navigation backend MUST stop so BossMod AI controls dodging cleanly.
+        if (_nav.IsMovingOrPathfinding())
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
         }
 
         if (IsMounted())
@@ -4051,7 +4193,7 @@ public sealed class HuntStateMachine : IDisposable
     {
         if (_condition[ConditionFlag.InCombat])
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.FieldCombat, applyActionDelay: false);
             return;
@@ -4071,8 +4213,10 @@ public sealed class HuntStateMachine : IDisposable
         var chest = _interaction.FindFieldTreasureChest();
         if (chest == null)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _stats.RecordMapDug();
+            _saddlebagVerifiedEmptyThisCycle = false;
+            _saddlebagProbeFailCount = 0;
             _portalScanStartedUtc = DateTime.UtcNow;
             _portalRecordedForCurrentMap = false;
             ScheduleActionDelay();
@@ -4089,7 +4233,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_inventory.GetEmptyMainBagSlots() <= 0)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             PauseAndAlert(
                 "背包已满 (0格)",
                 "拾取野外宝箱时检测到主背包剩余空格为 0，已原地暂停（清理背包后点击【继续】即可拾取）。");
@@ -4110,7 +4254,7 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         ResetApproachTracking();
-        _vnavmesh.Stop();
+        _nav.Stop();
         if (CanAttemptAction(1.0))
         {
             _combat.DisengageCombat();
@@ -4206,9 +4350,9 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         ResetApproachTracking();
-        if (_vnavmesh.IsMovingOrPathfinding())
+        if (_nav.IsMovingOrPathfinding())
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
         }
 
         if (CanAttemptAction(1.0))
@@ -4262,7 +4406,7 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         _dutyStartedObservedUtc ??= DateTime.UtcNow;
-        if (!_vnavmesh.IsReady() || (DateTime.UtcNow - _dutyStartedObservedUtc.Value).TotalSeconds < 1.0)
+        if (!_nav.IsReady() || (DateTime.UtcNow - _dutyStartedObservedUtc.Value).TotalSeconds < 1.0)
         {
             return;
         }
@@ -4326,7 +4470,7 @@ public sealed class HuntStateMachine : IDisposable
             _dungeonDiagLogged = false;
             _dungeonEntryPosition = Vector3.Zero;
             ResetDungeonEntryAdvanceTracking();
-            _vnavmesh.Stop();
+            _nav.Stop();
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.DungeonCombat, applyActionDelay: false);
             return;
@@ -4338,7 +4482,7 @@ public sealed class HuntStateMachine : IDisposable
             _dungeonDiagLogged = false;
             _dungeonEntryPosition = Vector3.Zero;
             ResetDungeonEntryAdvanceTracking();
-            _vnavmesh.Stop();
+            _nav.Stop();
             _dungeonObjectiveId = chests[0].GameObjectId;
             _dungeonObjectiveIsAltar = false;
             TransitionTo(HuntState.DungeonMoveToObjective);
@@ -4351,7 +4495,7 @@ public sealed class HuntStateMachine : IDisposable
             _dungeonDiagLogged = false;
             _dungeonEntryPosition = Vector3.Zero;
             ResetDungeonEntryAdvanceTracking();
-            _vnavmesh.Stop();
+            _nav.Stop();
             _dungeonObjectiveId = altar.GameObjectId;
             _dungeonObjectiveIsAltar = true;
             TransitionTo(HuntState.DungeonMoveToObjective);
@@ -4364,7 +4508,7 @@ public sealed class HuntStateMachine : IDisposable
             _dungeonDiagLogged = false;
             _dungeonEntryPosition = Vector3.Zero;
             ResetDungeonEntryAdvanceTracking();
-            _vnavmesh.Stop();
+            _nav.Stop();
             _selectedDoorId = 0;
             TransitionTo(HuntState.DungeonSelectDoor);
             return;
@@ -4376,7 +4520,7 @@ public sealed class HuntStateMachine : IDisposable
             _dungeonDiagLogged = false;
             _dungeonEntryPosition = Vector3.Zero;
             ResetDungeonEntryAdvanceTracking();
-            _vnavmesh.Stop();
+            _nav.Stop();
             _dungeonExitObjectId = exitObj.GameObjectId;
             if (!_dungeonFullClearRecorded)
             {
@@ -4410,7 +4554,7 @@ public sealed class HuntStateMachine : IDisposable
             (MathF.Abs(playerPos.Y - _dungeonEntryPosition.Y) > 4.5f ||
              Vector3.Distance(playerPos, _dungeonEntryPosition) > 28f))
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _dungeonEntryPosition = playerPos;
             ResetDungeonEntryAdvanceTracking();
             _dungeonDiagLogged = false;
@@ -4425,7 +4569,7 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        if (_vnavmesh.IsReady())
+        if (_nav.IsReady())
         {
             var advPos = _interaction.FindDungeonEntryAdvanceTarget(
                 _dungeonBlockedEntryObjectIds,
@@ -4442,7 +4586,7 @@ public sealed class HuntStateMachine : IDisposable
             {
                 var toObjXz = new Vector2(advPos.Value.X - playerPos.X, advPos.Value.Z - playerPos.Z);
                 var dirXz = toObjXz.LengthSquared() > 0.001f ? Vector2.Normalize(toObjXz) : new Vector2(0f, -1f);
-                var snappedPos = _vnavmesh.PointOnFloor(advPos.Value, false, 4f) ?? advPos.Value;
+                var snappedPos = _nav.PointOnFloor(advPos.Value, false, 4f) ?? advPos.Value;
                 SetActiveEntryAdvanceTarget(
                     dirXz,
                     snappedPos,
@@ -4472,7 +4616,7 @@ public sealed class HuntStateMachine : IDisposable
                          ((stallElapsed >= 1.5 && horizMoved < 0.3f) ||
                           (stallElapsed >= 2.0 && horizMoved < 0.8f)))
                 {
-                    _vnavmesh.Stop();
+                    _nav.Stop();
                     _dungeonActiveAdvanceUseDirect = true;
                     var curDistXz = Vector2.Distance(
                         playerXz,
@@ -4487,14 +4631,14 @@ public sealed class HuntStateMachine : IDisposable
                     _dungeonAdvanceProgressTimestampUtc = DateTime.UtcNow;
                     _stats.AddLog(
                         $"宝物库入口常规寻路位移不足（{stallElapsed:F1}s 水平位移 {horizMoved:F2}m），切换同方向直走重试：{_dungeonActiveAdvanceLabel}");
-                    _vnavmesh.MoveDirect(_dungeonActiveAdvanceTargetPos, fly: false);
+                    _nav.MoveDirect(_dungeonActiveAdvanceTargetPos, fly: false);
                     _dungeonLastForwardProbeUtc = DateTime.UtcNow;
                 }
                 else if (_dungeonActiveAdvanceUseDirect &&
                          stallElapsed >= 2.5 &&
                          horizMoved < 0.8f)
                 {
-                    _vnavmesh.Stop();
+                    _nav.Stop();
                     BlockEntryAdvanceDirection(_dungeonActiveAdvanceDir, _dungeonActiveAdvanceObjectId);
                     _stats.AddLog(
                         $"宝物库入口直走推进受阻（{_dungeonActiveAdvanceLabel}，2.5s 水平位移 {horizMoved:F2}m < 0.8m），立即停止并切换下一可走方向。");
@@ -4539,7 +4683,7 @@ public sealed class HuntStateMachine : IDisposable
                     }
                     else
                     {
-                        _vnavmesh.Stop();
+                        _nav.Stop();
                         BlockEntryAdvanceDirection(_dungeonActiveAdvanceDir, 0);
                         ClearActiveEntryAdvanceTarget();
                     }
@@ -4560,8 +4704,8 @@ public sealed class HuntStateMachine : IDisposable
                 var probeElapsed = (DateTime.UtcNow - _dungeonLastForwardProbeUtc).TotalSeconds;
                 if (distToTargetXz > 0.8f &&
                     probeElapsed >= 1.5 &&
-                    (_dungeonActiveAdvanceUseDirect || !_vnavmesh.IsPathfinding()) &&
-                    (!_vnavmesh.IsRunning() || probeElapsed >= 3.0))
+                    (_dungeonActiveAdvanceUseDirect || !_nav.IsPathfinding()) &&
+                    (!_nav.IsRunning() || probeElapsed >= 3.0))
                 {
                     if (_dungeonLastForwardProbeUtc == DateTime.MinValue)
                     {
@@ -4573,12 +4717,12 @@ public sealed class HuntStateMachine : IDisposable
 
                     if (_dungeonActiveAdvanceUseDirect)
                     {
-                        _vnavmesh.MoveDirect(_dungeonActiveAdvanceTargetPos, fly: false);
+                        _nav.MoveDirect(_dungeonActiveAdvanceTargetPos, fly: false);
                     }
-                    else if (!_vnavmesh.MoveTo(_dungeonActiveAdvanceTargetPos, fly: false))
+                    else if (!_nav.MoveTo(_dungeonActiveAdvanceTargetPos, fly: false))
                     {
                         _dungeonActiveAdvanceUseDirect = true;
-                        _vnavmesh.MoveDirect(_dungeonActiveAdvanceTargetPos, fly: false);
+                        _nav.MoveDirect(_dungeonActiveAdvanceTargetPos, fly: false);
                     }
 
                     _dungeonLastForwardProbeUtc = DateTime.UtcNow;
@@ -4611,7 +4755,7 @@ public sealed class HuntStateMachine : IDisposable
             {
                 var toObjXz = new Vector2(advPos.Value.X - playerPos.X, advPos.Value.Z - playerPos.Z);
                 var dirXz = toObjXz.LengthSquared() > 0.001f ? Vector2.Normalize(toObjXz) : new Vector2(0f, -1f);
-                var snappedPos = _vnavmesh.PointOnFloor(advPos.Value, false, 4f) ?? advPos.Value;
+                var snappedPos = _nav.PointOnFloor(advPos.Value, false, 4f) ?? advPos.Value;
                 SetActiveEntryAdvanceTarget(
                     dirXz,
                     snappedPos,
@@ -4797,7 +4941,7 @@ public sealed class HuntStateMachine : IDisposable
         foreach (var d in probeDistances)
         {
             var samplePos = playerPos + (dir3 * d);
-            var floor = _vnavmesh.PointOnFloor(samplePos, false, 2.5f);
+            var floor = _nav.PointOnFloor(samplePos, false, 2.5f);
             if (!floor.HasValue)
             {
                 break;
@@ -4922,7 +5066,7 @@ public sealed class HuntStateMachine : IDisposable
         if ((alwaysConfirmYesno || highLowOpen || _wasHighLowActive) &&
             _interaction.TryConfirmSelectYesno())
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             if (highLowOpen || _wasHighLowActive)
             {
                 _stats.AddLog("已确认强欲陷阱【不挑战解除陷阱】弹窗，等待宝箱开启消失...");
@@ -4935,7 +5079,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (highLowOpen)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             if (CanAttemptAction(0.9))
             {
                 var attempt = _highLowDeclineAttempts++;
@@ -4974,7 +5118,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(35f) != null)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.DungeonCombat);
             return;
@@ -4983,7 +5127,7 @@ public sealed class HuntStateMachine : IDisposable
         var targetObj = ResolveCurrentDungeonObjective();
         if (targetObj == null || !targetObj.IsValid() || !targetObj.IsTargetable)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             TransitionTo(HuntState.DungeonScanRoom);
             return;
         }
@@ -4993,7 +5137,7 @@ public sealed class HuntStateMachine : IDisposable
         if (dist <= 3.2f)
         {
             ResetApproachTracking();
-            _vnavmesh.Stop();
+            _nav.Stop();
             TransitionTo(HuntState.DungeonInteractObjective);
             return;
         }
@@ -5029,7 +5173,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(40f) != null)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.DungeonCombat);
             return;
@@ -5060,7 +5204,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (!_dungeonObjectiveIsAltar && _inventory.GetEmptyMainBagSlots() <= 0)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             PauseAndAlert(
                 "背包已满 (0格)",
                 "副本内交互宝箱时检测到主背包剩余空格为 0，已原地暂停（清理背包后点击【继续】即可恢复）。");
@@ -5100,10 +5244,10 @@ public sealed class HuntStateMachine : IDisposable
     {
         _wasInDungeonCombat = true;
 
-        // Strict movement exclusivity: prevent vnavmesh from fighting BossMod AI dodging.
-        if (_vnavmesh.IsMovingOrPathfinding())
+        // Strict movement exclusivity: prevent navigation backend from fighting BossMod AI dodging.
+        if (_nav.IsMovingOrPathfinding())
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
         }
 
         var enemy = _interaction.FindNearbyHostileEnemy(45f);
@@ -5159,7 +5303,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(35f) != null)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.DungeonCombat);
             return;
@@ -5173,7 +5317,7 @@ public sealed class HuntStateMachine : IDisposable
         var chests = _interaction.FindAllLootChests(GameInteractionService.DungeonScanRadius);
         if (chests.Count == 0)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _dungeonRoomsCleared++;
             _stats.AddLog($"当前层战利品宝箱已全部清空（已通关房间数：{_dungeonRoomsCleared}），返回扫描选门或出口。");
             ScheduleActionDelay();
@@ -5189,7 +5333,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_inventory.GetEmptyMainBagSlots() <= 0)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             PauseAndAlert(
                 "背包已满 (0格)",
                 $"副本内尚有 {chests.Count} 个宝箱未拾取，但主背包剩余空格为 0，已原地暂停（清理背包后点击【继续】即可恢复）。");
@@ -5211,7 +5355,7 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         ResetApproachTracking();
-        _vnavmesh.Stop();
+        _nav.Stop();
         if (CanAttemptAction(0.9))
         {
             _interaction.InteractWithObject(nearestChest);
@@ -5241,7 +5385,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(35f) != null)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _selectedDoorId = 0;
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.DungeonCombat);
@@ -5260,7 +5404,7 @@ public sealed class HuntStateMachine : IDisposable
             var remainingChests = _interaction.FindAllLootChests(GameInteractionService.DungeonScanRadius);
             if (remainingChests.Count > 0)
             {
-                _vnavmesh.Stop();
+                _nav.Stop();
                 _selectedDoorId = 0;
                 _lastKnownDungeonChestCount = remainingChests.Count;
                 _stats.AddLog($"选门阶段检测到房间内仍有 {remainingChests.Count} 个宝箱未开启，优先前往开完宝箱再选门！");
@@ -5294,7 +5438,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (!door.IsTargetable)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _selectedDoorId = 0;
             _doorAnimStartedUtc = DateTime.UtcNow;
             TransitionTo(HuntState.DungeonWaitingDoorAnimation);
@@ -5315,7 +5459,7 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         ResetApproachTracking();
-        _vnavmesh.Stop();
+        _nav.Stop();
         _selectedDoorPosition = door.Position;
 
         if (_interaction.TryConfirmSelectYesno())
@@ -5392,7 +5536,7 @@ public sealed class HuntStateMachine : IDisposable
             (MathF.Abs(playerPos.Y - _selectedDoorPosition.Y) > 4.5f ||
              Vector3.Distance(playerPos, _selectedDoorPosition) > 28f))
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _dungeonEntryPosition = playerPos;
             ResetDungeonEntryAdvanceTracking();
             ResetCorridorAdvanceTracking();
@@ -5404,7 +5548,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(35f) != null)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             ResetCorridorAdvanceTracking();
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.DungeonCombat);
@@ -5416,7 +5560,7 @@ public sealed class HuntStateMachine : IDisposable
         var exitObj = _interaction.FindDungeonExitObject();
         if (chests.Count > 0 || altar != null || exitObj != null)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _dungeonEntryPosition = playerPos;
             ResetDungeonEntryAdvanceTracking();
             ResetCorridorAdvanceTracking();
@@ -5447,7 +5591,7 @@ public sealed class HuntStateMachine : IDisposable
         Vector3? snappedTarget = null;
         if (!_corridorUseDirectMove)
         {
-            var snapped = _vnavmesh.PointOnFloor(rawStepTarget, false, 4.5f);
+            var snapped = _nav.PointOnFloor(rawStepTarget, false, 4.5f);
             if (snapped.HasValue &&
                 MathF.Abs(snapped.Value.Y - playerPos.Y) <= 3.0f &&
                 Vector3.Dot(snapped.Value - _selectedDoorPosition, forward) >= stepDist - 3.5f)
@@ -5485,7 +5629,7 @@ public sealed class HuntStateMachine : IDisposable
             snappedTarget = null;
             if (!_corridorUseDirectMove)
             {
-                var snapped = _vnavmesh.PointOnFloor(rawStepTarget, false, 4.5f);
+                var snapped = _nav.PointOnFloor(rawStepTarget, false, 4.5f);
                 if (snapped.HasValue &&
                     MathF.Abs(snapped.Value.Y - playerPos.Y) <= 3.0f &&
                     Vector3.Dot(snapped.Value - _selectedDoorPosition, forward) >= stepDist - 3.5f)
@@ -5510,7 +5654,7 @@ public sealed class HuntStateMachine : IDisposable
         // Only after reaching the final step (28m) and dwelling >= 3.0s without teleporting or finding new targets, return to DungeonScanRoom.
         if (distToTargetXz <= 1.8f && stepIdx >= probeDistances.Length - 1)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _corridorEndReachedUtc ??= DateTime.UtcNow;
             if ((DateTime.UtcNow - _corridorEndReachedUtc.Value).TotalSeconds >= 3.0)
             {
@@ -5537,11 +5681,11 @@ public sealed class HuntStateMachine : IDisposable
             {
                 var stallSec = (DateTime.UtcNow - _corridorProgressTimestampUtc).TotalSeconds;
                 if (!_corridorUseDirectMove &&
-                    !_vnavmesh.IsPathfinding() &&
+                    !_nav.IsPathfinding() &&
                     stallSec >= 1.5 &&
                     corridorMoved < 0.3f)
                 {
-                    _vnavmesh.Stop();
+                    _nav.Stop();
                     _corridorUseDirectMove = true;
                     _corridorProgressCheckPosXz = playerXz;
                     _corridorProgressTimestampUtc = DateTime.UtcNow;
@@ -5552,7 +5696,7 @@ public sealed class HuntStateMachine : IDisposable
                         _stats.AddLog($"门后走廊常规寻路 1.5s 位移不足，切换直走穿门踩传送阵 ({stepDist:F0}m)...");
                     }
 
-                    _vnavmesh.MoveDirect(rawStepTarget, fly: false);
+                    _nav.MoveDirect(rawStepTarget, fly: false);
                     _lastMoveIssuedUtc = DateTime.UtcNow;
                     return;
                 }
@@ -5568,7 +5712,7 @@ public sealed class HuntStateMachine : IDisposable
                         return;
                     }
 
-                    _vnavmesh.Stop();
+                    _nav.Stop();
                     _corridorEndReachedUtc ??= DateTime.UtcNow;
                     if ((DateTime.UtcNow - _corridorEndReachedUtc.Value).TotalSeconds >= 3.0)
                     {
@@ -5586,7 +5730,7 @@ public sealed class HuntStateMachine : IDisposable
         _corridorEndReachedUtc = null;
         var shouldDispatch = _corridorUseDirectMove
             ? ((DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 1.5 &&
-               (!_vnavmesh.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.5))
+               (!_nav.IsRunning() || (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds >= 2.5))
             : ShouldIssueGroundMove(1.5, 2.5);
 
         if (shouldDispatch)
@@ -5599,12 +5743,12 @@ public sealed class HuntStateMachine : IDisposable
 
             if (_corridorUseDirectMove)
             {
-                _vnavmesh.MoveDirect(rawStepTarget, fly: false);
+                _nav.MoveDirect(rawStepTarget, fly: false);
             }
-            else if (!_vnavmesh.MoveTo(activeTarget, fly: false))
+            else if (!_nav.MoveTo(activeTarget, fly: false))
             {
                 _corridorUseDirectMove = true;
-                _vnavmesh.MoveDirect(rawStepTarget, fly: false);
+                _nav.MoveDirect(rawStepTarget, fly: false);
             }
 
             _lastMoveIssuedUtc = DateTime.UtcNow;
@@ -5638,7 +5782,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_interaction.TryConfirmSelectYesno())
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             if (!_dungeonFullClearRecorded)
             {
                 _dungeonFullClearRecorded = true;
@@ -5651,7 +5795,7 @@ public sealed class HuntStateMachine : IDisposable
 
         if (_condition[ConditionFlag.InCombat] || _interaction.FindNearbyHostileEnemy(35f) != null)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.DungeonCombat);
             return;
@@ -5686,7 +5830,7 @@ public sealed class HuntStateMachine : IDisposable
             }
 
             ResetApproachTracking();
-            _vnavmesh.Stop();
+            _nav.Stop();
             if (_condition[ConditionFlag.OccupiedInEvent] || _condition[ConditionFlag.Occupied33])
             {
                 return;
@@ -5736,9 +5880,9 @@ public sealed class HuntStateMachine : IDisposable
 
     private void TickGlobalCombatInterrupt()
     {
-        if (_vnavmesh.IsMovingOrPathfinding())
+        if (_nav.IsMovingOrPathfinding())
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
         }
 
         if (IsMounted())
@@ -5825,12 +5969,12 @@ public sealed class HuntStateMachine : IDisposable
             return false;
         }
 
-        if (_vnavmesh.IsPathfinding())
+        if (_nav.IsPathfinding())
         {
             return false;
         }
 
-        return !_vnavmesh.IsRunning() || elapsed >= refreshIntervalSec;
+        return !_nav.IsRunning() || elapsed >= refreshIntervalSec;
     }
 
     private void ResetApproachTracking()
@@ -5865,7 +6009,7 @@ public sealed class HuntStateMachine : IDisposable
                 _approachLastMoveCheckUtc = now;
                 _approachStallCount = 0;
             }
-            else if (!_vnavmesh.IsPathfinding() &&
+            else if (!_nav.IsPathfinding() &&
                      (now - _approachLastMoveCheckUtc).TotalSeconds >= 2.0)
             {
                 _approachStallCount++;
@@ -5881,7 +6025,7 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         var targetPos = targetObj.Position;
-        var directFloor = _vnavmesh.PointOnFloor(targetPos, false, 3f);
+        var directFloor = _nav.PointOnFloor(targetPos, false, 3f);
         var useOffsetPoint = !directFloor.HasValue || _approachStallCount >= 1;
 
         Vector3 dest;
@@ -5904,7 +6048,7 @@ public sealed class HuntStateMachine : IDisposable
             }
 
             var offsetCandidate = targetPos + (dirToPlayer * 1.6f);
-            var offsetFloor = _vnavmesh.PointOnFloor(offsetCandidate, false, 5f);
+            var offsetFloor = _nav.PointOnFloor(offsetCandidate, false, 5f);
             dest = offsetFloor ?? offsetCandidate;
 
             var maxAllowedDist = MathF.Max(1.8f, interactRange - 0.25f);
@@ -5927,8 +6071,8 @@ public sealed class HuntStateMachine : IDisposable
         var useDirectFallback = currentDist <= 15f && _approachStallCount >= 2;
         if (useDirectFallback)
         {
-            _vnavmesh.Stop();
-            if (_vnavmesh.MoveDirect(dest, fly: false))
+            _nav.Stop();
+            if (_nav.MoveDirect(dest, fly: false))
             {
                 _stats.AddLog($"靠近 [{targetObj.Name.TextValue}] 网格寻路连续无位移，已回退短距直走 (距离 {currentDist:F1}m)。");
                 _lastMoveIssuedUtc = now;
@@ -5936,10 +6080,10 @@ public sealed class HuntStateMachine : IDisposable
             }
         }
 
-        var started = _vnavmesh.MoveTo(dest, fly: false);
+        var started = _nav.MoveTo(dest, fly: false);
         if (!started && currentDist <= 15f)
         {
-            _vnavmesh.MoveDirect(dest, fly: false);
+            _nav.MoveDirect(dest, fly: false);
         }
 
         _lastMoveIssuedUtc = now;

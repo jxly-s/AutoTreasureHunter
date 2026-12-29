@@ -33,6 +33,8 @@ public sealed class Plugin : IDalamudPlugin
     public Configuration Configuration { get; }
     public TreasureMapResolver MapResolver { get; }
     public VnavmeshIpc Vnavmesh { get; }
+    public NavexIpc Navex { get; }
+    public NavigationRouter Navigation { get; }
     public LifestreamIpc Lifestream { get; }
     public CombatOrchestrator Combat { get; }
     public PluginDependencyChecker DependencyChecker { get; }
@@ -82,6 +84,8 @@ public sealed class Plugin : IDalamudPlugin
 
         MapResolver = new TreasureMapResolver(dataManager, log);
         Vnavmesh = new VnavmeshIpc(pluginInterface, log);
+        Navex = new NavexIpc(pluginInterface, log);
+        Navigation = new NavigationRouter(Configuration, Vnavmesh, Navex);
         Lifestream = new LifestreamIpc(pluginInterface, commandManager, log);
         Combat = new CombatOrchestrator(Configuration, pluginInterface, commandManager, log);
         DependencyChecker = new PluginDependencyChecker(pluginInterface, log);
@@ -103,7 +107,7 @@ public sealed class Plugin : IDalamudPlugin
             targetManager,
             log,
             MapResolver,
-            Vnavmesh,
+            Navigation,
             Lifestream,
             Combat,
             DependencyChecker,
@@ -126,7 +130,8 @@ public sealed class Plugin : IDalamudPlugin
             Gearset,
             Notification,
             Stats,
-            CrossWorldMarket);
+            CrossWorldMarket,
+            Navigation);
         WindowSystem.AddWindow(MainWindow);
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)

@@ -47,6 +47,8 @@ public sealed class Configuration : IPluginConfiguration
 
     public CombatPluginType CombatPlugin { get; set; } = CombatPluginType.RSR;
 
+    public NavBackendKind NavBackend { get; set; } = NavBackendKind.Auto;
+
     public bool EnableBossModAi { get; set; } = true;
 
     public DoorPreference DoorPreference { get; set; } = DoorPreference.Left;
@@ -219,6 +221,12 @@ public sealed class Configuration : IPluginConfiguration
         if (!Enum.IsDefined(config.CrossWorldPostBuyBehavior))
         {
             config.CrossWorldPostBuyBehavior = CrossWorldPostBuyBehavior.StayAndHuntAutoReturnWhenNeeded;
+            needsSave = true;
+        }
+
+        if (!Enum.IsDefined(config.NavBackend))
+        {
+            config.NavBackend = NavBackendKind.Auto;
             needsSave = true;
         }
 
