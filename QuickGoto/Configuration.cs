@@ -11,6 +11,12 @@ public enum WaypointTargetType
     NpcOrObject = 1,
 }
 
+public enum ManualControlBehavior
+{
+    StopNavigation = 0,
+    PauseAndResume = 1,
+}
+
 public sealed class WaypointEntry
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
@@ -51,6 +57,10 @@ public sealed class WaypointEntry
 
     public string Notes { get; set; } = string.Empty;
 
+    public int HousingWard { get; set; }
+
+    public bool HousingSubdivision { get; set; }
+
     public WaypointEntry Clone() => new()
     {
         Id = Id,
@@ -72,6 +82,8 @@ public sealed class WaypointEntry
         ShowInQuickBar = ShowInQuickBar,
         PreferFly = PreferFly,
         Notes = Notes,
+        HousingWard = HousingWard,
+        HousingSubdivision = HousingSubdivision,
     };
 }
 
@@ -124,6 +136,10 @@ public sealed class Configuration : IPluginConfiguration
     public float CustomBgG { get; set; } = 0.067f;
 
     public float CustomBgB { get; set; } = 0.106f;
+
+    public ManualControlBehavior ManualControlMode { get; set; } = ManualControlBehavior.StopNavigation;
+
+    public float UiFontScale { get; set; } = 1.00f;
 
     [JsonIgnore]
     private IDalamudPluginInterface? _pluginInterface;
@@ -182,13 +198,14 @@ public sealed class Configuration : IPluginConfiguration
             entry.ZoneName ??= string.Empty;
             entry.TargetObjectName ??= string.Empty;
             entry.Notes ??= string.Empty;
+            entry.HousingWard = Math.Clamp(entry.HousingWard, 0, 30);
         }
 
         QuickBarColumns = Math.Clamp(QuickBarColumns, 1, 8);
         QuickBarAlpha = Math.Clamp(QuickBarAlpha, 0.25f, 1.0f);
         MountDistanceThreshold = Math.Clamp(MountDistanceThreshold, 5f, 150f);
         InteractDistance = Math.Clamp(InteractDistance, 1.5f, 8.0f);
-        LogPanelHeight = Math.Clamp(LogPanelHeight, 85f, 480f);
+        LogPanelHeight = Math.Clamp(LogPanelHeight, 85f, 1200f);
         ThemePresetIndex = Math.Clamp(ThemePresetIndex, 0, 6);
         CustomAccentR = Math.Clamp(CustomAccentR, 0f, 1f);
         CustomAccentG = Math.Clamp(CustomAccentG, 0f, 1f);
@@ -196,6 +213,11 @@ public sealed class Configuration : IPluginConfiguration
         CustomBgR = Math.Clamp(CustomBgR, 0f, 1f);
         CustomBgG = Math.Clamp(CustomBgG, 0f, 1f);
         CustomBgB = Math.Clamp(CustomBgB, 0f, 1f);
+        UiFontScale = Math.Clamp(UiFontScale, 0.75f, 1.80f);
+        if (!Enum.IsDefined(ManualControlMode))
+        {
+            ManualControlMode = ManualControlBehavior.StopNavigation;
+        }
     }
 
     public void MigrateCoordinatesIfNeeded(ZoneResolver resolver)

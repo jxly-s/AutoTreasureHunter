@@ -17,6 +17,7 @@ public enum NavState
     Navigating,
     Dismounting,
     Interacting,
+    ManualPaused,
 }
 
 public sealed class NavigationEngine
@@ -72,6 +73,11 @@ public sealed class NavigationEngine
     private bool _masterTeleportSameZone;
     private DateTime _subPhaseEnteredUtc;
     private DateTime _zoneSettledSinceUtc;
+    private DateTime _navigationStartedUtc = DateTime.MinValue;
+    private bool _sawTeleportCast;
+    private DateTime _castCancelledSinceUtc = DateTime.MinValue;
+    private NavState _pausedState = NavState.Idle;
+    private DateTime _lastManualInputUtc = DateTime.MinValue;
 
     public NavigationEngine(
         Configuration config,
@@ -152,8 +158,18 @@ public sealed class NavigationEngine
         _lastProgressPos = _interaction.GetPlayerPosition();
         _lastIssuedTargetPos = Vector3.Zero;
         _lastIssuedDesiredPos = Vector3.Zero;
+        _navigationStartedUtc = DateTime.UtcNow;
+        _sawTeleportCast = false;
+        _castCancelledSinceUtc = DateTime.MinValue;
+        _pausedState = NavState.Idle;
+        _lastManualInputUtc = DateTime.MinValue;
 
-        AddLog($"开始前往：[{_activeEntry.Name}] ({_activeEntry.ZoneName} {_activeEntry.MapX:F1}, {_activeEntry.MapY:F1})");
+        var zoneLabel = ZoneResolver.FormatZoneWithWard(
+            _activeEntry.ZoneName,
+            _activeEntry.TerritoryTypeId,
+            _activeEntry.HousingWard,
+            _activeEntry.HousingSubdivision);
+        AddLog($"开始前往：[{_activeEntry.Name}] ({zoneLabel} {_activeEntry.MapX:F1}, {_activeEntry.MapY:F1})");
         TransitionTo(NavState.PreCheck, $"准备前往：{_activeEntry.Name}");
     }
 
@@ -170,6 +186,64 @@ public sealed class NavigationEngine
     public void Update()
     {
         var now = DateTime.UtcNow;
+
+        if (_interaction.IsBetweenAreas())
+        {
+            _sawTeleportCast = false;
+            _castCancelledSinceUtc = DateTime.MinValue;
+        }
+        else if (State != NavState.Idle && _activeEntry != null)
+        {
+            if (State == NavState.ManualPaused)
+            {
+                if (_interaction.IsManualMovementInputActive())
+                {
+                    _lastManualInputUtc = now;
+                }
+                else if (!_interaction.IsCasting() &&
+                         !_interaction.IsOccupied() &&
+                         (now - _lastManualInputUtc).TotalSeconds >= 1.2)
+                {
+                    ResumeFromManualPause();
+                }
+
+                return;
+            }
+
+            if ((now - _navigationStartedUtc).TotalSeconds >= 0.45 && State != NavState.PreCheck)
+            {
+                var manualMove = _interaction.IsManualMovementInputActive();
+
+                if (State == NavState.Teleporting && _teleportIssued)
+                {
+                    if (_interaction.IsCasting())
+                    {
+                        _sawTeleportCast = true;
+                        _castCancelledSinceUtc = DateTime.MinValue;
+                    }
+                    else if (_sawTeleportCast && !_lifestream.IsBusy() && !IsAtDestinationTerritoryAndWard(_activeEntry))
+                    {
+                        if (_castCancelledSinceUtc == DateTime.MinValue)
+                        {
+                            _castCancelledSinceUtc = now;
+                        }
+
+                        if ((now - _castCancelledSinceUtc).TotalSeconds >= 0.45)
+                        {
+                            TriggerManualInterrupt("检测到传送读条被取消", now);
+                            return;
+                        }
+                    }
+                }
+
+                if (manualMove)
+                {
+                    TriggerManualInterrupt("检测到手动操控角色", now);
+                    return;
+                }
+            }
+        }
+
         if ((now - _lastTickUtc).TotalMilliseconds < TickIntervalMs)
         {
             return;
@@ -237,6 +311,11 @@ public sealed class NavigationEngine
         _masterTeleportSameZone = false;
         _subPhaseEnteredUtc = DateTime.MinValue;
         _zoneSettledSinceUtc = DateTime.MinValue;
+        _navigationStartedUtc = DateTime.MinValue;
+        _sawTeleportCast = false;
+        _castCancelledSinceUtc = DateTime.MinValue;
+        _pausedState = NavState.Idle;
+        _lastManualInputUtc = DateTime.MinValue;
         RemainingDistance = 0f;
         StatusText = "空闲";
 
@@ -278,11 +357,11 @@ public sealed class NavigationEngine
 
         if (!_teleportAttemptedThisRun)
         {
-            if (currentTerritory != entry.TerritoryTypeId)
+            if (!IsAtDestinationTerritoryAndWard(entry))
             {
                 needTeleport = true;
             }
-            else
+            else if (!ZoneResolver.IsResidentialTerritory(entry.TerritoryTypeId))
             {
                 var directDist = Vector2.Distance(
                     new Vector2(playerPos.X, playerPos.Z),
@@ -314,7 +393,10 @@ public sealed class NavigationEngine
             _masterTeleportSameZone = false;
             _subPhaseEnteredUtc = DateTime.MinValue;
             _zoneSettledSinceUtc = DateTime.MinValue;
-            TransitionTo(NavState.Teleporting, $"正在传送前往：{entry.ZoneName}");
+            _sawTeleportCast = false;
+            _castCancelledSinceUtc = DateTime.MinValue;
+            var destLabel = ZoneResolver.FormatZoneWithWard(entry.ZoneName, entry.TerritoryTypeId, entry.HousingWard, entry.HousingSubdivision);
+            TransitionTo(NavState.Teleporting, $"正在传送前往：{destLabel}");
             return;
         }
 
@@ -341,7 +423,7 @@ public sealed class NavigationEngine
             if (_activeRoute == null)
             {
                 TeleportRoute? resolvedRoute;
-                if (_clientState.TerritoryType == entry.TerritoryTypeId)
+                if (IsAtDestinationTerritoryAndWard(entry) && !ZoneResolver.IsResidentialTerritory(entry.TerritoryTypeId))
                 {
                     var nearestAe = _resolver.FindNearestAetheryte(entry.TerritoryTypeId, _targetWorldPos);
                     resolvedRoute = nearestAe != null
@@ -361,12 +443,16 @@ public sealed class NavigationEngine
                 }
                 else
                 {
-                    resolvedRoute = _resolver.ResolveTeleportRoute(entry.TerritoryTypeId, _targetWorldPos);
+                    resolvedRoute = _resolver.ResolveTeleportRoute(
+                        entry.TerritoryTypeId,
+                        _targetWorldPos,
+                        entry.HousingWard,
+                        entry.HousingSubdivision);
                 }
 
                 if (resolvedRoute == null)
                 {
-                    if (_clientState.TerritoryType == entry.TerritoryTypeId)
+                    if (IsAtDestinationTerritoryAndWard(entry))
                     {
                         AddLog($"未找到 [{entry.ZoneName}] 可用以太之光，改为当前地图直接寻路。");
                         _teleportAttemptedThisRun = true;
@@ -663,10 +749,11 @@ public sealed class NavigationEngine
 
             case TeleportRouteKind.LifestreamCommand:
             {
+                var destLabel = ZoneResolver.FormatZoneWithWard(entry.ZoneName, entry.TerritoryTypeId, entry.HousingWard, entry.HousingSubdivision);
                 var subElapsed = (DateTime.UtcNow - _subPhaseEnteredUtc).TotalSeconds;
                 if (subElapsed > 90.0)
                 {
-                    StopInternal(silent: false, $"执行 Lifestream 指令 (/li {activeRoute.LifestreamCommand}) 前往 [{entry.ZoneName}] 超时，请确认前置任务或水晶共鸣状态。");
+                    StopInternal(silent: false, $"执行 Lifestream 指令 (/li {activeRoute.LifestreamCommand}) 前往 [{destLabel}] 超时，请确认前置任务或水晶共鸣状态。");
                     return;
                 }
 
@@ -676,7 +763,7 @@ public sealed class NavigationEngine
                     return;
                 }
 
-                if (_clientState.TerritoryType == entry.TerritoryTypeId)
+                if (IsAtDestinationTerritoryAndWard(entry))
                 {
                     if (_zoneSettledSinceUtc == DateTime.MinValue)
                     {
@@ -688,7 +775,7 @@ public sealed class NavigationEngine
                         return;
                     }
 
-                    AddLog($"已抵达目标地图 [{entry.ZoneName}]。");
+                    AddLog($"已抵达目标地图 [{destLabel}]。");
                     TransitionTo(NavState.WaitingZoneAndNavmesh, "等待导航网格就绪...");
                     return;
                 }
@@ -696,12 +783,123 @@ public sealed class NavigationEngine
                 _zoneSettledSinceUtc = DateTime.MinValue;
                 if (subElapsed > 4.0)
                 {
-                    StopInternal(silent: false, $"执行 Lifestream 指令 (/li {activeRoute.LifestreamCommand}) 未能抵达 [{entry.ZoneName}]，请确认前置任务或水晶共鸣状态。");
+                    StopInternal(silent: false, $"执行 Lifestream 指令 (/li {activeRoute.LifestreamCommand}) 未能抵达 [{destLabel}]，请确认前置任务或水晶共鸣状态。");
                 }
 
                 return;
             }
         }
+    }
+
+    private bool IsAtDestinationTerritoryAndWard(WaypointEntry entry)
+    {
+        if (_clientState.TerritoryType != entry.TerritoryTypeId)
+        {
+            return false;
+        }
+
+        if (entry.HousingWard > 0 && ZoneResolver.IsResidentialTerritory(entry.TerritoryTypeId))
+        {
+            if (_interaction.GetCurrentHousingWard() != entry.HousingWard)
+            {
+                return false;
+            }
+
+            if (entry.HousingSubdivision && !_interaction.IsInHousingSubdivision())
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void TriggerManualInterrupt(string reason, DateTime now)
+    {
+        _vnavmesh.Stop();
+        if (_lifestream.IsBusy())
+        {
+            _lifestream.Abort();
+        }
+
+        if (_config.ManualControlMode == ManualControlBehavior.StopNavigation)
+        {
+            StopInternal(silent: false, $"{reason}，已立即停止导航。");
+        }
+        else
+        {
+            _pausedState = State == NavState.ManualPaused ? _pausedState : State;
+            _lastManualInputUtc = now;
+            _sawTeleportCast = false;
+            _castCancelledSinceUtc = DateTime.MinValue;
+            TransitionTo(NavState.ManualPaused, "手动控制中（松手后自动继续）");
+            AddLog($"{reason}，已暂停并记住进度，停止操控 1.2 秒后自动继续...");
+        }
+    }
+
+    private void ResumeFromManualPause()
+    {
+        var entry = _activeEntry!;
+        var targetState = _pausedState;
+        _pausedState = NavState.Idle;
+        _sawTeleportCast = false;
+        _castCancelledSinceUtc = DateTime.MinValue;
+        _lastTickUtc = DateTime.MinValue;
+
+        if (targetState == NavState.Teleporting)
+        {
+            if (IsAtDestinationTerritoryAndWard(entry))
+            {
+                TransitionTo(NavState.WaitingZoneAndNavmesh, "等待导航网格就绪...");
+            }
+            else
+            {
+                _teleportIssued = false;
+                _routeSubPhase = TeleportSubPhase.None;
+                _activeRoute = null;
+                var destLabel = ZoneResolver.FormatZoneWithWard(entry.ZoneName, entry.TerritoryTypeId, entry.HousingWard, entry.HousingSubdivision);
+                TransitionTo(NavState.Teleporting, $"正在传送前往：{destLabel}");
+            }
+        }
+        else if (targetState is NavState.Navigating
+                 or NavState.Mounting
+                 or NavState.Dismounting
+                 or NavState.Interacting
+                 or NavState.ResolvingFloor
+                 or NavState.WaitingZoneAndNavmesh)
+        {
+            if (!IsAtDestinationTerritoryAndWard(entry))
+            {
+                _teleportAttemptedThisRun = false;
+                _teleportIssued = false;
+                _routeSubPhase = TeleportSubPhase.None;
+                _activeRoute = null;
+                TransitionTo(NavState.PreCheck, $"准备前往：{entry.Name}");
+            }
+            else if (targetState == NavState.Navigating)
+            {
+                BeginNavigating();
+            }
+            else
+            {
+                var status = targetState switch
+                {
+                    NavState.WaitingZoneAndNavmesh => "等待导航网格就绪...",
+                    NavState.ResolvingFloor => "正在计算目标地面高度...",
+                    NavState.Mounting => "正在召唤坐骑...",
+                    NavState.Dismounting => "正在下坐骑...",
+                    NavState.Interacting => $"正在交互：{entry.Name}",
+                    _ => $"继续前往：{entry.Name}",
+                };
+                TransitionTo(targetState, status);
+            }
+        }
+        else
+        {
+            TransitionTo(NavState.PreCheck, $"准备前往：{entry.Name}");
+        }
+
+        AddLog($"手动操控结束，自动继续：[{entry.Name}] ({StatusText})");
     }
 
     private bool IsNearMasterAetheryte(TeleportRoute route)
@@ -1245,7 +1443,7 @@ public sealed class NavigationEngine
 
     private void UpdateRemainingDistance()
     {
-        if (_activeEntry == null || _clientState.TerritoryType != _activeEntry.TerritoryTypeId)
+        if (_activeEntry == null || !IsAtDestinationTerritoryAndWard(_activeEntry))
         {
             RemainingDistance = 0f;
             return;

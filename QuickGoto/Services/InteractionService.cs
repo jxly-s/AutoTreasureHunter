@@ -1,5 +1,7 @@
 using System.Numerics;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Game.ClientState.Keys;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
@@ -7,6 +9,7 @@ using Dalamud.Plugin.Services;
 using ECommons.DalamudServices;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using FFXIVClientStructs.FFXIV.Client.UI;
 using QuickGoto.Data;
 using CsGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 
@@ -22,7 +25,9 @@ public sealed record CapturedWaypointData(
     float MapX,
     float MapY,
     string TargetObjectName,
-    uint TargetDataId);
+    uint TargetDataId,
+    int HousingWard = 0,
+    bool HousingSubdivision = false);
 
 public sealed unsafe class InteractionService
 {
@@ -34,10 +39,11 @@ public sealed unsafe class InteractionService
     private readonly IObjectTable _objectTable;
     private readonly ITargetManager _targetManager;
     private readonly ICondition _condition;
+    private readonly IKeyState _keyState;
     private readonly IPluginLog _log;
 
     public InteractionService()
-        : this(Svc.ClientState, Svc.Objects, Svc.Targets, Svc.Condition, Svc.Log)
+        : this(Svc.ClientState, Svc.Objects, Svc.Targets, Svc.Condition, Svc.KeyState, Svc.Log)
     {
     }
 
@@ -47,17 +53,30 @@ public sealed unsafe class InteractionService
         ITargetManager targetManager,
         ICondition condition,
         IPluginLog log)
+        : this(clientState, objectTable, targetManager, condition, Svc.KeyState, log)
+    {
+    }
+
+    public InteractionService(
+        IClientState clientState,
+        IObjectTable objectTable,
+        ITargetManager targetManager,
+        ICondition condition,
+        IKeyState keyState,
+        IPluginLog log)
     {
         ArgumentNullException.ThrowIfNull(clientState);
         ArgumentNullException.ThrowIfNull(objectTable);
         ArgumentNullException.ThrowIfNull(targetManager);
         ArgumentNullException.ThrowIfNull(condition);
+        ArgumentNullException.ThrowIfNull(keyState);
         ArgumentNullException.ThrowIfNull(log);
 
         _clientState = clientState;
         _objectTable = objectTable;
         _targetManager = targetManager;
         _condition = condition;
+        _keyState = keyState;
         _log = log;
     }
 
@@ -85,6 +104,87 @@ public sealed unsafe class InteractionService
         _condition[ConditionFlag.OccupiedInCutSceneEvent] ||
         _condition[ConditionFlag.WatchingCutscene] ||
         _condition[ConditionFlag.WatchingCutscene78];
+
+    public int GetCurrentHousingWard()
+    {
+        try
+        {
+            var h = HousingManager.Instance();
+            if (h == null)
+            {
+                return 0;
+            }
+
+            var w = h->GetCurrentWard();
+            return w is >= 0 and < 30 ? w + 1 : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    public bool IsInHousingSubdivision()
+    {
+        try
+        {
+            var h = HousingManager.Instance();
+            if (h == null)
+            {
+                return false;
+            }
+
+            return h->GetCurrentDivision() == 2;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool IsManualMovementInputActive()
+    {
+        try
+        {
+            var io = ImGui.GetIO();
+            if (io.WantTextInput)
+            {
+                return false;
+            }
+
+            var rm = RaptureAtkModule.Instance();
+            if (rm != null && rm->AtkModule.IsTextInputActive())
+            {
+                return false;
+            }
+
+            if (_keyState[VirtualKey.W] ||
+                _keyState[VirtualKey.A] ||
+                _keyState[VirtualKey.S] ||
+                _keyState[VirtualKey.D] ||
+                _keyState[VirtualKey.Q] ||
+                _keyState[VirtualKey.E] ||
+                _keyState[VirtualKey.UP] ||
+                _keyState[VirtualKey.DOWN] ||
+                _keyState[VirtualKey.LEFT] ||
+                _keyState[VirtualKey.RIGHT] ||
+                _keyState[VirtualKey.SPACE])
+            {
+                return true;
+            }
+
+            if (!io.WantCaptureMouse && _keyState[VirtualKey.LBUTTON] && _keyState[VirtualKey.RBUTTON])
+            {
+                return true;
+            }
+
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public bool TryCaptureCurrentTarget(ZoneResolver resolver, out CapturedWaypointData? data, out string error)
     {
@@ -129,6 +229,8 @@ public sealed unsafe class InteractionService
             var targetType = target is IPlayerCharacter
                 ? WaypointTargetType.Coordinate
                 : WaypointTargetType.NpcOrObject;
+            var ward = ZoneResolver.IsResidentialTerritory(territoryId) ? GetCurrentHousingWard() : 0;
+            var sub = ward > 0 && IsInHousingSubdivision();
 
             data = new CapturedWaypointData(
                 Name: name,
@@ -140,7 +242,9 @@ public sealed unsafe class InteractionService
                 MapX: mapX,
                 MapY: mapY,
                 TargetObjectName: target.Name.TextValue?.Trim() ?? string.Empty,
-                TargetDataId: target.BaseId);
+                TargetDataId: target.BaseId,
+                HousingWard: ward,
+                HousingSubdivision: sub);
             return true;
         }
         catch (Exception ex)
@@ -172,9 +276,12 @@ public sealed unsafe class InteractionService
                 ? ZoneResolver.WorldToMapCoords(pos.X, pos.Z, zone.SizeFactor, zone.OffsetX, zone.OffsetY)
                 : (0f, 0f);
             var zoneName = zone?.ZoneName ?? resolver.GetZoneName(territoryId);
+            var ward = ZoneResolver.IsResidentialTerritory(territoryId) ? GetCurrentHousingWard() : 0;
+            var sub = ward > 0 && IsInHousingSubdivision();
+            var formattedZone = ZoneResolver.FormatZoneWithWard(zoneName, territoryId, ward, sub);
 
             data = new CapturedWaypointData(
-                Name: $"{zoneName} ({mapX:F1}, {mapY:F1})",
+                Name: $"{formattedZone} ({mapX:F1}, {mapY:F1})",
                 TargetType: WaypointTargetType.Coordinate,
                 TerritoryTypeId: territoryId,
                 MapId: zone?.MapId ?? 0,
@@ -183,7 +290,9 @@ public sealed unsafe class InteractionService
                 MapX: mapX,
                 MapY: mapY,
                 TargetObjectName: string.Empty,
-                TargetDataId: 0);
+                TargetDataId: 0,
+                HousingWard: ward,
+                HousingSubdivision: sub);
             return true;
         }
         catch (Exception ex)

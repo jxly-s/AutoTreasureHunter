@@ -40,8 +40,8 @@ public sealed class QuickBarWindow : Window
 
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = new Vector2(220, 120),
-            MaximumSize = new Vector2(1200, 900),
+            MinimumSize = new Vector2(200, 110),
+            MaximumSize = new Vector2(8192, 8192),
         };
         Size = new Vector2(320, 230);
         SizeCondition = ImGuiCond.FirstUseEver;
@@ -70,51 +70,94 @@ public sealed class QuickBarWindow : Window
 
     public override void Draw()
     {
+        ImGui.SetWindowFontScale(_config.UiFontScale);
         QgTheme.DrawTopAccentStrip();
 
-        // Compact custom floating header
+        // Fixed-height compact custom floating header (zero vertical shift when Stop button toggles)
         var draw = ImGui.GetWindowDrawList();
-        var cur = ImGui.GetCursorScreenPos();
+        var headerStartPos = ImGui.GetCursorScreenPos();
+        var headerRowH = MathF.Max(28f, ImGui.GetFrameHeight());
+        var headerAvailW = ImGui.GetContentRegionAvail().X;
+        var framePadX = ImGui.GetStyle().FramePadding.X;
+
+        var lockLabel = _config.LockQuickBar ? "解锁" : "锁定";
+        var mainBtnW = ImGui.CalcTextSize("主界面").X + framePadX * 2f;
+        var lockBtnW = ImGui.CalcTextSize(lockLabel).X + framePadX * 2f;
+        var rightBtnsW = mainBtnW + 4f + lockBtnW;
+        var rightBtnsStartX = headerStartPos.X + MathF.Max(72f, headerAvailW - rightBtnsW);
+
+        var triCenterY = headerStartPos.Y + headerRowH * 0.5f;
         draw.AddTriangleFilled(
-            new Vector2(cur.X + 7f, cur.Y + 2f),
-            new Vector2(cur.X + 13f, cur.Y + 13f),
-            new Vector2(cur.X + 1f, cur.Y + 13f),
+            new Vector2(headerStartPos.X + 7f, triCenterY - 5.5f),
+            new Vector2(headerStartPos.X + 13f, triCenterY + 5.5f),
+            new Vector2(headerStartPos.X + 1f, triCenterY + 5.5f),
             ImGui.ColorConvertFloat4ToU32(QgTheme.CyanBright));
-        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + 18f);
+
+        var leftStartX = headerStartPos.X + 18f;
+        var textY = headerStartPos.Y + (headerRowH - ImGui.GetTextLineHeight()) * 0.5f;
 
         if (_engine.IsBusy)
         {
+            var stopBtnW = MathF.Max(46f, ImGui.CalcTextSize("停止").X + framePadX * 2f);
+            ImGui.SetCursorScreenPos(new Vector2(leftStartX, headerStartPos.Y));
             if (QgTheme.DrawSemanticButton(
-                    "停止",
+                    "停止##QB_Stop",
                     QgTheme.RoseBg,
                     QgTheme.RoseHover,
                     new Vector4(0.98f, 0.44f, 0.52f, 0.55f),
-                    new Vector2(46f, 0)))
+                    new Vector2(stopBtnW, headerRowH)))
             {
                 _engine.Stop("已从快捷栏停止");
             }
 
-            ImGui.SameLine(0, 6f);
-            var distText = _engine.RemainingDistance > 0.1f ? $" {_engine.RemainingDistance:F0}m" : string.Empty;
-            QgTheme.DrawColoredText(QgTheme.CyanBright, $"{_engine.ActiveEntry?.Name}{distText}");
+            var textStartX = leftStartX + stopBtnW + 6f;
+            var textMaxX = rightBtnsStartX - 6f;
+            if (textMaxX > textStartX + 6f)
+            {
+                var isManualPaused = _engine.State == NavState.ManualPaused;
+                var labelText = isManualPaused
+                    ? "手动控制中（松手后自动继续）"
+                    : $"{_engine.ActiveEntry?.Name}{(_engine.RemainingDistance > 0.1f ? $" {_engine.RemainingDistance:F0}m" : string.Empty)}";
+                var labelCol = isManualPaused ? QgTheme.Amber : QgTheme.CyanBright;
+
+                draw.PushClipRect(
+                    new Vector2(textStartX, headerStartPos.Y),
+                    new Vector2(textMaxX, headerStartPos.Y + headerRowH),
+                    true);
+                draw.AddText(new Vector2(textStartX, textY), ImGui.ColorConvertFloat4ToU32(labelCol), labelText);
+                draw.PopClipRect();
+            }
         }
         else
         {
-            QgTheme.DrawColoredText(QgTheme.TextPrimary, "QuickGoto");
+            var textMaxX = rightBtnsStartX - 6f;
+            if (textMaxX > leftStartX + 6f)
+            {
+                draw.PushClipRect(
+                    new Vector2(leftStartX, headerStartPos.Y),
+                    new Vector2(textMaxX, headerStartPos.Y + headerRowH),
+                    true);
+                draw.AddText(new Vector2(leftStartX, textY), ImGui.ColorConvertFloat4ToU32(QgTheme.TextPrimary), "QuickGoto");
+                draw.PopClipRect();
+            }
         }
 
-        ImGui.SameLine(0, 8f);
-        if (ImGui.SmallButton("主界面"))
+        ImGui.SetCursorScreenPos(new Vector2(rightBtnsStartX, headerStartPos.Y));
+        if (ImGui.Button("主界面##QB_Main", new Vector2(mainBtnW, headerRowH)))
         {
             _openMainWindow();
         }
 
         ImGui.SameLine(0, 4f);
-        if (ImGui.SmallButton(_config.LockQuickBar ? "解锁" : "锁定"))
+        if (ImGui.Button($"{lockLabel}##QB_Lock", new Vector2(lockBtnW, headerRowH)))
         {
             _config.LockQuickBar = !_config.LockQuickBar;
             _config.Save();
         }
+
+        ImGui.SetCursorScreenPos(new Vector2(
+            headerStartPos.X,
+            headerStartPos.Y + headerRowH + ImGui.GetStyle().ItemSpacing.Y));
 
         // One-click quick capture row
         var targetGroup = _activeGroup != AllGroupsLabel && _config.Groups.Contains(_activeGroup)
@@ -174,9 +217,16 @@ public sealed class QuickBarWindow : Window
         {
             if (_resolver.TryGetFlagMarker(out var flag) && flag != null)
             {
+                var ward = ZoneResolver.IsResidentialTerritory(flag.TerritoryTypeId) &&
+                           flag.TerritoryTypeId == _interaction.GetCurrentTerritoryId()
+                    ? _interaction.GetCurrentHousingWard()
+                    : 0;
+                var sub = ward > 0 && _interaction.IsInHousingSubdivision();
+                var flagZoneLabel = ZoneResolver.FormatZoneWithWard(flag.ZoneName, flag.TerritoryTypeId, ward, sub);
+
                 var entry = new WaypointEntry
                 {
-                    Name = $"{flag.ZoneName} 插旗 ({flag.MapX:F1}, {flag.MapY:F1})",
+                    Name = $"{flagZoneLabel} 插旗 ({flag.MapX:F1}, {flag.MapY:F1})",
                     Group = targetGroup,
                     TargetType = WaypointTargetType.Coordinate,
                     TerritoryTypeId = flag.TerritoryTypeId,
@@ -191,6 +241,8 @@ public sealed class QuickBarWindow : Window
                     AutoInteract = false,
                     ShowInQuickBar = true,
                     PreferFly = true,
+                    HousingWard = ward,
+                    HousingSubdivision = sub,
                 };
                 _config.Entries.Add(entry);
                 _config.Save();
@@ -224,10 +276,12 @@ public sealed class QuickBarWindow : Window
             }
 
             var availMaxX = ImGui.GetWindowPos().X + ImGui.GetWindowContentRegionMax().X;
+            var tabBtnH = MathF.Max(26f, ImGui.GetFrameHeight());
+            var padX2 = ImGui.GetStyle().FramePadding.X * 2f;
             for (var i = 0; i < tabs.Count; i++)
             {
                 var g = tabs[i];
-                var chipW = ImGui.CalcTextSize(g).X + 18f;
+                var chipW = ImGui.CalcTextSize(g).X + padX2 + 4f;
                 if (i > 0 && ImGui.GetItemRectMax().X + 4f + chipW < availMaxX)
                 {
                     ImGui.SameLine(0, 4f);
@@ -241,7 +295,7 @@ public sealed class QuickBarWindow : Window
                     ImGui.PushStyleColor(ImGuiCol.Text, QgTheme.CyanBright);
                 }
 
-                if (ImGui.SmallButton($"{g}##qbt_{i}"))
+                if (ImGui.Button($"{g}##qbt_{i}", new Vector2(0f, tabBtnH)))
                 {
                     _activeGroup = g;
                 }
@@ -259,6 +313,7 @@ public sealed class QuickBarWindow : Window
 
         if (ImGui.BeginChild("##QuickBarItems", Vector2.Zero, false))
         {
+            ImGui.SetWindowFontScale(_config.UiFontScale);
             if (items.Count == 0)
             {
                 ImGui.PushStyleColor(ImGuiCol.Text, QgTheme.TextDim);
@@ -296,9 +351,15 @@ public sealed class QuickBarWindow : Window
                             _engine.StartNavigation(entry);
                         }
 
+                        var zoneDisplay = ZoneResolver.FormatZoneWithWard(
+                            entry.ZoneName,
+                            entry.TerritoryTypeId,
+                            entry.HousingWard,
+                            entry.HousingSubdivision);
                         var deletedInContext = false;
                         if (ImGui.BeginPopupContextItem($"##qb_ctx_{entry.Id}"))
                         {
+                            ImGui.SetWindowFontScale(_config.UiFontScale);
                             if (ImGui.MenuItem("立刻前往"))
                             {
                                 _engine.StartNavigation(entry);
@@ -311,7 +372,7 @@ public sealed class QuickBarWindow : Window
 
                             if (ImGui.MenuItem("复制坐标信息"))
                             {
-                                ImGui.SetClipboardText($"{entry.Name} - {entry.ZoneName} ({entry.MapX:F1}, {entry.MapY:F1})");
+                                ImGui.SetClipboardText($"{entry.Name} - {zoneDisplay} ({entry.MapX:F1}, {entry.MapY:F1})");
                                 SetFeedback($"已复制：{entry.Name}");
                             }
 
@@ -323,6 +384,7 @@ public sealed class QuickBarWindow : Window
 
                             if (ImGui.BeginMenu("移动分组"))
                             {
+                                ImGui.SetWindowFontScale(_config.UiFontScale);
                                 foreach (var g in _config.Groups)
                                 {
                                     if (ImGui.Selectable(g, entry.Group == g) && entry.Group != g)
@@ -371,8 +433,9 @@ public sealed class QuickBarWindow : Window
                         if (ImGui.IsItemHovered())
                         {
                             ImGui.BeginTooltip();
+                            ImGui.SetWindowFontScale(_config.UiFontScale);
                             ImGui.TextUnformatted(entry.Name);
-                            QgTheme.DrawColoredText(QgTheme.TextMuted, $"{entry.ZoneName} ({entry.MapX:F1}, {entry.MapY:F1})  ·  分组：{entry.Group}");
+                            QgTheme.DrawColoredText(QgTheme.TextMuted, $"{zoneDisplay} ({entry.MapX:F1}, {entry.MapY:F1})  ·  分组：{entry.Group}");
                             if (!string.IsNullOrWhiteSpace(entry.TargetObjectName) &&
                                 !string.Equals(entry.TargetObjectName, entry.Name, StringComparison.OrdinalIgnoreCase))
                             {
@@ -423,6 +486,8 @@ public sealed class QuickBarWindow : Window
             AutoInteract = autoInteract,
             ShowInQuickBar = true,
             PreferFly = true,
+            HousingWard = data.HousingWard,
+            HousingSubdivision = data.HousingSubdivision,
         };
 
         _config.Entries.Add(entry);

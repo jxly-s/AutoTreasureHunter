@@ -332,11 +332,135 @@ public sealed class ZoneResolver
         }
     }
 
-    public TeleportRoute? ResolveTeleportRoute(uint territoryId, Vector3 targetPos)
+    public static bool IsResidentialTerritory(uint territoryId) =>
+        territoryId is 339 or 340 or 341 or 641 or 979;
+
+    public static bool TryGetResidentialKeyword(uint territoryId, out string keyword)
+    {
+        keyword = territoryId switch
+        {
+            339 => "mist",
+            340 => "lavender",
+            341 => "goblet",
+            641 => "shirogane",
+            979 => "empyreum",
+            _ => string.Empty,
+        };
+        return !string.IsNullOrEmpty(keyword);
+    }
+
+    public static string FormatZoneWithWard(string zoneName, uint territoryId, int housingWard, bool housingSubdivision)
+    {
+        if (IsResidentialTerritory(territoryId) && housingWard > 0)
+        {
+            return $"{zoneName} {housingWard}区{(housingSubdivision ? "扩展" : string.Empty)}";
+        }
+
+        return zoneName;
+    }
+
+    public string? FindSubdivisionAethernetName(uint territoryId)
     {
         if (territoryId == 0)
         {
             return null;
+        }
+
+        try
+        {
+            var sheet = _dataManager.GetExcelSheet<HousingAethernet>();
+            if (sheet == null)
+            {
+                return null;
+            }
+
+            var rows = new List<HousingAethernet>();
+            foreach (var row in sheet)
+            {
+                if (row.RowId != 0 && row.TerritoryType.RowId == territoryId)
+                {
+                    rows.Add(row);
+                }
+            }
+
+            if (rows.Count == 0)
+            {
+                return null;
+            }
+
+            rows.Sort(static (a, b) => a.Order.CompareTo(b.Order));
+            var halfCount = rows.Count / 2;
+            foreach (var row in rows)
+            {
+                if (row.Order < halfCount)
+                {
+                    continue;
+                }
+
+                if (row.PlaceName.RowId != 0 && row.PlaceName.IsValid)
+                {
+                    var name = row.PlaceName.Value.Name.ToString();
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        return name.Trim();
+                    }
+                }
+            }
+
+            for (var i = halfCount; i < rows.Count; i++)
+            {
+                var row = rows[i];
+                if (row.PlaceName.RowId != 0 && row.PlaceName.IsValid)
+                {
+                    var name = row.PlaceName.Value.Name.ToString();
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        return name.Trim();
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"FindSubdivisionAethernetName failed for TerritoryId={territoryId}.");
+        }
+
+        return null;
+    }
+
+    public TeleportRoute? ResolveTeleportRoute(uint territoryId, Vector3 targetPos, int housingWard = 0, bool housingSubdivision = false)
+    {
+        if (territoryId == 0)
+        {
+            return null;
+        }
+
+        if (IsResidentialTerritory(territoryId) &&
+            housingWard is >= 1 and <= 30 &&
+            TryGetResidentialKeyword(territoryId, out var kw))
+        {
+            var housingCmd = $"{kw} w{housingWard}";
+            if (housingSubdivision)
+            {
+                var subShard = FindSubdivisionAethernetName(territoryId);
+                if (!string.IsNullOrWhiteSpace(subShard))
+                {
+                    housingCmd = $"{kw} w{housingWard} {subShard}";
+                }
+            }
+
+            return new TeleportRoute(
+                Kind: TeleportRouteKind.LifestreamCommand,
+                AetheryteId: 0,
+                AetheryteName: string.Empty,
+                MasterAetheryteId: 0,
+                MasterTerritoryId: 0,
+                MasterName: string.Empty,
+                MasterPosition: Vector3.Zero,
+                ShardAetheryteId: 0,
+                ShardName: string.Empty,
+                LifestreamCommand: housingCmd,
+                Description: $"住宅区定向：{housingWard}区{(housingSubdivision ? "扩展" : string.Empty)} (/li {housingCmd})");
         }
 
         var direct = FindNearestAetheryte(territoryId, targetPos);

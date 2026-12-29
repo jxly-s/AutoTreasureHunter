@@ -26,6 +26,7 @@ public sealed class Plugin : IDalamudPlugin
     public ITargetManager TargetManager { get; }
     public IDataManager DataManager { get; }
     public ICommandManager CommandManager { get; }
+    public IKeyState KeyState { get; }
     public IPluginLog Log { get; }
 
     public Configuration Configuration { get; }
@@ -48,6 +49,7 @@ public sealed class Plugin : IDalamudPlugin
         ITargetManager targetManager,
         IDataManager dataManager,
         ICommandManager commandManager,
+        IKeyState keyState,
         IPluginLog log)
     {
         PluginInterface = pluginInterface;
@@ -58,6 +60,7 @@ public sealed class Plugin : IDalamudPlugin
         TargetManager = targetManager;
         DataManager = dataManager;
         CommandManager = commandManager;
+        KeyState = keyState;
         Log = log;
 
         ECommonsMain.Init(pluginInterface, this, Module.DalamudReflector);
@@ -67,7 +70,7 @@ public sealed class Plugin : IDalamudPlugin
         Configuration.MigrateCoordinatesIfNeeded(ZoneResolver);
         Vnavmesh = new VnavmeshIpc(pluginInterface, log);
         Lifestream = new LifestreamIpc(pluginInterface, commandManager, log);
-        Interaction = new InteractionService(clientState, objectTable, targetManager, condition, log);
+        Interaction = new InteractionService(clientState, objectTable, targetManager, condition, keyState, log);
         Engine = new NavigationEngine(Configuration, clientState, log, ZoneResolver, Vnavmesh, Lifestream, Interaction);
 
         WindowSystem = new WindowSystem(PluginName);
