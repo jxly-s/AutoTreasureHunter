@@ -116,6 +116,19 @@ public sealed unsafe class InteractionService
 
     public bool IsCasting() => _condition[ConditionFlag.Casting] || _condition[ConditionFlag.Casting87];
 
+    public unsafe bool HasActiveTeleportRequest()
+    {
+        try
+        {
+            var telepo = Telepo.Instance();
+            return telepo != null && telepo->ActiveTeleportRequest;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public bool IsOccupied() =>
         _condition[ConditionFlag.OccupiedInEvent] ||
         _condition[ConditionFlag.Occupied33] ||

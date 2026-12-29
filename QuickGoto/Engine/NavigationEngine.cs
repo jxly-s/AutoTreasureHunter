@@ -75,6 +75,8 @@ public sealed class NavigationEngine
     private DateTime _zoneSettledSinceUtc;
     private DateTime _navigationStartedUtc = DateTime.MinValue;
     private bool _sawTeleportCast;
+    private DateTime _teleportCastStartedUtc = DateTime.MinValue;
+    private double _lastTeleportCastDurationSec;
     private DateTime _castCancelledSinceUtc = DateTime.MinValue;
     private NavState _pausedState = NavState.Idle;
     private DateTime _lastManualInputUtc = DateTime.MinValue;
@@ -161,6 +163,8 @@ public sealed class NavigationEngine
         _lastIssuedDesiredPos = Vector3.Zero;
         _navigationStartedUtc = DateTime.UtcNow;
         _sawTeleportCast = false;
+        _teleportCastStartedUtc = DateTime.MinValue;
+        _lastTeleportCastDurationSec = 0;
         _castCancelledSinceUtc = DateTime.MinValue;
         _pausedState = NavState.Idle;
         _lastManualInputUtc = DateTime.MinValue;
@@ -192,6 +196,8 @@ public sealed class NavigationEngine
         if (_interaction.IsBetweenAreas())
         {
             _sawTeleportCast = false;
+            _teleportCastStartedUtc = DateTime.MinValue;
+            _lastTeleportCastDurationSec = 0;
             _castCancelledSinceUtc = DateTime.MinValue;
         }
         else if (State != NavState.Idle && _activeEntry != null)
@@ -220,20 +226,42 @@ public sealed class NavigationEngine
                 {
                     if (_interaction.IsCasting())
                     {
-                        _sawTeleportCast = true;
-                        _castCancelledSinceUtc = DateTime.MinValue;
-                    }
-                    else if (_sawTeleportCast && !_lifestream.IsBusy() && !IsAtDestinationTerritoryAndWard(_activeEntry))
-                    {
-                        if (_castCancelledSinceUtc == DateTime.MinValue)
+                        if (!_sawTeleportCast)
                         {
-                            _castCancelledSinceUtc = now;
+                            _sawTeleportCast = true;
+                            _teleportCastStartedUtc = now;
+                            _lastTeleportCastDurationSec = 0;
+                        }
+                        else if (_teleportCastStartedUtc != DateTime.MinValue)
+                        {
+                            _lastTeleportCastDurationSec = (now - _teleportCastStartedUtc).TotalSeconds;
                         }
 
-                        if ((now - _castCancelledSinceUtc).TotalSeconds >= 0.45)
+                        _castCancelledSinceUtc = DateTime.MinValue;
+                    }
+                    else if (_sawTeleportCast)
+                    {
+                        if (_lifestream.IsBusy() ||
+                            _interaction.IsOccupied() ||
+                            _interaction.HasActiveTeleportRequest() ||
+                            IsAtDestinationTerritoryAndWard(_activeEntry))
                         {
-                            TriggerManualInterrupt("检测到传送读条被取消", now);
-                            return;
+                            _castCancelledSinceUtc = DateTime.MinValue;
+                        }
+                        else
+                        {
+                            if (_castCancelledSinceUtc == DateTime.MinValue)
+                            {
+                                _castCancelledSinceUtc = now;
+                            }
+
+                            // Distinguish mid-cast cancel (< 2.8s) from normal post-cast blue warp animation (>= 2.8s).
+                            var graceSec = _lastTeleportCastDurationSec < 2.8 ? 0.6 : 4.5;
+                            if ((now - _castCancelledSinceUtc).TotalSeconds >= graceSec)
+                            {
+                                TriggerManualInterrupt("检测到传送读条被取消", now);
+                                return;
+                            }
                         }
                     }
                 }
@@ -315,6 +343,8 @@ public sealed class NavigationEngine
         _zoneSettledSinceUtc = DateTime.MinValue;
         _navigationStartedUtc = DateTime.MinValue;
         _sawTeleportCast = false;
+        _teleportCastStartedUtc = DateTime.MinValue;
+        _lastTeleportCastDurationSec = 0;
         _castCancelledSinceUtc = DateTime.MinValue;
         _pausedState = NavState.Idle;
         _lastManualInputUtc = DateTime.MinValue;
@@ -435,6 +465,8 @@ public sealed class NavigationEngine
             _subPhaseEnteredUtc = DateTime.MinValue;
             _zoneSettledSinceUtc = DateTime.MinValue;
             _sawTeleportCast = false;
+            _teleportCastStartedUtc = DateTime.MinValue;
+            _lastTeleportCastDurationSec = 0;
             _castCancelledSinceUtc = DateTime.MinValue;
             var destLabel = ZoneResolver.FormatZoneWithWard(entry.ZoneName, entry.TerritoryTypeId, entry.HousingWard, entry.HousingSubdivision);
             TransitionTo(NavState.Teleporting, $"正在传送前往：{destLabel}");
@@ -902,6 +934,8 @@ public sealed class NavigationEngine
             _pausedState = State == NavState.ManualPaused ? _pausedState : State;
             _lastManualInputUtc = now;
             _sawTeleportCast = false;
+            _teleportCastStartedUtc = DateTime.MinValue;
+            _lastTeleportCastDurationSec = 0;
             _castCancelledSinceUtc = DateTime.MinValue;
             TransitionTo(NavState.ManualPaused, "手动控制中（松手后自动继续）");
             AddLog($"{reason}，已暂停并记住进度，停止操控 1.2 秒后自动继续...");
@@ -914,6 +948,8 @@ public sealed class NavigationEngine
         var targetState = _pausedState;
         _pausedState = NavState.Idle;
         _sawTeleportCast = false;
+        _teleportCastStartedUtc = DateTime.MinValue;
+        _lastTeleportCastDurationSec = 0;
         _castCancelledSinceUtc = DateTime.MinValue;
         _lastTickUtc = DateTime.MinValue;
 
