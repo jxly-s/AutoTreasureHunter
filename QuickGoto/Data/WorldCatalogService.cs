@@ -86,17 +86,14 @@ public sealed class WorldCatalogService
         _ = Task.Run(BuildIndexSafe);
     }
 
+    private readonly record struct RawNpcPlacement(NpcCatalogEntry Entry, bool IsFromLgb);
+
     public IReadOnlyList<NpcCatalogEntry> SearchNpcs(string query, int limit = 80)
     {
         var snapshot = _npcs;
-        if (snapshot.Count == 0 || limit <= 0)
+        if (snapshot.Count == 0 || limit <= 0 || string.IsNullOrWhiteSpace(query))
         {
             return [];
-        }
-
-        if (string.IsNullOrWhiteSpace(query))
-        {
-            return snapshot.Take(limit).ToList();
         }
 
         var trimmed = query.Trim();
@@ -179,14 +176,9 @@ public sealed class WorldCatalogService
     public IReadOnlyList<ItemVendorCatalogEntry> SearchItems(string query, int limit = 60)
     {
         var snapshot = _items;
-        if (snapshot.Count == 0 || limit <= 0)
+        if (snapshot.Count == 0 || limit <= 0 || string.IsNullOrWhiteSpace(query))
         {
             return [];
-        }
-
-        if (string.IsNullOrWhiteSpace(query))
-        {
-            return snapshot.Take(limit).ToList();
         }
 
         var trimmed = query.Trim();
@@ -286,12 +278,17 @@ public sealed class WorldCatalogService
                         }
 
                         var name = CleanSeText(row.Singular.ToString());
-                        if (string.IsNullOrWhiteSpace(name))
+                        if (!IsValidCnDisplayName(name))
                         {
                             continue;
                         }
 
                         var title = CleanSeText(row.Title.ToString());
+                        if (ContainsJapaneseKana(title))
+                        {
+                            title = string.Empty;
+                        }
+
                         residents[row.RowId] = (name, title);
                     }
                 }
@@ -301,10 +298,10 @@ public sealed class WorldCatalogService
                 _log.Error(ex, "[WorldCatalog] Failed reading ENpcResident sheet.");
             }
 
-            var npcsById = new Dictionary<uint, List<NpcCatalogEntry>>();
-            var allNpcs = new List<NpcCatalogEntry>(4096);
+            var rawByNpcId = new Dictionary<uint, List<RawNpcPlacement>>();
+            var allRawPlacements = new List<RawNpcPlacement>(4096);
 
-            void TryAddNpcPlacement(uint npcId, ZoneMapInfo zone, float x, float y, float z)
+            void TryAddNpcPlacement(uint npcId, ZoneMapInfo zone, float x, float y, float z, bool isFromLgb)
             {
                 if (float.IsNaN(x) || float.IsNaN(y) || float.IsNaN(z) ||
                     float.IsInfinity(x) || float.IsInfinity(y) || float.IsInfinity(z))
@@ -317,18 +314,18 @@ public sealed class WorldCatalogService
                     return;
                 }
 
-                if (!npcsById.TryGetValue(npcId, out var list))
+                if (!rawByNpcId.TryGetValue(npcId, out var list))
                 {
                     list = [];
-                    npcsById[npcId] = list;
+                    rawByNpcId[npcId] = list;
                 }
                 else
                 {
                     var pos = new Vector3(x, y, z);
                     foreach (var existing in list)
                     {
-                        if (existing.TerritoryTypeId == zone.TerritoryTypeId &&
-                            Vector3.DistanceSquared(new Vector3(existing.WorldX, existing.WorldY, existing.WorldZ), pos) < 9.0f)
+                        if (existing.Entry.TerritoryTypeId == zone.TerritoryTypeId &&
+                            Vector3.DistanceSquared(new Vector3(existing.Entry.WorldX, existing.Entry.WorldY, existing.Entry.WorldZ), pos) < 9.0f)
                         {
                             return;
                         }
@@ -348,39 +345,12 @@ public sealed class WorldCatalogService
                     WorldZ: z,
                     MapX: mapX,
                     MapY: mapY);
-                list.Add(entry);
-                allNpcs.Add(entry);
+                var raw = new RawNpcPlacement(entry, isFromLgb);
+                list.Add(raw);
+                allRawPlacements.Add(raw);
             }
 
-            _statusText = "正在扫描 Level 地图点位表...";
-            try
-            {
-                var levelSheet = _dataManager.GetExcelSheet<Level>();
-                if (levelSheet != null)
-                {
-                    foreach (var row in levelSheet)
-                    {
-                        var objId = row.Object.RowId;
-                        var terrId = row.Territory.RowId;
-                        if (row.RowId == 0 || objId == 0 || terrId == 0)
-                        {
-                            continue;
-                        }
-
-                        if (!residents.ContainsKey(objId) || !validZones.TryGetValue(terrId, out var zone))
-                        {
-                            continue;
-                        }
-
-                        TryAddNpcPlacement(objId, zone, row.X, row.Y, row.Z);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _log.Error(ex, "[WorldCatalog] Failed scanning Level sheet.");
-            }
-
+            // Scan LGB scene files FIRST so permanent world placements take precedence over Level quest-stage markers.
             _statusText = "正在解析各主城与野外场景 LGB 布局...";
             try
             {
@@ -445,7 +415,7 @@ public sealed class WorldCatalogService
                                         }
 
                                         var tr = inst.Transform.Translation;
-                                        TryAddNpcPlacement(npcId, zone, tr.X, tr.Y, tr.Z);
+                                        TryAddNpcPlacement(npcId, zone, tr.X, tr.Y, tr.Z, isFromLgb: true);
                                     }
                                 }
                             }
@@ -462,6 +432,53 @@ public sealed class WorldCatalogService
                 _log.Error(ex, "[WorldCatalog] Failed scanning TerritoryType LGB files.");
             }
 
+            _statusText = "正在扫描 Level 地图点位表...";
+            try
+            {
+                var levelSheet = _dataManager.GetExcelSheet<Level>();
+                if (levelSheet != null)
+                {
+                    foreach (var row in levelSheet)
+                    {
+                        var objId = row.Object.RowId;
+                        var terrId = row.Territory.RowId;
+                        if (row.RowId == 0 || objId == 0 || terrId == 0)
+                        {
+                            continue;
+                        }
+
+                        if (!residents.ContainsKey(objId) || !validZones.TryGetValue(terrId, out var zone))
+                        {
+                            continue;
+                        }
+
+                        TryAddNpcPlacement(objId, zone, row.X, row.Y, row.Z, isFromLgb: false);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Error(ex, "[WorldCatalog] Failed scanning Level sheet.");
+            }
+
+            var rawEntriesById = new Dictionary<uint, List<NpcCatalogEntry>>(rawByNpcId.Count);
+            foreach (var (npcId, list) in rawByNpcId)
+            {
+                var entries = new List<NpcCatalogEntry>(list.Count);
+                foreach (var p in list)
+                {
+                    entries.Add(p.Entry);
+                }
+
+                rawEntriesById[npcId] = entries;
+            }
+
+            _statusText = "正在关联商人商店与可购道具目录...";
+            var (allItems, vendorNpcIds) = BuildVendorItemCatalog(rawEntriesById);
+
+            _statusText = "正在智能去重 NPC 与任务分身点位...";
+            var allNpcs = DeduplicateNpcPlacements(allRawPlacements, vendorNpcIds);
+
             allNpcs.Sort(static (a, b) =>
             {
                 var cmp = string.Compare(a.Name, b.Name, StringComparison.CurrentCulture);
@@ -474,16 +491,13 @@ public sealed class WorldCatalogService
                 return cmp != 0 ? cmp : a.NpcId.CompareTo(b.NpcId);
             });
 
-            _statusText = "正在关联商人商店与可购道具目录...";
-            var allItems = BuildVendorItemCatalog(npcsById);
-
             _npcs = allNpcs;
             _items = allItems;
             Interlocked.Increment(ref _version);
             _isReady = true;
             _isBuilding = false;
             _statusText = $"已就绪：{allNpcs.Count:N0} 个 NPC 点位 · {allItems.Count:N0} 种可购道具 ({sw.ElapsedMilliseconds}ms)";
-            _log.Info($"[QuickGoto] WorldCatalog indexed {allNpcs.Count} NPC placements and {allItems.Count} purchasable items in {sw.ElapsedMilliseconds}ms.");
+            _log.Info($"[QuickGoto] WorldCatalog indexed {allNpcs.Count} deduplicated NPCs and {allItems.Count} purchasable items in {sw.ElapsedMilliseconds}ms.");
         }
         catch (Exception ex)
         {
@@ -493,8 +507,150 @@ public sealed class WorldCatalogService
         }
     }
 
-    private List<ItemVendorCatalogEntry> BuildVendorItemCatalog(Dictionary<uint, List<NpcCatalogEntry>> npcsById)
+    private static bool IsBetterNpcPlacement(RawNpcPlacement candidate, RawNpcPlacement current, HashSet<uint> vendorNpcIds)
     {
+        var candVendor = vendorNpcIds.Contains(candidate.Entry.NpcId);
+        var currVendor = vendorNpcIds.Contains(current.Entry.NpcId);
+        if (candVendor != currVendor)
+        {
+            return candVendor;
+        }
+
+        var candHasTitle = !string.IsNullOrEmpty(candidate.Entry.Title);
+        var currHasTitle = !string.IsNullOrEmpty(current.Entry.Title);
+        if (candHasTitle != currHasTitle)
+        {
+            return candHasTitle;
+        }
+
+        if (candidate.IsFromLgb != current.IsFromLgb)
+        {
+            return candidate.IsFromLgb;
+        }
+
+        return candidate.Entry.NpcId < current.Entry.NpcId;
+    }
+
+    private static List<NpcCatalogEntry> DeduplicateNpcPlacements(
+        List<RawNpcPlacement> rawPlacements,
+        HashSet<uint> vendorNpcIds)
+    {
+        // Stage 1: Same (Name, Title, TerritoryTypeId) within < 15m 3D OR <= 0.5 map units -> keep single best entry.
+        var stage1ByKey = new Dictionary<(string Name, string Title, uint TerritoryId), List<RawNpcPlacement>>();
+        foreach (var raw in rawPlacements)
+        {
+            var key = (raw.Entry.Name, raw.Entry.Title, raw.Entry.TerritoryTypeId);
+            if (!stage1ByKey.TryGetValue(key, out var cluster))
+            {
+                cluster = [raw];
+                stage1ByKey[key] = cluster;
+                continue;
+            }
+
+            var pos = new Vector3(raw.Entry.WorldX, raw.Entry.WorldY, raw.Entry.WorldZ);
+            var mergedIdx = -1;
+            for (var i = 0; i < cluster.Count; i++)
+            {
+                var ex = cluster[i].Entry;
+                var close3D = Vector3.DistanceSquared(new Vector3(ex.WorldX, ex.WorldY, ex.WorldZ), pos) < 225f;
+                var closeMap = MathF.Abs(ex.MapX - raw.Entry.MapX) <= 0.5f &&
+                               MathF.Abs(ex.MapY - raw.Entry.MapY) <= 0.5f;
+                if (close3D || closeMap)
+                {
+                    mergedIdx = i;
+                    break;
+                }
+            }
+
+            if (mergedIdx < 0)
+            {
+                cluster.Add(raw);
+            }
+            else if (IsBetterNpcPlacement(raw, cluster[mergedIdx], vendorNpcIds))
+            {
+                cluster[mergedIdx] = raw;
+            }
+        }
+
+        // Stage 2: Group by (Name, TerritoryTypeId) to drop Level-only quest-stage clones and collapse 1.5-map-unit grids.
+        var byNameAndZone = new Dictionary<(string Name, uint TerritoryId), List<RawNpcPlacement>>();
+        foreach (var cluster in stage1ByKey.Values)
+        {
+            foreach (var p in cluster)
+            {
+                var nzKey = (p.Entry.Name, p.Entry.TerritoryTypeId);
+                if (!byNameAndZone.TryGetValue(nzKey, out var group))
+                {
+                    group = [];
+                    byNameAndZone[nzKey] = group;
+                }
+
+                group.Add(p);
+            }
+        }
+
+        var deduped = new List<NpcCatalogEntry>(byNameAndZone.Count);
+        var levelGrid = new Dictionary<(int CellX, int CellY), RawNpcPlacement>();
+
+        foreach (var group in byNameAndZone.Values)
+        {
+            var hasAuthoritative = false;
+            HashSet<string>? authoritativeTitles = null;
+
+            foreach (var p in group)
+            {
+                if (p.IsFromLgb || vendorNpcIds.Contains(p.Entry.NpcId))
+                {
+                    hasAuthoritative = true;
+                    if (!string.IsNullOrEmpty(p.Entry.Title))
+                    {
+                        authoritativeTitles ??= new HashSet<string>(StringComparer.Ordinal);
+                        authoritativeTitles.Add(p.Entry.Title);
+                    }
+                }
+            }
+
+            levelGrid.Clear();
+            foreach (var p in group)
+            {
+                var isAuthoritative = p.IsFromLgb || vendorNpcIds.Contains(p.Entry.NpcId);
+                if (isAuthoritative)
+                {
+                    deduped.Add(p.Entry);
+                    continue;
+                }
+
+                if (hasAuthoritative)
+                {
+                    var hasUniqueNonEmptyTitle = !string.IsNullOrEmpty(p.Entry.Title) &&
+                                                 (authoritativeTitles == null || !authoritativeTitles.Contains(p.Entry.Title));
+                    if (!hasUniqueNonEmptyTitle)
+                    {
+                        continue;
+                    }
+                }
+
+                var cell = ((int)MathF.Floor(p.Entry.MapX / 1.5f), (int)MathF.Floor(p.Entry.MapY / 1.5f));
+                if (!levelGrid.TryGetValue(cell, out var existingInCell) ||
+                    IsBetterNpcPlacement(p, existingInCell, vendorNpcIds))
+                {
+                    levelGrid[cell] = p;
+                }
+            }
+
+            foreach (var survivor in levelGrid.Values)
+            {
+                deduped.Add(survivor.Entry);
+            }
+        }
+
+        return deduped;
+    }
+
+    private (List<ItemVendorCatalogEntry> Items, HashSet<uint> VendorNpcIds) BuildVendorItemCatalog(
+        Dictionary<uint, List<NpcCatalogEntry>> npcsById)
+    {
+        var vendorNpcIds = new HashSet<uint>();
         var itemMeta = new Dictionary<uint, (string Name, uint PriceMid)>();
         try
         {
@@ -509,7 +665,7 @@ public sealed class WorldCatalogService
                     }
 
                     var name = CleanSeText(row.Name.ToString());
-                    if (!string.IsNullOrEmpty(name))
+                    if (IsValidCnDisplayName(name))
                     {
                         itemMeta[row.RowId] = (name, row.PriceMid);
                     }
@@ -791,9 +947,8 @@ public sealed class WorldCatalogService
         }
 
         var offersByItem = new Dictionary<uint, List<VendorOfferEntry>>();
-        var seenOfferKeysByItem = new Dictionary<uint, HashSet<(uint NpcId, uint TerritoryId, string Price)>>();
 
-        void AddItemOffer(uint itemId, HashSet<uint> vendorNpcIds, string priceText, string shopType)
+        void AddItemOffer(uint itemId, HashSet<uint> shopNpcIds, string priceText, string shopType)
         {
             if (itemId == 0 || !itemMeta.ContainsKey(itemId))
             {
@@ -806,24 +961,48 @@ public sealed class WorldCatalogService
                 offersByItem[itemId] = offerList;
             }
 
-            if (!seenOfferKeysByItem.TryGetValue(itemId, out var seenKeys))
-            {
-                seenKeys = [];
-                seenOfferKeysByItem[itemId] = seenKeys;
-            }
-
-            foreach (var npcId in vendorNpcIds)
+            foreach (var npcId in shopNpcIds)
             {
                 if (!npcsById.TryGetValue(npcId, out var placements))
                 {
                     continue;
                 }
 
+                vendorNpcIds.Add(npcId);
                 foreach (var npcEntry in placements)
                 {
-                    if (seenKeys.Add((npcEntry.NpcId, npcEntry.TerritoryTypeId, priceText)))
+                    var pos = new Vector3(npcEntry.WorldX, npcEntry.WorldY, npcEntry.WorldZ);
+                    var roundedMapX = MathF.Round(npcEntry.MapX, 1);
+                    var roundedMapY = MathF.Round(npcEntry.MapY, 1);
+                    var duplicateIdx = -1;
+
+                    for (var i = 0; i < offerList.Count; i++)
+                    {
+                        var ex = offerList[i];
+                        if (ex.Npc.TerritoryTypeId != npcEntry.TerritoryTypeId ||
+                            !string.Equals(ex.PriceText, priceText, StringComparison.Ordinal) ||
+                            !string.Equals(ex.Npc.Name, npcEntry.Name, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        var close3D = Vector3.DistanceSquared(new Vector3(ex.Npc.WorldX, ex.Npc.WorldY, ex.Npc.WorldZ), pos) < 225f;
+                        var sameRoundedMap = MathF.Abs(MathF.Round(ex.Npc.MapX, 1) - roundedMapX) < 0.05f &&
+                                             MathF.Abs(MathF.Round(ex.Npc.MapY, 1) - roundedMapY) < 0.05f;
+                        if (close3D || sameRoundedMap)
+                        {
+                            duplicateIdx = i;
+                            break;
+                        }
+                    }
+
+                    if (duplicateIdx < 0)
                     {
                         offerList.Add(new VendorOfferEntry(npcEntry, priceText, shopType));
+                    }
+                    else if (string.IsNullOrEmpty(offerList[duplicateIdx].Npc.Title) && !string.IsNullOrEmpty(npcEntry.Title))
+                    {
+                        offerList[duplicateIdx] = new VendorOfferEntry(npcEntry, priceText, shopType);
                     }
                 }
             }
@@ -1063,7 +1242,61 @@ public sealed class WorldCatalogService
             return cmp != 0 ? cmp : a.ItemId.CompareTo(b.ItemId);
         });
 
-        return results;
+        return (results, vendorNpcIds);
+    }
+
+    private static bool ContainsJapaneseKana(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
+
+        foreach (var c in text)
+        {
+            if ((c >= '\u3040' && c <= '\u309F') ||
+                (c >= '\u30A0' && c <= '\u30FF') ||
+                (c >= '\uFF65' && c <= '\uFF9F') ||
+                (c >= '\u31F0' && c <= '\u31FF'))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsValidCnDisplayName(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        if (text[0] is '_' or '[' || ContainsJapaneseKana(text))
+        {
+            return false;
+        }
+
+        if (text.Contains("TEST", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("DEBUG", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("Dummy", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("未使用", StringComparison.Ordinal) ||
+            text.Contains("测试", StringComparison.Ordinal) ||
+            text.Contains('仮'))
+        {
+            return false;
+        }
+
+        foreach (var c in text)
+        {
+            if (char.IsLetterOrDigit(c))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string CleanSeText(string raw)

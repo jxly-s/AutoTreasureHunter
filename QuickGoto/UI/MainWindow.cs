@@ -52,15 +52,21 @@ public sealed class MainWindow : Window
     private uint _lastManualResidentialTerritoryId;
     private bool _manualExpanded;
 
-    // Group management inputs
+    // Group management inputs & expansion state
     private string _newGroupName = string.Empty;
     private string _renameGroupInput = string.Empty;
+    private readonly HashSet<string> _expandedGroups = new(StringComparer.Ordinal);
 
-    // Edit modal, drag-drop & splitter state
+    // Edit modal, drag-drop, collapse & splitter state
     private WaypointEntry? _editingEntry;
     private bool _openEditPopupPending;
     private bool _splitterDragging;
     private string? _draggingEntryId;
+    private bool _isCollapsed;
+    private float _expandedWindowHeight = 660f;
+    private float _lastWindowWidth = 780f;
+    private float _collapsedWindowHeight = 76f;
+    private bool _pendingCollapseResize;
 
     // World NPC & item vendor catalog search state
     private int _catalogSearchMode;
@@ -109,6 +115,36 @@ public sealed class MainWindow : Window
     {
         QgTheme.ApplyConfig(_config);
         QgTheme.Push(0.96f);
+
+        var baseFlags = ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
+        if (_isCollapsed)
+        {
+            Flags = baseFlags | ImGuiWindowFlags.NoResize;
+            SizeConstraints = new WindowSizeConstraints
+            {
+                MinimumSize = new Vector2(520, 56),
+                MaximumSize = new Vector2(8192, 8192),
+            };
+        }
+        else
+        {
+            Flags = baseFlags;
+            SizeConstraints = new WindowSizeConstraints
+            {
+                MinimumSize = new Vector2(520, 380),
+                MaximumSize = new Vector2(8192, 8192),
+            };
+        }
+
+        if (_pendingCollapseResize)
+        {
+            var targetW = MathF.Max(520f, _lastWindowWidth);
+            var targetH = _isCollapsed
+                ? _collapsedWindowHeight
+                : MathF.Max(380f, _expandedWindowHeight);
+            ImGui.SetNextWindowSize(new Vector2(targetW, targetH), ImGuiCond.Always);
+            _pendingCollapseResize = false;
+        }
     }
 
     public override void PostDraw()
@@ -119,6 +155,18 @@ public sealed class MainWindow : Window
     public override void Draw()
     {
         ImGui.SetWindowFontScale(_config.UiFontScale);
+
+        var winSize = ImGui.GetWindowSize();
+        if (winSize.X >= 520f)
+        {
+            _lastWindowWidth = winSize.X;
+        }
+
+        if (!_isCollapsed && winSize.Y >= 380f)
+        {
+            _expandedWindowHeight = winSize.Y;
+        }
+
         QgTheme.DrawTopAccentStrip();
 
         var requestThemePopup = false;
@@ -133,7 +181,15 @@ public sealed class MainWindow : Window
                 {
                     requestThemePopup = true;
                 }
+            },
+            isCollapsed: _isCollapsed,
+            onToggleCollapse: () =>
+            {
+                _isCollapsed = !_isCollapsed;
+                _pendingCollapseResize = true;
             });
+
+        _collapsedWindowHeight = MathF.Max(64f, ImGui.GetCursorPosY() + ImGui.GetStyle().WindowPadding.Y);
 
         if (requestThemePopup)
         {
@@ -141,6 +197,12 @@ public sealed class MainWindow : Window
         }
 
         DrawThemePopup();
+
+        if (_isCollapsed)
+        {
+            DrawFeedbackBanner();
+            return;
+        }
 
         ImGui.Spacing();
         DrawStatusStripCard();
@@ -208,7 +270,7 @@ public sealed class MainWindow : Window
         var curY = ImGui.GetCursorScreenPos().Y;
         var winPos = ImGui.GetWindowPos();
         var rightMax = winPos.X + ImGui.GetWindowContentRegionMax().X;
-        ImGui.SetCursorScreenPos(new Vector2(rightMax - 36f - btnW, curY));
+        ImGui.SetCursorScreenPos(new Vector2(rightMax - 70f - btnW, curY));
 
         ImGui.PushStyleColor(ImGuiCol.Button, QgTheme.BgCardAlt);
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, QgTheme.CyanSoft);
@@ -264,12 +326,17 @@ public sealed class MainWindow : Window
             var max = ImGui.GetItemRectMax();
             ImGui.PopStyleColor(4);
 
-            var swatchCenter = new Vector2(min.X + 13f, (min.Y + max.Y) * 0.5f);
-            draw.AddCircleFilled(swatchCenter, 5.5f, ImGui.ColorConvertFloat4ToU32(new Vector4(preset.Accent, 1f)));
-            draw.AddCircle(swatchCenter, 5.5f, ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 1f, 1f, 0.45f)), 16, 1f);
+            var swatchCenter = new Vector2(min.X + 13.5f, (min.Y + max.Y) * 0.5f);
+            var bgLum = (preset.Bg.X * 0.299f) + (preset.Bg.Y * 0.587f) + (preset.Bg.Z * 0.114f);
+            var ringBorder = bgLum > 0.55f
+                ? new Vector4(0.15f, 0.20f, 0.28f, 0.55f)
+                : new Vector4(1f, 1f, 1f, 0.50f);
+            draw.AddCircleFilled(swatchCenter, 6.4f, ImGui.ColorConvertFloat4ToU32(new Vector4(preset.Bg, 1f)), 20);
+            draw.AddCircle(swatchCenter, 6.4f, ImGui.ColorConvertFloat4ToU32(ringBorder), 20, 1.0f);
+            draw.AddCircleFilled(swatchCenter, 3.6f, ImGui.ColorConvertFloat4ToU32(new Vector4(preset.Accent, 1f)), 16);
             var labelSize = ImGui.CalcTextSize(preset.Name);
             draw.AddText(
-                new Vector2(min.X + 24f, min.Y + (presetBtnH - labelSize.Y) * 0.5f),
+                new Vector2(min.X + 25f, min.Y + (presetBtnH - labelSize.Y) * 0.5f),
                 ImGui.ColorConvertFloat4ToU32(isSelected ? QgTheme.TextPrimary : QgTheme.TextMuted),
                 preset.Name);
 
@@ -301,7 +368,7 @@ public sealed class MainWindow : Window
         ImGui.SetNextItemWidth(210f);
         if (ImGui.ColorEdit3("强调色", ref accent))
         {
-            _config.ThemePresetIndex = 6;
+            _config.ThemePresetIndex = QgTheme.Presets.Length;
             _config.CustomAccentR = accent.X;
             _config.CustomAccentG = accent.Y;
             _config.CustomAccentB = accent.Z;
@@ -315,7 +382,7 @@ public sealed class MainWindow : Window
         ImGui.SetNextItemWidth(210f);
         if (ImGui.ColorEdit3("窗口底色", ref bg))
         {
-            _config.ThemePresetIndex = 6;
+            _config.ThemePresetIndex = QgTheme.Presets.Length;
             _config.CustomAccentR = accent.X;
             _config.CustomAccentG = accent.Y;
             _config.CustomAccentB = accent.Z;
@@ -477,9 +544,9 @@ public sealed class MainWindow : Window
 
             if (QgTheme.DrawSemanticButton(
                     "收藏选中 NPC / 物体",
-                    QgTheme.EmeraldBg,
-                    QgTheme.EmeraldHover,
-                    new Vector4(0.20f, 0.83f, 0.60f, 0.55f),
+                    QgTheme.CapturePrimaryBg,
+                    QgTheme.CapturePrimaryHover,
+                    QgTheme.CapturePrimaryBorder,
                     new Vector2(w, btnH)))
             {
                 if (_interaction.TryCaptureCurrentTarget(_resolver, out var captured, out var err) && captured != null)
@@ -495,9 +562,9 @@ public sealed class MainWindow : Window
             ImGui.SameLine(0, 8f);
             if (QgTheme.DrawSemanticButton(
                     "收藏当前站立位置",
-                    QgTheme.CyanBg,
-                    QgTheme.CyanHover,
-                    QgTheme.CyanBorder,
+                    QgTheme.CaptureSecondaryBg,
+                    QgTheme.CaptureSecondaryHover,
+                    QgTheme.CaptureSecondaryBorder,
                     new Vector2(w, btnH)))
             {
                 if (_interaction.TryCapturePlayerPosition(_resolver, out var captured, out var err) && captured != null)
@@ -511,7 +578,12 @@ public sealed class MainWindow : Window
             }
 
             ImGui.SameLine(0, 8f);
-            if (ImGui.Button("收藏地图插旗点", new Vector2(w, btnH)))
+            if (QgTheme.DrawSemanticButton(
+                    "收藏地图插旗点",
+                    QgTheme.CaptureTertiaryBg,
+                    QgTheme.CaptureTertiaryHover,
+                    QgTheme.CaptureTertiaryBorder,
+                    new Vector2(w, btnH)))
             {
                 if (_resolver.TryGetFlagMarker(out var flag) && flag != null)
                 {
@@ -649,8 +721,7 @@ public sealed class MainWindow : Window
                 if (ImGui.BeginCombo("目标地图", preview))
                 {
                     ImGui.SetWindowFontScale(_config.UiFontScale);
-                    ImGui.SetNextItemWidth(-1);
-                    ImGui.InputTextWithHint("##ZoneSearch", "输入中文地图名或 ID 搜索...", ref _manualZoneSearch, 64);
+                    _ = QgTheme.InputTextWithClear("##ZoneSearch", "输入中文地图名或 ID 搜索...", ref _manualZoneSearch, 64, -1f);
                     foreach (var zone in _resolver.SearchZones(_manualZoneSearch, 60))
                     {
                         var isSelected = zone.TerritoryTypeId == _manualTerritoryId;
@@ -846,8 +917,8 @@ public sealed class MainWindow : Window
                 filtered.Add(i);
             }
 
-            ImGui.SetNextItemWidth(MathF.Min(260f, MathF.Max(140f, ImGui.GetContentRegionAvail().X - 120f)));
-            ImGui.InputTextWithHint("##EntrySearch", "搜索名称 / 地图 / 备注...", ref _searchQuery, 64);
+            var entrySearchW = MathF.Min(260f, MathF.Max(140f, ImGui.GetContentRegionAvail().X - 120f));
+            _ = QgTheme.InputTextWithClear("##EntrySearch", "搜索名称 / 地图 / 备注...", ref _searchQuery, 64, entrySearchW);
             ImGui.SameLine();
             ImGui.AlignTextToFramePadding();
             var countLabel = filtered.Count == _config.Entries.Count
@@ -893,6 +964,9 @@ public sealed class MainWindow : Window
                     if (ImGui.BeginChild("##row", new Vector2(0, rowH), true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
                     {
                         ImGui.SetWindowFontScale(_config.UiFontScale);
+                        var rowMin = ImGui.GetWindowPos();
+                        var rowMax = rowMin + ImGui.GetWindowSize();
+                        var showRowDropHighlight = false;
                         var zoneDisplay = ZoneResolver.FormatZoneWithWard(
                             entry.ZoneName,
                             entry.TerritoryTypeId,
@@ -916,7 +990,7 @@ public sealed class MainWindow : Window
                                 _engine.StartNavigation(entry);
                             }
 
-                            AttachEntryDragDrop(entry, ref removedOrMoved);
+                            AttachEntryDragDrop(entry, ref removedOrMoved, ref showRowDropHighlight);
 
                             if (ImGui.BeginPopupContextItem($"##ml_ctx_{entry.Id}"))
                             {
@@ -936,7 +1010,7 @@ public sealed class MainWindow : Window
                                 ImGuiSelectableFlags.None,
                                 new Vector2(MathF.Max(12f, nameSize.X), nameSize.Y));
                             ImGui.PopStyleColor(2);
-                            AttachEntryDragDrop(entry, ref removedOrMoved);
+                            AttachEntryDragDrop(entry, ref removedOrMoved, ref showRowDropHighlight);
                             if (ImGui.IsItemHovered())
                             {
                                 ImGui.BeginTooltip();
@@ -1047,6 +1121,11 @@ public sealed class MainWindow : Window
                             ImGui.EndPopup();
                         }
 
+                        if (!removedOrMoved && showRowDropHighlight)
+                        {
+                            QgTheme.DrawCustomDropHighlight(rowMin, rowMax, 8f);
+                        }
+
                         if (removedOrMoved)
                         {
                             ImGui.EndChild();
@@ -1153,7 +1232,7 @@ public sealed class MainWindow : Window
         }
     }
 
-    private void AttachEntryDragDrop(WaypointEntry entry, ref bool removedOrMoved)
+    private void AttachEntryDragDrop(WaypointEntry entry, ref bool removedOrMoved, ref bool showDropHighlight)
     {
         if (ImGui.BeginDragDropSource())
         {
@@ -1166,6 +1245,12 @@ public sealed class MainWindow : Window
 
         if (ImGui.BeginDragDropTarget())
         {
+            if (!string.IsNullOrEmpty(_draggingEntryId) &&
+                !string.Equals(_draggingEntryId, entry.Id, StringComparison.Ordinal))
+            {
+                showDropHighlight = true;
+            }
+
             var payload = ImGui.AcceptDragDropPayload("QG_ENTRY");
             if (!payload.IsNull && !string.IsNullOrEmpty(_draggingEntryId))
             {
@@ -1247,11 +1332,10 @@ public sealed class MainWindow : Window
             var groupComboW = MathF.Max(118f, ImGui.CalcTextSize(_catalogTargetGroup).X + padX2 + 28f);
             var groupLabelW = ImGui.CalcTextSize("加入分组").X + 10f;
             var searchW = MathF.Max(120f, ImGui.GetContentRegionAvail().X - groupComboW - groupLabelW - 12f);
-            ImGui.SetNextItemWidth(searchW);
             var hint = _catalogSearchMode == 0
                 ? "搜索 NPC 名称 / 称号 / 地图 / ID（支持空格多词）..."
                 : "搜索道具名称 / ItemId（查所有售卖该道具的商人）...";
-            ImGui.InputTextWithHint("##CatalogQuery", hint, ref _catalogQuery, 96);
+            _ = QgTheme.InputTextWithClear("##CatalogQuery", hint, ref _catalogQuery, 96, searchW);
 
             ImGui.SameLine(0, 8f);
             ImGui.SetNextItemWidth(groupComboW);
@@ -1275,10 +1359,17 @@ public sealed class MainWindow : Window
                 ImGui.EndCombo();
             }
 
+            var isQueryBlank = string.IsNullOrWhiteSpace(_catalogQuery);
             var catalogVer = _catalog.Version;
             if (_catalog.IsReady)
             {
-                if (_catalogSearchMode == 0)
+                if (isQueryBlank)
+                {
+                    QgTheme.DrawColoredText(
+                        QgTheme.TextDim,
+                        $"离线国服数据库：已就绪 {_catalog.NpcCount:N0} 个去重 NPC 点位 · {_catalog.ItemCount:N0} 种商店可购道具");
+                }
+                else if (_catalogSearchMode == 0)
                 {
                     if (_catalogQuery != _lastCachedNpcQuery || catalogVer != _lastCachedNpcVersion)
                     {
@@ -1289,7 +1380,7 @@ public sealed class MainWindow : Window
 
                     QgTheme.DrawColoredText(
                         QgTheme.TextDim,
-                        $"离线索引：{_catalog.NpcCount:N0} 个 NPC 点位 · {_catalog.ItemCount:N0} 种可购道具  |  当前匹配 {_cachedNpcResults.Count} 条（最多显示前 80 条）");
+                        $"离线国服数据库：{_catalog.NpcCount:N0} 个 NPC · {_catalog.ItemCount:N0} 种道具  |  当前匹配 {_cachedNpcResults.Count} 条（上限 80 条）");
                 }
                 else
                 {
@@ -1302,7 +1393,7 @@ public sealed class MainWindow : Window
 
                     QgTheme.DrawColoredText(
                         QgTheme.TextDim,
-                        $"离线索引：{_catalog.NpcCount:N0} 个 NPC 点位 · {_catalog.ItemCount:N0} 种可购道具  |  当前匹配 {_cachedItemResults.Count} 种道具（最多显示前 60 种）");
+                        $"离线国服数据库：{_catalog.NpcCount:N0} 个 NPC · {_catalog.ItemCount:N0} 种道具  |  当前匹配 {_cachedItemResults.Count} 种道具（上限 60 种）");
                 }
             }
             else
@@ -1326,6 +1417,23 @@ public sealed class MainWindow : Window
                         _catalog.IsBuilding
                             ? $"正在后台构建离线游戏数据库索引：{_catalog.StatusText}"
                             : _catalog.StatusText);
+                }
+                else if (isQueryBlank)
+                {
+                    ImGui.Spacing();
+                    QgTheme.DrawCardTitle(
+                        _catalogSearchMode == 0 ? "搜索全游戏 NPC 精确坐标" : "按道具反查全部售卖 / 兑换商人",
+                        QgTheme.Cyan);
+                    ImGui.Spacing();
+                    QgTheme.DrawColoredText(
+                        QgTheme.TextMuted,
+                        _catalogSearchMode == 0
+                            ? "请在上方输入框输入 NPC 名称、头衔或地图名称（支持空格分隔多关键词，如：“田园郡 库洛” 或 “补给官”）。"
+                            : "请在上方输入框输入想购买或兑换的道具名称（如：“萨维奈圆葱”、“暗物质”、“探险币”），即可列出所有售卖商人及价格。");
+                    ImGui.Spacing();
+                    QgTheme.DrawColoredText(
+                        QgTheme.TextDim,
+                        $"当前离线索引已过滤无效占位数据并智能合并重复分身：共 {_catalog.NpcCount:N0} 个有效 NPC 点位，{_catalog.ItemCount:N0} 种可购/可兑换道具。");
                 }
                 else if (_catalogSearchMode == 0)
                 {
@@ -1592,14 +1700,18 @@ public sealed class MainWindow : Window
 
     private void DrawGroupManagerTab(float cardHeight)
     {
-        if (QgTheme.BeginCard("##QG_GroupMgrCard", height: cardHeight, scrollable: true))
+        if (QgTheme.BeginCard("##QG_GroupMgrCard", height: cardHeight))
         {
             ImGui.SetWindowFontScale(_config.UiFontScale);
-            QgTheme.DrawCardTitle("自定义分组管理", QgTheme.Indigo);
-            ImGui.SetNextItemWidth(240);
-            ImGui.InputTextWithHint("##NewGroup", "输入新分组名称", ref _newGroupName, 32);
-            ImGui.SameLine();
-            if (QgTheme.DrawSemanticButton("新建分组", QgTheme.CyanBg, QgTheme.CyanHover, QgTheme.CyanBorder, new Vector2(90f, 0)))
+            QgTheme.DrawCardTitle("自定义分组管理（点击分组卡片展开查看与调度组内坐标）", QgTheme.Indigo);
+
+            var frameH = ImGui.GetFrameHeight();
+            var padX2 = ImGui.GetStyle().FramePadding.X * 2f;
+            var createBtnW = MathF.Max(92f, ImGui.CalcTextSize("新建分组").X + padX2 + 12f);
+            ImGui.SetNextItemWidth(MathF.Min(260f, MathF.Max(140f, ImGui.GetContentRegionAvail().X - createBtnW - 140f)));
+            ImGui.InputTextWithHint("##NewGroup", "输入新分组名称...", ref _newGroupName, 32);
+            ImGui.SameLine(0, 8f);
+            if (QgTheme.DrawSemanticButton("新建分组", QgTheme.CyanBg, QgTheme.CyanHover, QgTheme.CyanBorder, new Vector2(createBtnW, frameH)))
             {
                 var g = _newGroupName.Trim();
                 if (string.IsNullOrEmpty(g))
@@ -1613,66 +1725,137 @@ public sealed class MainWindow : Window
                 else
                 {
                     _config.Groups.Add(g);
+                    _expandedGroups.Add(g);
                     _config.Save();
                     _newGroupName = string.Empty;
                     SetFeedback($"已新建分组：{g}");
                 }
             }
 
-            ImGui.Separator();
-            if (ImGui.BeginTable("##QG_GroupTbl", 2, ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.SizingStretchProp))
+            ImGui.SameLine(0, 10f);
+            ImGui.AlignTextToFramePadding();
+            QgTheme.DrawColoredText(QgTheme.TextDim, $"共 {_config.Groups.Count} 个分组 · {_config.Entries.Count} 条地点");
+
+            var listAvailH = MathF.Max(60f, ImGui.GetContentRegionAvail().Y);
+            ImGui.PushStyleColor(ImGuiCol.ChildBg, QgTheme.BgTerminal);
+            ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 8f);
+            if (ImGui.BeginChild("##QG_GroupListChild", new Vector2(0, listAvailH), true))
             {
-                ImGui.TableSetupColumn("name", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("actions", ImGuiTableColumnFlags.WidthFixed, 126f);
+                ImGui.SetWindowFontScale(_config.UiFontScale);
+                var cardDraw = ImGui.GetWindowDrawList();
+                var renameBtnW = MathF.Max(68f, ImGui.CalcTextSize("重命名").X + padX2 + 6f);
+                var deleteBtnW = MathF.Max(60f, ImGui.CalcTextSize("删除").X + padX2 + 6f);
+                var goBtnW = MathF.Max(56f, ImGui.CalcTextSize("前往").X + padX2 + 4f);
+                var editBtnW = MathF.Max(56f, ImGui.CalcTextSize("编辑").X + padX2 + 4f);
+                var moveBtnW = MathF.Max(56f, ImGui.CalcTextSize("改组").X + padX2 + 4f);
+                var badgeOffsetY = MathF.Max(0f, (frameH - (ImGui.GetTextLineHeight() + 4f)) * 0.5f);
+
+                int? deleteGroupIdx = null;
+                (int Index, string OldName, string NewName)? renameGroupAction = null;
 
                 for (var i = 0; i < _config.Groups.Count; i++)
                 {
                     var g = _config.Groups[i];
-                    var count = _config.Entries.Count(e => e.Group == g);
-                    ImGui.TableNextRow();
-                    ImGui.PushID($"grp_{i}");
+                    var isExpanded = _expandedGroups.Contains(g);
+                    var groupEntries = _config.Entries.Where(e => e.Group == g).ToList();
 
-                    ImGui.TableNextColumn();
-                    ImGui.TextUnformatted(g);
-                    ImGui.SameLine(0, 8f);
-                    QgTheme.DrawPillBadge($"{count} 条", QgTheme.TextMuted, new Vector4(1f, 1f, 1f, 0.05f));
+                    ImGui.PushID($"grp_card_{i}_{g}");
+                    var cardStart = ImGui.GetCursorScreenPos();
+                    var cardWidth = MathF.Max(160f, ImGui.GetContentRegionAvail().X);
+                    const float cardPadX = 10f;
+                    const float cardPadY = 8f;
 
-                    ImGui.TableNextColumn();
-                    if (ImGui.SmallButton("重命名"))
+                    cardDraw.ChannelsSplit(2);
+                    cardDraw.ChannelsSetCurrent(1);
+
+                    ImGui.SetCursorScreenPos(new Vector2(cardStart.X + cardPadX, cardStart.Y + cardPadY));
+                    var headerRowY = cardStart.Y + cardPadY;
+                    var rightButtonsW = renameBtnW + deleteBtnW + 6f;
+                    var toggleZoneW = MathF.Max(80f, cardWidth - (cardPadX * 2f) - rightButtonsW - 10f);
+
+                    if (ImGui.InvisibleButton("##grp_toggle", new Vector2(toggleZoneW, frameH)))
                     {
-                        _renameGroupInput = g;
-                        ImGui.OpenPopup("重命名分组##RenamePopup");
+                        if (!isExpanded)
+                        {
+                            _expandedGroups.Add(g);
+                            isExpanded = true;
+                        }
+                        else
+                        {
+                            _expandedGroups.Remove(g);
+                            isExpanded = false;
+                        }
                     }
 
-                    if (ImGui.BeginPopup("重命名分组##RenamePopup"))
+                    var toggleHovered = ImGui.IsItemHovered();
+                    var arrowCol = ImGui.ColorConvertFloat4ToU32(isExpanded || toggleHovered ? QgTheme.CyanBright : QgTheme.TextMuted);
+                    var arrowCenter = new Vector2(cardStart.X + cardPadX + 6f, headerRowY + (frameH * 0.5f));
+                    if (isExpanded)
+                    {
+                        cardDraw.AddTriangleFilled(
+                            new Vector2(arrowCenter.X - 4.5f, arrowCenter.Y - 2.2f),
+                            new Vector2(arrowCenter.X + 4.5f, arrowCenter.Y - 2.2f),
+                            new Vector2(arrowCenter.X, arrowCenter.Y + 3.4f),
+                            arrowCol);
+                    }
+                    else
+                    {
+                        cardDraw.AddTriangleFilled(
+                            new Vector2(arrowCenter.X - 2.2f, arrowCenter.Y - 4.5f),
+                            new Vector2(arrowCenter.X + 3.6f, arrowCenter.Y),
+                            new Vector2(arrowCenter.X - 2.2f, arrowCenter.Y + 4.5f),
+                            arrowCol);
+                    }
+
+                    var titleTextY = headerRowY + ((frameH - ImGui.GetTextLineHeight()) * 0.5f);
+                    var titleTextX = cardStart.X + cardPadX + 18f;
+                    cardDraw.AddText(
+                        new Vector2(titleTextX, titleTextY),
+                        ImGui.ColorConvertFloat4ToU32(toggleHovered ? QgTheme.CyanBright : QgTheme.TextPrimary),
+                        g);
+
+                    var badgeX = titleTextX + ImGui.CalcTextSize(g).X + 10f;
+                    ImGui.SetCursorScreenPos(new Vector2(badgeX, headerRowY + badgeOffsetY));
+                    QgTheme.DrawPillBadge($"{groupEntries.Count} 条", QgTheme.CyanBright, QgTheme.CyanSoft);
+
+                    var rightButtonsX = cardStart.X + cardWidth - cardPadX - rightButtonsW;
+                    ImGui.SetCursorScreenPos(new Vector2(rightButtonsX, headerRowY));
+                    if (ImGui.Button("重命名", new Vector2(renameBtnW, frameH)))
+                    {
+                        _renameGroupInput = g;
+                        ImGui.OpenPopup("##RenamePopup");
+                    }
+
+                    if (ImGui.BeginPopup("##RenamePopup"))
                     {
                         ImGui.SetWindowFontScale(_config.UiFontScale);
-                        ImGui.SetNextItemWidth(180);
+                        QgTheme.DrawColoredText(QgTheme.TextMuted, $"重命名分组：{g}");
+                        ImGui.SetNextItemWidth(200f);
                         ImGui.InputText("##RenameInput", ref _renameGroupInput, 32);
-                        if (ImGui.Button("确定"))
+                        if (QgTheme.DrawSemanticButton("确定", QgTheme.CyanBg, QgTheme.CyanHover, QgTheme.CyanBorder, new Vector2(84f, 0f)))
                         {
                             var next = _renameGroupInput.Trim();
-                            if (!string.IsNullOrEmpty(next) && !_config.Groups.Contains(next))
+                            if (string.IsNullOrEmpty(next))
                             {
-                                foreach (var e in _config.Entries.Where(e => e.Group == g))
+                                SetFeedback("新分组名不能为空。", isError: true);
+                            }
+                            else if (next != g && _config.Groups.Contains(next))
+                            {
+                                SetFeedback("该分组名已存在。", isError: true);
+                            }
+                            else
+                            {
+                                if (next != g)
                                 {
-                                    e.Group = next;
+                                    renameGroupAction = (i, g, next);
                                 }
 
-                                _config.Groups[i] = next;
-                                if (_selectedGroupFilter == g)
-                                {
-                                    _selectedGroupFilter = next;
-                                }
-
-                                _config.Save();
-                                SetFeedback($"已重命名分组：{g} -> {next}");
                                 ImGui.CloseCurrentPopup();
                             }
                         }
 
-                        ImGui.SameLine();
-                        if (ImGui.Button("取消"))
+                        ImGui.SameLine(0, 6f);
+                        if (ImGui.Button("取消", new Vector2(84f, 0f)))
                         {
                             ImGui.CloseCurrentPopup();
                         }
@@ -1681,29 +1864,212 @@ public sealed class MainWindow : Window
                     }
 
                     ImGui.SameLine(0, 6f);
-                    ImGui.BeginDisabled(_config.Groups.Count <= 1);
-                    if (ImGui.SmallButton("删除"))
+                    if (QgTheme.DrawSemanticButton(
+                            "删除",
+                            QgTheme.RoseBg,
+                            QgTheme.RoseHover,
+                            new Vector4(QgTheme.Rose.X, QgTheme.Rose.Y, QgTheme.Rose.Z, 0.55f),
+                            new Vector2(deleteBtnW, frameH),
+                            disabled: _config.Groups.Count <= 1))
                     {
-                        var fallback = _config.Groups.First(x => x != g);
-                        foreach (var e in _config.Entries.Where(e => e.Group == g))
-                        {
-                            e.Group = fallback;
-                        }
-
-                        _config.Groups.RemoveAt(i);
-                        _config.Save();
-                        SetFeedback($"已删除分组 [{g}]，原有条目已移至 [{fallback}]。");
-                        ImGui.EndDisabled();
-                        ImGui.PopID();
-                        break;
+                        deleteGroupIdx = i;
                     }
 
-                    ImGui.EndDisabled();
+                    var contentBottomY = headerRowY + frameH;
+
+                    if (isExpanded)
+                    {
+                        var sepY = contentBottomY + 6f;
+                        cardDraw.AddLine(
+                            new Vector2(cardStart.X + cardPadX, sepY),
+                            new Vector2(cardStart.X + cardWidth - cardPadX, sepY),
+                            ImGui.ColorConvertFloat4ToU32(QgTheme.BorderSubtle),
+                            1f);
+
+                        var entryCurY = sepY + 7f;
+                        if (groupEntries.Count == 0)
+                        {
+                            ImGui.SetCursorScreenPos(new Vector2(cardStart.X + cardPadX + 4f, entryCurY));
+                            QgTheme.DrawColoredText(QgTheme.TextDim, "该分组内暂无坐标条目。");
+                            contentBottomY = ImGui.GetCursorScreenPos().Y;
+                        }
+                        else
+                        {
+                            var entryRightW = editBtnW + moveBtnW + 6f;
+                            for (var ei = 0; ei < groupEntries.Count; ei++)
+                            {
+                                var ge = groupEntries[ei];
+                                var isActiveEntry = _engine.ActiveEntry?.Id == ge.Id;
+                                ImGui.PushID($"ge_{ge.Id}");
+
+                                ImGui.SetCursorScreenPos(new Vector2(cardStart.X + cardPadX, entryCurY));
+                                if (QgTheme.DrawSemanticButton(
+                                        isActiveEntry ? "前往中" : "前往",
+                                        isActiveEntry ? QgTheme.CyanBg : QgTheme.BgCardAlt,
+                                        QgTheme.CyanHover,
+                                        isActiveEntry ? QgTheme.CyanBright : QgTheme.CyanBorder,
+                                        new Vector2(goBtnW, frameH)))
+                                {
+                                    _engine.StartNavigation(ge);
+                                }
+
+                                ImGui.SameLine(0, 8f);
+                                ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, entryCurY + ((frameH - ImGui.GetTextLineHeight()) * 0.5f)));
+                                ImGui.TextUnformatted(ge.Name);
+
+                                var zDisp = ZoneResolver.FormatZoneWithWard(ge.ZoneName, ge.TerritoryTypeId, ge.HousingWard, ge.HousingSubdivision);
+                                ImGui.SameLine(0, 6f);
+                                ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, entryCurY + ((frameH - ImGui.GetTextLineHeight()) * 0.5f)));
+                                QgTheme.DrawColoredText(QgTheme.TextMuted, $"{zDisp} ({ge.MapX:F1}, {ge.MapY:F1})");
+
+                                if (ge.TargetType == WaypointTargetType.NpcOrObject)
+                                {
+                                    ImGui.SameLine(0, 5f);
+                                    ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, entryCurY + badgeOffsetY));
+                                    QgTheme.DrawPillBadge("NPC", QgTheme.Amber, new Vector4(QgTheme.Amber.X, QgTheme.Amber.Y, QgTheme.Amber.Z, 0.14f));
+                                }
+
+                                if (ge.AutoInteract)
+                                {
+                                    ImGui.SameLine(0, 4f);
+                                    ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, entryCurY + badgeOffsetY));
+                                    QgTheme.DrawPillBadge("交互", QgTheme.Emerald, new Vector4(QgTheme.Emerald.X, QgTheme.Emerald.Y, QgTheme.Emerald.Z, 0.14f));
+                                }
+
+                                if (ge.ShowInQuickBar)
+                                {
+                                    ImGui.SameLine(0, 4f);
+                                    ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, entryCurY + badgeOffsetY));
+                                    QgTheme.DrawPillBadge("栏", QgTheme.CyanBright, QgTheme.CyanSoft);
+                                }
+
+                                var entryRightX = cardStart.X + cardWidth - cardPadX - entryRightW;
+                                ImGui.SetCursorScreenPos(new Vector2(entryRightX, entryCurY));
+                                if (ImGui.Button("编辑", new Vector2(editBtnW, frameH)))
+                                {
+                                    OpenEditForEntry(ge);
+                                }
+
+                                ImGui.SameLine(0, 6f);
+                                if (ImGui.Button("改组", new Vector2(moveBtnW, frameH)))
+                                {
+                                    ImGui.OpenPopup("##MoveGroupPopup");
+                                }
+
+                                if (ImGui.BeginPopup("##MoveGroupPopup"))
+                                {
+                                    ImGui.SetWindowFontScale(_config.UiFontScale);
+                                    QgTheme.DrawColoredText(QgTheme.TextMuted, $"移动 [{ge.Name}] 至：");
+                                    ImGui.Separator();
+                                    foreach (var targetGrp in _config.Groups)
+                                    {
+                                        if (ImGui.Selectable(targetGrp, ge.Group == targetGrp) && ge.Group != targetGrp)
+                                        {
+                                            ge.Group = targetGrp;
+                                            _config.Save();
+                                            SetFeedback($"已将 [{ge.Name}] 移至 [{targetGrp}]。");
+                                        }
+                                    }
+
+                                    ImGui.EndPopup();
+                                }
+
+                                entryCurY += frameH + 5f;
+                                contentBottomY = entryCurY - 5f;
+                                ImGui.PopID();
+                            }
+                        }
+                    }
+
+                    var cardEnd = new Vector2(cardStart.X + cardWidth, contentBottomY + cardPadY);
+
+                    cardDraw.ChannelsSetCurrent(0);
+                    cardDraw.AddRectFilled(
+                        cardStart,
+                        cardEnd,
+                        ImGui.ColorConvertFloat4ToU32(QgTheme.BgCard),
+                        8f);
+                    cardDraw.AddRect(
+                        cardStart,
+                        cardEnd,
+                        ImGui.ColorConvertFloat4ToU32(isExpanded ? QgTheme.CyanBorder : QgTheme.BorderCard),
+                        8f,
+                        ImDrawFlags.None,
+                        1f);
+                    cardDraw.ChannelsMerge();
+
+                    ImGui.SetCursorScreenPos(new Vector2(cardStart.X, cardEnd.Y + 6f));
+                    ImGui.Dummy(Vector2.Zero);
                     ImGui.PopID();
                 }
 
-                ImGui.EndTable();
+                if (renameGroupAction.HasValue)
+                {
+                    var (idx, oldName, newName) = renameGroupAction.Value;
+                    foreach (var e in _config.Entries.Where(e => e.Group == oldName))
+                    {
+                        e.Group = newName;
+                    }
+
+                    _config.Groups[idx] = newName;
+                    if (_selectedGroupFilter == oldName)
+                    {
+                        _selectedGroupFilter = newName;
+                    }
+
+                    if (_catalogTargetGroup == oldName)
+                    {
+                        _catalogTargetGroup = newName;
+                    }
+
+                    if (_manualGroup == oldName)
+                    {
+                        _manualGroup = newName;
+                    }
+
+                    if (_expandedGroups.Remove(oldName))
+                    {
+                        _expandedGroups.Add(newName);
+                    }
+
+                    _config.Save();
+                    SetFeedback($"已重命名分组：{oldName} -> {newName}");
+                }
+                else if (deleteGroupIdx.HasValue && _config.Groups.Count > 1)
+                {
+                    var idx = deleteGroupIdx.Value;
+                    var oldName = _config.Groups[idx];
+                    var fallback = _config.Groups.First(x => x != oldName);
+                    foreach (var e in _config.Entries.Where(e => e.Group == oldName))
+                    {
+                        e.Group = fallback;
+                    }
+
+                    _config.Groups.RemoveAt(idx);
+                    _expandedGroups.Remove(oldName);
+                    if (_selectedGroupFilter == oldName)
+                    {
+                        _selectedGroupFilter = AllGroupsLabel;
+                    }
+
+                    if (_catalogTargetGroup == oldName)
+                    {
+                        _catalogTargetGroup = fallback;
+                    }
+
+                    if (_manualGroup == oldName)
+                    {
+                        _manualGroup = fallback;
+                    }
+
+                    _config.Save();
+                    SetFeedback($"已删除分组 [{oldName}]，原有条目已移至 [{fallback}]。");
+                }
             }
+
+            ImGui.EndChild();
+            ImGui.PopStyleVar();
+            ImGui.PopStyleColor();
         }
 
         QgTheme.EndCard();

@@ -170,9 +170,9 @@ public sealed class QuickBarWindow : Window
 
         if (QgTheme.DrawSemanticButton(
                 "+目标",
-                QgTheme.EmeraldBg,
-                QgTheme.EmeraldHover,
-                new Vector4(0.20f, 0.83f, 0.60f, 0.55f),
+                QgTheme.CapturePrimaryBg,
+                QgTheme.CapturePrimaryHover,
+                QgTheme.CapturePrimaryBorder,
                 new Vector2(capBtnW, capBtnH)))
         {
             if (_interaction.TryCaptureCurrentTarget(_resolver, out var captured, out var err) && captured != null)
@@ -193,9 +193,9 @@ public sealed class QuickBarWindow : Window
         ImGui.SameLine(0, 4f);
         if (QgTheme.DrawSemanticButton(
                 "+位置",
-                QgTheme.CyanBg,
-                QgTheme.CyanHover,
-                QgTheme.CyanBorder,
+                QgTheme.CaptureSecondaryBg,
+                QgTheme.CaptureSecondaryHover,
+                QgTheme.CaptureSecondaryBorder,
                 new Vector2(capBtnW, capBtnH)))
         {
             if (_interaction.TryCapturePlayerPosition(_resolver, out var captured, out var err) && captured != null)
@@ -214,7 +214,12 @@ public sealed class QuickBarWindow : Window
         }
 
         ImGui.SameLine(0, 4f);
-        if (ImGui.Button("+插旗", new Vector2(capBtnW, capBtnH)))
+        if (QgTheme.DrawSemanticButton(
+                "+插旗",
+                QgTheme.CaptureTertiaryBg,
+                QgTheme.CaptureTertiaryHover,
+                QgTheme.CaptureTertiaryBorder,
+                new Vector2(capBtnW, capBtnH)))
         {
             if (_resolver.TryGetFlagMarker(out var flag) && flag != null)
             {
@@ -345,6 +350,9 @@ public sealed class QuickBarWindow : Window
                             _engine.StartNavigation(entry);
                         }
 
+                        var btnMin = ImGui.GetItemRectMin();
+                        var btnMax = ImGui.GetItemRectMax();
+
                         var movedInDragDrop = false;
                         if (ImGui.BeginDragDropSource())
                         {
@@ -357,6 +365,12 @@ public sealed class QuickBarWindow : Window
 
                         if (ImGui.BeginDragDropTarget())
                         {
+                            if (!string.IsNullOrEmpty(_draggingEntryId) &&
+                                !string.Equals(_draggingEntryId, entry.Id, StringComparison.Ordinal))
+                            {
+                                QgTheme.DrawCustomDropHighlight(btnMin, btnMax, 7f);
+                            }
+
                             var payload = ImGui.AcceptDragDropPayload("QG_BAR_ENTRY");
                             if (!payload.IsNull && !string.IsNullOrEmpty(_draggingEntryId))
                             {

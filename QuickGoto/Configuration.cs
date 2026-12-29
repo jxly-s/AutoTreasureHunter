@@ -281,7 +281,7 @@ public sealed class Configuration : IPluginConfiguration
         MountDistanceThreshold = Math.Clamp(MountDistanceThreshold, 5f, 150f);
         InteractDistance = Math.Clamp(InteractDistance, 1.5f, 8.0f);
         LogPanelHeight = Math.Clamp(LogPanelHeight, 85f, 1200f);
-        ThemePresetIndex = Math.Clamp(ThemePresetIndex, 0, 6);
+        ThemePresetIndex = Math.Clamp(ThemePresetIndex, 0, 9);
         CustomAccentR = Math.Clamp(CustomAccentR, 0f, 1f);
         CustomAccentG = Math.Clamp(CustomAccentG, 0f, 1f);
         CustomAccentB = Math.Clamp(CustomAccentB, 0f, 1f);
