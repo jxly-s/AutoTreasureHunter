@@ -49,8 +49,22 @@ public sealed class NavigationRouter
     public bool MoveTo(Vector3 dest, bool fly, float tolerance = 0f) =>
         UseNavex ? _navex.MoveTo(dest, fly, tolerance) : _vnavmesh.MoveTo(dest, fly);
 
-    public bool MoveDirect(Vector3 dest, bool fly) =>
-        UseNavex ? _navex.MoveDirect(dest, fly) : _vnavmesh.MoveDirect(dest, fly);
+    public bool MoveDirect(Vector3 dest, bool fly, float tolerance = 2.5f)
+    {
+        if (UseNavex)
+        {
+            if (_vnavmesh.IsAvailable())
+            {
+                return _vnavmesh.MoveDirect(dest, fly);
+            }
+
+            return _navex.MoveDirect(dest, fly, MathF.Max(2.5f, tolerance));
+        }
+
+        return _vnavmesh.MoveDirect(dest, fly);
+    }
+
+    public string GetLastDiagnostic() => UseNavex ? _navex.GetLastPlanDiagnostic() : string.Empty;
 
     public void Stop()
     {

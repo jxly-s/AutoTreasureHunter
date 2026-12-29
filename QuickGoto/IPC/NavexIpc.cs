@@ -23,6 +23,9 @@ public sealed class NavexIpc
     private readonly ICallGateSubscriber<Vector3, int, float, ulong> _moveTo;
     private readonly ICallGateSubscriber<ulong> _moveCurrentPlanId;
     private readonly ICallGateSubscriber<object> _moveStop;
+    private readonly ICallGateSubscriber<ulong, (int State, int PathStatus, int CurrentStep, int TotalSteps, int CurrentAction, Vector3? Destination, List<Vector3> Waypoints)> _planGetInfo;
+
+    private ulong _lastPlanId;
 
     public NavexIpc()
         : this(Svc.PluginInterface, Svc.Log)
@@ -47,6 +50,7 @@ public sealed class NavexIpc
         _moveTo = _pluginInterface.GetIpcSubscriber<Vector3, int, float, ulong>("Navex.Move.To");
         _moveCurrentPlanId = _pluginInterface.GetIpcSubscriber<ulong>("Navex.Move.CurrentPlanID");
         _moveStop = _pluginInterface.GetIpcSubscriber<object>("Navex.Move.Stop");
+        _planGetInfo = _pluginInterface.GetIpcSubscriber<ulong, (int State, int PathStatus, int CurrentStep, int TotalSteps, int CurrentAction, Vector3? Destination, List<Vector3> Waypoints)>("Navex.Plan.GetInfo");
     }
 
     public bool IsAvailable()
@@ -178,9 +182,73 @@ public sealed class NavexIpc
         }
     }
 
-    public bool IsPathfinding() => false;
+    public bool IsPathfinding()
+    {
+        try
+        {
+            if (!IsPluginLoaded())
+            {
+                return false;
+            }
+
+            var planId = _moveCurrentPlanId.InvokeFunc();
+            if (planId != 0UL)
+            {
+                var info = _planGetInfo.InvokeFunc(planId);
+                return info.State == 1;
+            }
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "Navex.Plan.GetInfo (IsPathfinding) IPC call failed.");
+            return false;
+        }
+    }
 
     public bool IsMovingOrPathfinding() => IsRunning();
+
+    public string GetLastPlanDiagnostic()
+    {
+        try
+        {
+            if (_lastPlanId == 0UL || !IsPluginLoaded())
+            {
+                return string.Empty;
+            }
+
+            var info = _planGetInfo.InvokeFunc(_lastPlanId);
+            var stateName = info.State switch
+            {
+                0 => "Invalid",
+                1 => "Planning",
+                2 => "Ready",
+                3 => "Moving",
+                4 => "Paused",
+                5 => "Arrived",
+                6 => "Canceled",
+                7 => "UserCanceled",
+                8 => "PlanFailed",
+                9 => "StuckAborted",
+                _ => "Unknown",
+            };
+            var pathName = info.PathStatus switch
+            {
+                0 => "Failed",
+                1 => "Complete",
+                2 => "ReachedWithinRange",
+                3 => "Partial",
+                _ => "Unknown",
+            };
+            return $"State={stateName}({info.State}), PathStatus={pathName}({info.PathStatus})";
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"Navex.Plan.GetInfo (GetLastPlanDiagnostic) failed for planId={_lastPlanId}.");
+            return string.Empty;
+        }
+    }
 
     public bool MoveTo(Vector3 dest, bool fly, float tolerance = 0f)
     {
@@ -193,7 +261,14 @@ public sealed class NavexIpc
             }
 
             var mode = fly ? 0 : 1;
-            return _moveTo.InvokeFunc(dest, mode, tolerance) != 0UL;
+            var planId = _moveTo.InvokeFunc(dest, mode, tolerance);
+            if (planId != 0UL)
+            {
+                _lastPlanId = planId;
+                return true;
+            }
+
+            return false;
         }
         catch (Exception ex)
         {
@@ -202,10 +277,12 @@ public sealed class NavexIpc
         }
     }
 
-    public bool MoveDirect(Vector3 dest, bool fly) => MoveTo(dest, fly, 0f);
+    public bool MoveDirect(Vector3 dest, bool fly, float tolerance = 2.5f) =>
+        MoveTo(dest, fly, MathF.Max(2.5f, tolerance));
 
     public void Stop()
     {
+        _lastPlanId = 0UL;
         try
         {
             if (!IsPluginLoaded())

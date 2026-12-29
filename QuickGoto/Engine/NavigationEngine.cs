@@ -1199,6 +1199,7 @@ public sealed class NavigationEngine
 
         var playerPos = _interaction.GetPlayerPosition();
         var arrivalDist = entry.AutoInteract ? MathF.Max(2.0f, _config.InteractDistance - 0.3f) : 1.8f;
+        var navTolerance = entry.AutoInteract ? MathF.Max(1.0f, arrivalDist - 0.3f) : MathF.Max(0.8f, arrivalDist - 0.4f);
 
         // If looking for an NPC/Object, snap target position once it enters ObjectTable range.
         if (entry.TargetType == WaypointTargetType.NpcOrObject)
@@ -1242,7 +1243,7 @@ public sealed class NavigationEngine
                     _nav.Stop();
                     var groundTarget = ResolveWalkableDestination(_targetWorldPos, strictHeight: _floorResolved, tryRadialOffsets: true);
                     AddLog($"飞行寻路无位移，已自动切换地面绕路寻路 ({_stuckCount}/4)...");
-                    _nav.MoveTo(groundTarget, fly: false);
+                    _nav.MoveTo(groundTarget, fly: false, tolerance: navTolerance);
                     _lastMoveIssuedUtc = DateTime.UtcNow;
                     _lastIssuedTargetPos = groundTarget;
                     _lastIssuedDesiredPos = _targetWorldPos;
@@ -1252,8 +1253,10 @@ public sealed class NavigationEngine
                 if (verticalDiff <= 1.5f && dist <= 10f && !_usedDirectMoveFallback)
                 {
                     _usedDirectMoveFallback = true;
-                    AddLog($"短距寻路无位移，尝试直线移动至目标 ({dist:F1}m)...");
-                    _nav.MoveDirect(_targetWorldPos, fly: false);
+                    var diag = _nav.GetLastDiagnostic();
+                    var diagSuffix = string.IsNullOrEmpty(diag) ? string.Empty : $" [{diag}]";
+                    AddLog($"短距寻路无位移，尝试直线移动至目标 ({dist:F1}m)...{diagSuffix}");
+                    _nav.MoveDirect(_targetWorldPos, fly: false, tolerance: MathF.Max(2.5f, arrivalDist));
                     _lastMoveIssuedUtc = DateTime.UtcNow;
                     return;
                 }
@@ -1270,14 +1273,16 @@ public sealed class NavigationEngine
                     var adjustedTarget = ResolveWalkableDestination(_targetWorldPos, strictHeight: true, tryRadialOffsets: true);
                     AddLog($"存在高低差 (ΔY={verticalDiff:F1}m)，尝试内移目标点并重新由 {_nav.ActiveBackendName} 绕路寻路 ({_stuckCount}/4)...");
                     _lastMoveIssuedUtc = DateTime.MinValue;
-                    _nav.MoveTo(adjustedTarget, fly: fly);
+                    _nav.MoveTo(adjustedTarget, fly: fly, tolerance: navTolerance);
                     _lastMoveIssuedUtc = DateTime.UtcNow;
                     _lastIssuedTargetPos = adjustedTarget;
                     _lastIssuedDesiredPos = _targetWorldPos;
                     return;
                 }
 
-                AddLog($"检测到导航卡住 ({_stuckCount}/4)，重新算路...");
+                var stuckDiag = _nav.GetLastDiagnostic();
+                var stuckDiagSuffix = string.IsNullOrEmpty(stuckDiag) ? string.Empty : $" [{stuckDiag}]";
+                AddLog($"检测到导航卡住 ({_stuckCount}/4)，重新算路...{stuckDiagSuffix}");
                 _nav.Stop();
                 _lastMoveIssuedUtc = DateTime.MinValue;
             }
@@ -1298,14 +1303,14 @@ public sealed class NavigationEngine
                 strictHeight: _floorResolved,
                 tryRadialOffsets: _stuckCount > 0);
 
-            var moveStarted = _nav.MoveTo(target, fly: fly);
+            var moveStarted = _nav.MoveTo(target, fly: fly, tolerance: navTolerance);
             if (!moveStarted && _floorResolved && _stuckCount == 0)
             {
                 var radialTarget = ResolveWalkableDestination(_targetWorldPos, strictHeight: true, tryRadialOffsets: true);
                 if (Vector3.DistanceSquared(radialTarget, target) > 0.01f)
                 {
                     target = radialTarget;
-                    moveStarted = _nav.MoveTo(target, fly: fly);
+                    moveStarted = _nav.MoveTo(target, fly: fly, tolerance: navTolerance);
                 }
             }
 
@@ -1323,7 +1328,7 @@ public sealed class NavigationEngine
             {
                 _usedDirectMoveFallback = true;
                 AddLog($"{_nav.ActiveBackendName} 网格寻路未启动，尝试直线移动至目标 ({dist:F1}m)...");
-                _nav.MoveDirect(_targetWorldPos, fly: false);
+                _nav.MoveDirect(_targetWorldPos, fly: false, tolerance: MathF.Max(2.5f, arrivalDist));
             }
         }
     }
@@ -1407,7 +1412,7 @@ public sealed class NavigationEngine
             if (ShouldIssueGroundMove(minCooldownSec: 1.2, refreshIntervalSec: 2.5))
             {
                 var floor = ResolveWalkableDestination(target.Position, strictHeight: true, tryRadialOffsets: false);
-                _nav.MoveTo(floor, fly: false);
+                _nav.MoveTo(floor, fly: false, tolerance: MathF.Max(0.8f, _config.InteractDistance - 0.6f));
                 _lastMoveIssuedUtc = DateTime.UtcNow;
                 _lastIssuedTargetPos = floor;
                 _lastIssuedDesiredPos = target.Position;
