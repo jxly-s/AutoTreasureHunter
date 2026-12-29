@@ -3,35 +3,47 @@ using Dalamud.Bindings.ImGui;
 
 namespace QuickGoto.UI;
 
+public sealed record ThemePreset(string Name, Vector3 Accent, Vector3 Bg);
+
 /// <summary>
-/// Standalone Obsidian + Aurora Cyan theme for QuickGoto.
+/// Dynamic theme engine for QuickGoto.
 /// Scoped strictly to PreDraw/PostDraw so Dalamud and other plugins remain unaffected.
 /// </summary>
 internal static class QgTheme
 {
+    public static readonly ThemePreset[] Presets =
+    [
+        new("极光青", new Vector3(0.220f, 0.741f, 0.973f), new Vector3(0.047f, 0.067f, 0.106f)),
+        new("曜夜紫", new Vector3(0.655f, 0.545f, 0.980f), new Vector3(0.063f, 0.051f, 0.114f)),
+        new("翡翠绿", new Vector3(0.204f, 0.827f, 0.600f), new Vector3(0.039f, 0.075f, 0.067f)),
+        new("琥珀金", new Vector3(0.984f, 0.749f, 0.141f), new Vector3(0.082f, 0.067f, 0.043f)),
+        new("绯樱红", new Vector3(0.984f, 0.443f, 0.522f), new Vector3(0.086f, 0.047f, 0.063f)),
+        new("银雾灰", new Vector3(0.714f, 0.769f, 0.847f), new Vector3(0.063f, 0.071f, 0.086f)),
+    ];
+
     // Core surfaces
-    public static readonly Vector4 BgWindow = new(0.047f, 0.067f, 0.106f, 0.96f);       // #0C111B
-    public static readonly Vector4 BgHeader = new(0.063f, 0.090f, 0.141f, 1.00f);       // #101724
-    public static readonly Vector4 BgCard = new(0.075f, 0.106f, 0.165f, 0.98f);         // #131B2A
-    public static readonly Vector4 BgCardAlt = new(0.098f, 0.137f, 0.212f, 1.00f);      // #192336
-    public static readonly Vector4 BgInput = new(0.039f, 0.055f, 0.090f, 1.00f);        // #0A0E17
-    public static readonly Vector4 BgInputHover = new(0.071f, 0.102f, 0.161f, 1.00f);
-    public static readonly Vector4 BgTerminal = new(0.027f, 0.039f, 0.067f, 1.00f);     // #070A11
+    public static Vector4 BgWindow = new(0.047f, 0.067f, 0.106f, 0.96f);
+    public static Vector4 BgHeader = new(0.063f, 0.090f, 0.141f, 1.00f);
+    public static Vector4 BgCard = new(0.075f, 0.106f, 0.165f, 0.98f);
+    public static Vector4 BgCardAlt = new(0.098f, 0.137f, 0.212f, 1.00f);
+    public static Vector4 BgInput = new(0.039f, 0.055f, 0.090f, 1.00f);
+    public static Vector4 BgInputHover = new(0.071f, 0.102f, 0.161f, 1.00f);
+    public static Vector4 BgTerminal = new(0.027f, 0.039f, 0.067f, 1.00f);
 
     // Borders
-    public static readonly Vector4 BorderWindow = new(0.180f, 0.267f, 0.396f, 0.85f);
-    public static readonly Vector4 BorderCard = new(0.137f, 0.200f, 0.306f, 0.90f);
-    public static readonly Vector4 BorderSubtle = new(0.137f, 0.200f, 0.306f, 0.45f);
+    public static Vector4 BorderWindow = new(0.180f, 0.267f, 0.396f, 0.85f);
+    public static Vector4 BorderCard = new(0.137f, 0.200f, 0.306f, 0.90f);
+    public static Vector4 BorderSubtle = new(0.137f, 0.200f, 0.306f, 0.45f);
 
     // Accents
-    public static readonly Vector4 Cyan = new(0.220f, 0.741f, 0.973f, 1.00f);           // #38BDF8
-    public static readonly Vector4 CyanBright = new(0.490f, 0.827f, 0.988f, 1.00f);     // #7DD3FC
-    public static readonly Vector4 CyanSoft = new(0.220f, 0.741f, 0.973f, 0.16f);
-    public static readonly Vector4 CyanBorder = new(0.220f, 0.741f, 0.973f, 0.50f);
-    public static readonly Vector4 CyanBg = new(0.094f, 0.376f, 0.553f, 1.00f);
-    public static readonly Vector4 CyanHover = new(0.125f, 0.478f, 0.690f, 1.00f);
+    public static Vector4 Cyan = new(0.220f, 0.741f, 0.973f, 1.00f);
+    public static Vector4 CyanBright = new(0.490f, 0.827f, 0.988f, 1.00f);
+    public static Vector4 CyanSoft = new(0.220f, 0.741f, 0.973f, 0.16f);
+    public static Vector4 CyanBorder = new(0.220f, 0.741f, 0.973f, 0.50f);
+    public static Vector4 CyanBg = new(0.094f, 0.376f, 0.553f, 1.00f);
+    public static Vector4 CyanHover = new(0.125f, 0.478f, 0.690f, 1.00f);
 
-    public static readonly Vector4 Indigo = new(0.388f, 0.400f, 0.945f, 1.00f);         // #6366F1
+    public static Vector4 Indigo = new(0.388f, 0.400f, 0.945f, 1.00f);
     public static readonly Vector4 Emerald = new(0.204f, 0.827f, 0.600f, 1.00f);
     public static readonly Vector4 EmeraldBg = new(0.114f, 0.478f, 0.333f, 1.00f);
     public static readonly Vector4 EmeraldHover = new(0.153f, 0.580f, 0.408f, 1.00f);
@@ -49,9 +61,54 @@ internal static class QgTheme
     private const int PushedColorCount = 34;
     private const int PushedVarCount = 12;
 
+    public static void ApplyConfig(Configuration config)
+    {
+        Vector3 accent;
+        Vector3 bg;
+        if (config.ThemePresetIndex >= 0 && config.ThemePresetIndex < Presets.Length)
+        {
+            var preset = Presets[config.ThemePresetIndex];
+            accent = preset.Accent;
+            bg = preset.Bg;
+        }
+        else
+        {
+            accent = Vector3.Clamp(new Vector3(config.CustomAccentR, config.CustomAccentG, config.CustomAccentB), Vector3.Zero, Vector3.One);
+            bg = Vector3.Clamp(new Vector3(config.CustomBgR, config.CustomBgG, config.CustomBgB), Vector3.Zero, Vector3.One);
+        }
+
+        BgWindow = new Vector4(bg, 0.96f);
+        BgHeader = new Vector4(Vector3.Clamp(bg * 1.32f + new Vector3(0.004f), Vector3.Zero, Vector3.One), 1.00f);
+        BgCard = new Vector4(Vector3.Clamp(bg * 1.52f + new Vector3(0.006f), Vector3.Zero, Vector3.One), 0.98f);
+        BgCardAlt = new Vector4(Vector3.Clamp(bg * 1.95f + new Vector3(0.010f), Vector3.Zero, Vector3.One), 1.00f);
+        BgInput = new Vector4(Vector3.Clamp(bg * 0.82f, Vector3.Zero, Vector3.One), 1.00f);
+        BgInputHover = new Vector4(Vector3.Clamp(bg * 1.45f + new Vector3(0.005f), Vector3.Zero, Vector3.One), 1.00f);
+        BgTerminal = new Vector4(Vector3.Clamp(bg * 0.60f, Vector3.Zero, Vector3.One), 1.00f);
+
+        var borderCardRgb = Vector3.Clamp(bg * 2.10f + accent * 0.16f + new Vector3(0.015f), Vector3.Zero, Vector3.One);
+        var borderWinRgb = Vector3.Clamp(bg * 2.55f + accent * 0.24f + new Vector3(0.025f), Vector3.Zero, Vector3.One);
+        BorderWindow = new Vector4(borderWinRgb, 0.85f);
+        BorderCard = new Vector4(borderCardRgb, 0.90f);
+        BorderSubtle = new Vector4(borderCardRgb, 0.45f);
+
+        Cyan = new Vector4(accent, 1.00f);
+        CyanBright = new Vector4(Vector3.Clamp(Vector3.Lerp(accent, Vector3.One, 0.35f), Vector3.Zero, Vector3.One), 1.00f);
+        CyanSoft = new Vector4(accent, 0.16f);
+        CyanBorder = new Vector4(accent, 0.50f);
+        CyanBg = new Vector4(Vector3.Clamp(Vector3.Lerp(bg, accent, 0.48f) * 0.95f, Vector3.Zero, Vector3.One), 1.00f);
+        CyanHover = new Vector4(Vector3.Clamp(Vector3.Lerp(bg, accent, 0.62f), Vector3.Zero, Vector3.One), 1.00f);
+
+        var baseIndigo = new Vector3(0.388f, 0.400f, 0.945f);
+        Indigo = new Vector4(Vector3.Clamp(Vector3.Lerp(accent, baseIndigo, 0.55f), Vector3.Zero, Vector3.One), 1.00f);
+    }
+
     public static void Push(float bgAlpha = 0.96f)
     {
         var winBg = new Vector4(BgWindow.X, BgWindow.Y, BgWindow.Z, Math.Clamp(bgAlpha, 0.25f, 1.0f));
+        var btnHoverRgb = Vector3.Clamp(new Vector3(BgCardAlt.X, BgCardAlt.Y, BgCardAlt.Z) * 1.32f + new Vector3(Cyan.X, Cyan.Y, Cyan.Z) * 0.08f, Vector3.Zero, Vector3.One);
+        var btnActiveRgb = Vector3.Clamp(new Vector3(BgCardAlt.X, BgCardAlt.Y, BgCardAlt.Z) * 1.15f + new Vector3(Cyan.X, Cyan.Y, Cyan.Z) * 0.05f, Vector3.Zero, Vector3.One);
+        var scrollGrabRgb = Vector3.Clamp(new Vector3(BorderCard.X, BorderCard.Y, BorderCard.Z) * 1.35f, Vector3.Zero, Vector3.One);
+        var scrollHoverRgb = Vector3.Clamp(new Vector3(BorderWindow.X, BorderWindow.Y, BorderWindow.Z) * 1.35f, Vector3.Zero, Vector3.One);
 
         ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 12f);
         ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 10f);
@@ -80,12 +137,12 @@ internal static class QgTheme
         ImGui.PushStyleColor(ImGuiCol.FrameBgActive, BgCardAlt);
 
         ImGui.PushStyleColor(ImGuiCol.Button, BgCardAlt);
-        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.145f, 0.204f, 0.306f, 1.00f));
-        ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.114f, 0.161f, 0.247f, 1.00f));
+        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(btnHoverRgb, 1.00f));
+        ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(btnActiveRgb, 1.00f));
 
         ImGui.PushStyleColor(ImGuiCol.Header, CyanSoft);
-        ImGui.PushStyleColor(ImGuiCol.HeaderHovered, new Vector4(0.220f, 0.741f, 0.973f, 0.26f));
-        ImGui.PushStyleColor(ImGuiCol.HeaderActive, new Vector4(0.220f, 0.741f, 0.973f, 0.34f));
+        ImGui.PushStyleColor(ImGuiCol.HeaderHovered, new Vector4(Cyan.X, Cyan.Y, Cyan.Z, 0.26f));
+        ImGui.PushStyleColor(ImGuiCol.HeaderActive, new Vector4(Cyan.X, Cyan.Y, Cyan.Z, 0.34f));
 
         ImGui.PushStyleColor(ImGuiCol.CheckMark, CyanBright);
         ImGui.PushStyleColor(ImGuiCol.SliderGrab, Cyan);
@@ -96,18 +153,18 @@ internal static class QgTheme
         ImGui.PushStyleColor(ImGuiCol.SeparatorActive, Cyan);
 
         ImGui.PushStyleColor(ImGuiCol.ScrollbarBg, BgTerminal);
-        ImGui.PushStyleColor(ImGuiCol.ScrollbarGrab, new Vector4(0.20f, 0.29f, 0.42f, 0.90f));
-        ImGui.PushStyleColor(ImGuiCol.ScrollbarGrabHovered, new Vector4(0.28f, 0.40f, 0.56f, 1.00f));
+        ImGui.PushStyleColor(ImGuiCol.ScrollbarGrab, new Vector4(scrollGrabRgb, 0.90f));
+        ImGui.PushStyleColor(ImGuiCol.ScrollbarGrabHovered, new Vector4(scrollHoverRgb, 1.00f));
         ImGui.PushStyleColor(ImGuiCol.ScrollbarGrabActive, Cyan);
 
-        ImGui.PushStyleColor(ImGuiCol.TableHeaderBg, new Vector4(0.094f, 0.133f, 0.208f, 1.00f));
+        ImGui.PushStyleColor(ImGuiCol.TableHeaderBg, BgCardAlt);
         ImGui.PushStyleColor(ImGuiCol.TableBorderStrong, BorderCard);
         ImGui.PushStyleColor(ImGuiCol.TableBorderLight, BorderSubtle);
         ImGui.PushStyleColor(ImGuiCol.TableRowBg, Vector4.Zero);
         ImGui.PushStyleColor(ImGuiCol.TableRowBgAlt, new Vector4(1f, 1f, 1f, 0.025f));
 
-        ImGui.PushStyleColor(ImGuiCol.ResizeGrip, new Vector4(0.220f, 0.741f, 0.973f, 0.25f));
-        ImGui.PushStyleColor(ImGuiCol.ResizeGripHovered, new Vector4(0.220f, 0.741f, 0.973f, 0.65f));
+        ImGui.PushStyleColor(ImGuiCol.ResizeGrip, new Vector4(Cyan.X, Cyan.Y, Cyan.Z, 0.25f));
+        ImGui.PushStyleColor(ImGuiCol.ResizeGripHovered, new Vector4(Cyan.X, Cyan.Y, Cyan.Z, 0.65f));
         ImGui.PushStyleColor(ImGuiCol.ResizeGripActive, CyanBright);
     }
 
@@ -122,8 +179,8 @@ internal static class QgTheme
         var draw = ImGui.GetWindowDrawList();
         var pos = ImGui.GetWindowPos();
         var size = ImGui.GetWindowSize();
-        var leftCol = ImGui.ColorConvertFloat4ToU32(new Vector4(0.220f, 0.741f, 0.973f, 0.95f));
-        var rightCol = ImGui.ColorConvertFloat4ToU32(new Vector4(0.388f, 0.400f, 0.945f, 0.90f));
+        var leftCol = ImGui.ColorConvertFloat4ToU32(new Vector4(Cyan.X, Cyan.Y, Cyan.Z, 0.95f));
+        var rightCol = ImGui.ColorConvertFloat4ToU32(new Vector4(Indigo.X, Indigo.Y, Indigo.Z, 0.90f));
         draw.AddRectFilledMultiColor(
             new Vector2(pos.X + 10f, pos.Y + 1f),
             new Vector2(pos.X + size.X - 10f, pos.Y + 3f),
@@ -133,15 +190,35 @@ internal static class QgTheme
             leftCol);
     }
 
-    public static bool DrawCustomHeader(string title, string versionTag, string subtitle, Action onClose)
+    public static bool DrawCustomHeader(string title, string versionTag, string subtitle, Action onClose, Action? drawRightControls = null)
     {
         var draw = ImGui.GetWindowDrawList();
         var cursor = ImGui.GetCursorScreenPos();
         var width = ImGui.GetContentRegionAvail().X;
+        var rowTopY = cursor.Y + 1f;
 
-        // Orbit compass emblem
-        var center = new Vector2(cursor.X + 15f, cursor.Y + 18f);
-        draw.AddCircleFilled(center, 15f, ImGui.ColorConvertFloat4ToU32(new Vector4(0.220f, 0.741f, 0.973f, 0.14f)));
+        ImGui.SetCursorScreenPos(new Vector2(cursor.X + 38f, rowTopY + 2f));
+        ImGui.BeginGroup();
+        ImGui.PushStyleColor(ImGuiCol.Text, TextPrimary);
+        ImGui.TextUnformatted(title);
+        ImGui.PopStyleColor();
+        ImGui.SameLine(0, 8f);
+        ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, rowTopY));
+        DrawPillBadge(versionTag, CyanBright, CyanSoft);
+
+        var badgeBottomY = rowTopY + ImGui.GetTextLineHeight() + 4f;
+        ImGui.SetCursorScreenPos(new Vector2(cursor.X + 38f, badgeBottomY + 2f));
+        ImGui.PushStyleColor(ImGuiCol.Text, TextMuted);
+        ImGui.TextUnformatted(subtitle);
+        ImGui.PopStyleColor();
+        ImGui.EndGroup();
+
+        var groupMaxY = ImGui.GetItemRectMax().Y;
+        var headerBottomY = MathF.Max(cursor.Y + 42f, groupMaxY + 8f);
+
+        // Orbit compass emblem centered vertically in header
+        var center = new Vector2(cursor.X + 15f, (cursor.Y + headerBottomY - 2f) * 0.5f);
+        draw.AddCircleFilled(center, 15f, ImGui.ColorConvertFloat4ToU32(new Vector4(Cyan.X, Cyan.Y, Cyan.Z, 0.14f)));
         draw.AddCircle(center, 15f, ImGui.ColorConvertFloat4ToU32(CyanBorder), 24, 1.2f);
         draw.AddTriangleFilled(
             new Vector2(center.X, center.Y - 7f),
@@ -150,19 +227,16 @@ internal static class QgTheme
             ImGui.ColorConvertFloat4ToU32(CyanBright));
         draw.AddCircleFilled(new Vector2(center.X, center.Y + 1f), 2.2f, ImGui.ColorConvertFloat4ToU32(BgHeader));
 
-        ImGui.SetCursorScreenPos(new Vector2(cursor.X + 38f, cursor.Y + 1f));
-        ImGui.BeginGroup();
-        ImGui.PushStyleColor(ImGuiCol.Text, TextPrimary);
-        ImGui.TextUnformatted(title);
-        ImGui.PopStyleColor();
-        ImGui.SameLine(0, 8f);
-        DrawPillBadge(versionTag, CyanBright, CyanSoft);
-        ImGui.PushStyleColor(ImGuiCol.Text, TextMuted);
-        ImGui.TextUnformatted(subtitle);
-        ImGui.PopStyleColor();
-        ImGui.EndGroup();
+        var rightBtnY = cursor.Y + MathF.Max(4f, (headerBottomY - cursor.Y - 28f) * 0.5f);
+        var closeBtnX = cursor.X + width - 28f;
 
-        ImGui.SetCursorScreenPos(new Vector2(cursor.X + width - 30f, cursor.Y + 4f));
+        if (drawRightControls != null)
+        {
+            ImGui.SetCursorScreenPos(new Vector2(closeBtnX - 96f, rightBtnY));
+            drawRightControls();
+        }
+
+        ImGui.SetCursorScreenPos(new Vector2(closeBtnX, rightBtnY));
         ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(1f, 1f, 1f, 0.04f));
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, RoseBg);
         ImGui.PushStyleColor(ImGuiCol.ButtonActive, RoseHover);
@@ -180,13 +254,12 @@ internal static class QgTheme
             onClose();
         }
 
-        ImGui.SetCursorScreenPos(new Vector2(cursor.X, cursor.Y + 44f));
         draw.AddLine(
-            new Vector2(cursor.X, cursor.Y + 41f),
-            new Vector2(cursor.X + width, cursor.Y + 41f),
+            new Vector2(cursor.X, headerBottomY),
+            new Vector2(cursor.X + width, headerBottomY),
             ImGui.ColorConvertFloat4ToU32(BorderSubtle),
             1f);
-        ImGui.Dummy(new Vector2(0, 2f));
+        ImGui.SetCursorScreenPos(new Vector2(cursor.X, headerBottomY + 6f));
         return closed;
     }
 
@@ -215,9 +288,9 @@ internal static class QgTheme
                 var isActive = i == activeIndex;
                 if (isActive)
                 {
-                    ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.220f, 0.741f, 0.973f, 0.22f));
-                    ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.220f, 0.741f, 0.973f, 0.28f));
-                    ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.220f, 0.741f, 0.973f, 0.34f));
+                    ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(Cyan.X, Cyan.Y, Cyan.Z, 0.22f));
+                    ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(Cyan.X, Cyan.Y, Cyan.Z, 0.28f));
+                    ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(Cyan.X, Cyan.Y, Cyan.Z, 0.34f));
                     ImGui.PushStyleColor(ImGuiCol.Border, CyanBorder);
                     ImGui.PushStyleColor(ImGuiCol.Text, CyanBright);
                 }

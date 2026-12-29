@@ -16,6 +16,7 @@ public sealed class QuickBarWindow : Window
     private readonly NavigationEngine _engine;
     private readonly InteractionService _interaction;
     private readonly Action _openMainWindow;
+    private readonly Action<WaypointEntry> _editEntry;
     private string _activeGroup = AllGroupsLabel;
     private string _feedbackMessage = string.Empty;
     private Vector4 _feedbackColor = QgTheme.Emerald;
@@ -26,7 +27,8 @@ public sealed class QuickBarWindow : Window
         ZoneResolver resolver,
         NavigationEngine engine,
         InteractionService interaction,
-        Action openMainWindow)
+        Action openMainWindow,
+        Action<WaypointEntry> editEntry)
         : base("QuickGotoBar###QuickGotoBar")
     {
         _config = config;
@@ -34,6 +36,7 @@ public sealed class QuickBarWindow : Window
         _engine = engine;
         _interaction = interaction;
         _openMainWindow = openMainWindow;
+        _editEntry = editEntry;
 
         SizeConstraints = new WindowSizeConstraints
         {
@@ -51,6 +54,7 @@ public sealed class QuickBarWindow : Window
 
     public override void PreDraw()
     {
+        QgTheme.ApplyConfig(_config);
         QgTheme.Push(_config.QuickBarAlpha);
         Flags = ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
         if (_config.LockQuickBar)
@@ -118,13 +122,14 @@ public sealed class QuickBarWindow : Window
             : _config.Groups[0];
         var avail = ImGui.GetContentRegionAvail().X;
         var capBtnW = MathF.Max(56f, (avail - 8f) / 3f);
+        var capBtnH = MathF.Max(28f, ImGui.GetFrameHeight());
 
         if (QgTheme.DrawSemanticButton(
                 "+目标",
                 QgTheme.EmeraldBg,
                 QgTheme.EmeraldHover,
                 new Vector4(0.20f, 0.83f, 0.60f, 0.55f),
-                new Vector2(capBtnW, 24f)))
+                new Vector2(capBtnW, capBtnH)))
         {
             if (_interaction.TryCaptureCurrentTarget(_resolver, out var captured, out var err) && captured != null)
             {
@@ -147,7 +152,7 @@ public sealed class QuickBarWindow : Window
                 QgTheme.CyanBg,
                 QgTheme.CyanHover,
                 QgTheme.CyanBorder,
-                new Vector2(capBtnW, 24f)))
+                new Vector2(capBtnW, capBtnH)))
         {
             if (_interaction.TryCapturePlayerPosition(_resolver, out var captured, out var err) && captured != null)
             {
@@ -165,7 +170,7 @@ public sealed class QuickBarWindow : Window
         }
 
         ImGui.SameLine(0, 4f);
-        if (ImGui.Button("+插旗", new Vector2(capBtnW, 24f)))
+        if (ImGui.Button("+插旗", new Vector2(capBtnW, capBtnH)))
         {
             if (_resolver.TryGetFlagMarker(out var flag) && flag != null)
             {
@@ -263,6 +268,16 @@ public sealed class QuickBarWindow : Window
             else
             {
                 var cols = Math.Clamp(_config.QuickBarColumns, 1, 8);
+                var itemBtnH = MathF.Max(30f, ImGui.GetFrameHeight() + 2f);
+                var idleHover = Vector4.Clamp(
+                    new Vector4(
+                        QgTheme.BgCardAlt.X * 1.35f + QgTheme.Cyan.X * 0.08f,
+                        QgTheme.BgCardAlt.Y * 1.35f + QgTheme.Cyan.Y * 0.08f,
+                        QgTheme.BgCardAlt.Z * 1.35f + QgTheme.Cyan.Z * 0.08f,
+                        1.0f),
+                    Vector4.Zero,
+                    Vector4.One);
+
                 if (ImGui.BeginTable("##QuickBarGrid", cols, ImGuiTableFlags.SizingStretchSame))
                 {
                     for (var i = 0; i < items.Count; i++)
@@ -274,11 +289,83 @@ public sealed class QuickBarWindow : Window
                         if (QgTheme.DrawSemanticButton(
                                 $"{entry.Name}##qb_{entry.Id}",
                                 isCurrent ? QgTheme.CyanBg : QgTheme.BgCardAlt,
-                                isCurrent ? QgTheme.CyanHover : new Vector4(0.145f, 0.212f, 0.322f, 1.0f),
+                                isCurrent ? QgTheme.CyanHover : idleHover,
                                 isCurrent ? QgTheme.CyanBright : QgTheme.BorderCard,
-                                new Vector2(-1f, 28f)))
+                                new Vector2(-1f, itemBtnH)))
                         {
                             _engine.StartNavigation(entry);
+                        }
+
+                        var deletedInContext = false;
+                        if (ImGui.BeginPopupContextItem($"##qb_ctx_{entry.Id}"))
+                        {
+                            if (ImGui.MenuItem("立刻前往"))
+                            {
+                                _engine.StartNavigation(entry);
+                            }
+
+                            if (ImGui.MenuItem("编辑条目"))
+                            {
+                                _editEntry(entry);
+                            }
+
+                            if (ImGui.MenuItem("复制坐标信息"))
+                            {
+                                ImGui.SetClipboardText($"{entry.Name} - {entry.ZoneName} ({entry.MapX:F1}, {entry.MapY:F1})");
+                                SetFeedback($"已复制：{entry.Name}");
+                            }
+
+                            if (ImGui.MenuItem(entry.AutoInteract ? "关闭自动交互" : "开启自动交互"))
+                            {
+                                entry.AutoInteract = !entry.AutoInteract;
+                                _config.Save();
+                            }
+
+                            if (ImGui.BeginMenu("移动分组"))
+                            {
+                                foreach (var g in _config.Groups)
+                                {
+                                    if (ImGui.Selectable(g, entry.Group == g) && entry.Group != g)
+                                    {
+                                        entry.Group = g;
+                                        _config.Save();
+                                        SetFeedback($"已将 [{entry.Name}] 移至 [{g}]。");
+                                    }
+                                }
+
+                                ImGui.EndMenu();
+                            }
+
+                            if (ImGui.MenuItem("移出悬浮栏"))
+                            {
+                                entry.ShowInQuickBar = false;
+                                _config.Save();
+                                SetFeedback($"已将 [{entry.Name}] 移出悬浮栏。");
+                            }
+
+                            ImGui.Separator();
+                            ImGui.PushStyleColor(ImGuiCol.Text, QgTheme.Rose);
+                            var deleteClicked = ImGui.MenuItem("删除条目");
+                            ImGui.PopStyleColor();
+                            if (deleteClicked)
+                            {
+                                if (_engine.ActiveEntry?.Id == entry.Id)
+                                {
+                                    _engine.Stop("目标条目已删除");
+                                }
+
+                                _config.Entries.Remove(entry);
+                                _config.Save();
+                                SetFeedback($"已删除条目：{entry.Name}");
+                                deletedInContext = true;
+                            }
+
+                            ImGui.EndPopup();
+                        }
+
+                        if (deletedInContext)
+                        {
+                            break;
                         }
 
                         if (ImGui.IsItemHovered())
@@ -302,6 +389,7 @@ public sealed class QuickBarWindow : Window
                                 ImGui.TextUnformatted(entry.Notes);
                             }
 
+                            QgTheme.DrawColoredText(QgTheme.TextDim, "左键前往 · 右键菜单");
                             ImGui.EndTooltip();
                         }
                     }

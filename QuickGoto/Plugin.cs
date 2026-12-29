@@ -72,7 +72,17 @@ public sealed class Plugin : IDalamudPlugin
 
         WindowSystem = new WindowSystem(PluginName);
         MainWindow = new MainWindow(Configuration, ZoneResolver, Vnavmesh, Lifestream, Interaction, Engine);
-        QuickBarWindow = new QuickBarWindow(Configuration, ZoneResolver, Engine, Interaction, OpenMainUi);
+        QuickBarWindow = new QuickBarWindow(
+            Configuration,
+            ZoneResolver,
+            Engine,
+            Interaction,
+            OpenMainUi,
+            entry =>
+            {
+                MainWindow.IsOpen = true;
+                MainWindow.OpenEditForEntry(entry);
+            });
         WindowSystem.AddWindow(MainWindow);
         WindowSystem.AddWindow(QuickBarWindow);
 

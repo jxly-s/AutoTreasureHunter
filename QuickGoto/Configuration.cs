@@ -109,6 +109,22 @@ public sealed class Configuration : IPluginConfiguration
 
     public bool CloseQuickBarInCombat { get; set; }
 
+    public float LogPanelHeight { get; set; } = 150f;
+
+    public int ThemePresetIndex { get; set; } = 0;
+
+    public float CustomAccentR { get; set; } = 0.220f;
+
+    public float CustomAccentG { get; set; } = 0.741f;
+
+    public float CustomAccentB { get; set; } = 0.973f;
+
+    public float CustomBgR { get; set; } = 0.047f;
+
+    public float CustomBgG { get; set; } = 0.067f;
+
+    public float CustomBgB { get; set; } = 0.106f;
+
     [JsonIgnore]
     private IDalamudPluginInterface? _pluginInterface;
 
@@ -172,6 +188,14 @@ public sealed class Configuration : IPluginConfiguration
         QuickBarAlpha = Math.Clamp(QuickBarAlpha, 0.25f, 1.0f);
         MountDistanceThreshold = Math.Clamp(MountDistanceThreshold, 5f, 150f);
         InteractDistance = Math.Clamp(InteractDistance, 1.5f, 8.0f);
+        LogPanelHeight = Math.Clamp(LogPanelHeight, 85f, 480f);
+        ThemePresetIndex = Math.Clamp(ThemePresetIndex, 0, 6);
+        CustomAccentR = Math.Clamp(CustomAccentR, 0f, 1f);
+        CustomAccentG = Math.Clamp(CustomAccentG, 0f, 1f);
+        CustomAccentB = Math.Clamp(CustomAccentB, 0f, 1f);
+        CustomBgR = Math.Clamp(CustomBgR, 0f, 1f);
+        CustomBgG = Math.Clamp(CustomBgG, 0f, 1f);
+        CustomBgB = Math.Clamp(CustomBgB, 0f, 1f);
     }
 
     public void MigrateCoordinatesIfNeeded(ZoneResolver resolver)
