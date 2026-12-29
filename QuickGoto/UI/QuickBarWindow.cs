@@ -265,6 +265,41 @@ public sealed class QuickBarWindow : Window
             ImGui.SetTooltip("收藏大地图插旗点");
         }
 
+        var estateBtnW = MathF.Max(56f, (avail - 4f) / 2f);
+        var estateBtnH = MathF.Max(26f, ImGui.GetFrameHeight());
+        if (QgTheme.DrawSemanticButton(
+                "个人房屋##QB_PersonalEstate",
+                QgTheme.BgCardAlt,
+                QgTheme.CyanHover,
+                QgTheme.CyanBorder,
+                new Vector2(estateBtnW, estateBtnH)))
+        {
+            var ok = _engine.TryNativeTeleportToEstate(EstateKind.Personal, out var msg);
+            SetFeedback(msg, isError: !ok);
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("直接调用游戏自带传送前往个人房屋");
+        }
+
+        ImGui.SameLine(0, 4f);
+        if (QgTheme.DrawSemanticButton(
+                "部队房屋##QB_FcEstate",
+                QgTheme.BgCardAlt,
+                QgTheme.CyanHover,
+                QgTheme.CyanBorder,
+                new Vector2(estateBtnW, estateBtnH)))
+        {
+            var ok = _engine.TryNativeTeleportToEstate(EstateKind.FreeCompany, out var msg);
+            SetFeedback(msg, isError: !ok);
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("直接调用游戏自带传送前往部队房屋");
+        }
+
         if (_config.QuickBarShowGroupTabs && _config.Groups.Count > 0)
         {
             var tabs = new List<string>(_config.Groups.Count + 1) { AllGroupsLabel };

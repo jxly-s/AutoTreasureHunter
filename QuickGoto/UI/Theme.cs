@@ -508,7 +508,7 @@ internal static class QgTheme
         return nextIndex;
     }
 
-    public static void DrawPillBadge(string text, Vector4 textColor, Vector4 bgColor, bool withDot = false)
+    public static void DrawPillBadge(string text, Vector4 textColor, Vector4 bgColor, bool withDot = false, float alignHeight = 0f)
     {
         var draw = ImGui.GetWindowDrawList();
         var textSize = ImGui.CalcTextSize(text);
@@ -518,19 +518,22 @@ internal static class QgTheme
         var pos = ImGui.GetCursorScreenPos();
         var totalW = textSize.X + padX * 2f + dotExtra;
         var totalH = textSize.Y + padY * 2f;
-        var rectMax = new Vector2(pos.X + totalW, pos.Y + totalH);
+        var reservedH = MathF.Max(totalH, alignHeight);
+        var offsetY = (reservedH - totalH) * 0.5f;
+        var pillPos = new Vector2(pos.X, pos.Y + offsetY);
+        var rectMax = new Vector2(pillPos.X + totalW, pillPos.Y + totalH);
         var borderCol = new Vector4(textColor.X, textColor.Y, textColor.Z, 0.40f);
 
-        draw.AddRectFilled(pos, rectMax, ImGui.ColorConvertFloat4ToU32(bgColor), 99f);
-        draw.AddRect(pos, rectMax, ImGui.ColorConvertFloat4ToU32(borderCol), 99f, ImDrawFlags.None, 1f);
+        draw.AddRectFilled(pillPos, rectMax, ImGui.ColorConvertFloat4ToU32(bgColor), 99f);
+        draw.AddRect(pillPos, rectMax, ImGui.ColorConvertFloat4ToU32(borderCol), 99f, ImDrawFlags.None, 1f);
         if (withDot)
         {
-            var dotCenter = new Vector2(pos.X + padX + 3.2f, pos.Y + totalH * 0.5f);
+            var dotCenter = new Vector2(pillPos.X + padX + 3.2f, pillPos.Y + totalH * 0.5f);
             draw.AddCircleFilled(dotCenter, 3.2f, ImGui.ColorConvertFloat4ToU32(textColor));
         }
 
-        draw.AddText(new Vector2(pos.X + padX + dotExtra, pos.Y + padY), ImGui.ColorConvertFloat4ToU32(textColor), text);
-        ImGui.Dummy(new Vector2(totalW, totalH));
+        draw.AddText(new Vector2(pillPos.X + padX + dotExtra, pillPos.Y + padY), ImGui.ColorConvertFloat4ToU32(textColor), text);
+        ImGui.Dummy(new Vector2(totalW, reservedH));
     }
 
     public static bool BeginCard(string id, float height = 0f, bool autoResize = false, bool scrollable = false)
@@ -551,17 +554,23 @@ internal static class QgTheme
         ImGui.PopStyleColor(2);
     }
 
-    public static void DrawCardTitle(string title, Vector4? accent = null)
+    public static void DrawCardTitle(string title, Vector4? accent = null, bool alignToFrame = false)
     {
         var color = accent ?? Cyan;
         var draw = ImGui.GetWindowDrawList();
+        var framePadY = alignToFrame ? ImGui.GetStyle().FramePadding.Y : 0f;
         var pos = ImGui.GetCursorScreenPos();
         draw.AddRectFilled(
-            new Vector2(pos.X, pos.Y + 3f),
-            new Vector2(pos.X + 3f, pos.Y + ImGui.GetTextLineHeight() - 2f),
+            new Vector2(pos.X, pos.Y + framePadY + 3f),
+            new Vector2(pos.X + 3f, pos.Y + framePadY + ImGui.GetTextLineHeight() - 2f),
             ImGui.ColorConvertFloat4ToU32(color),
             2f);
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + 9f);
+        if (alignToFrame)
+        {
+            ImGui.AlignTextToFramePadding();
+        }
+
         ImGui.PushStyleColor(ImGuiCol.Text, TextPrimary);
         ImGui.TextUnformatted(title);
         ImGui.PopStyleColor();

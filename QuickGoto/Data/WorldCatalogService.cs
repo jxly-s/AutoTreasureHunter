@@ -109,7 +109,7 @@ public sealed class WorldCatalogService
                 if (!entry.Name.Contains(tok, StringComparison.OrdinalIgnoreCase) &&
                     !entry.Title.Contains(tok, StringComparison.OrdinalIgnoreCase) &&
                     !entry.ZoneName.Contains(tok, StringComparison.OrdinalIgnoreCase) &&
-                    !idStr.Contains(tok, StringComparison.Ordinal))
+                    !string.Equals(idStr, tok, StringComparison.Ordinal))
                 {
                     allMatched = false;
                     break;
@@ -192,7 +192,7 @@ public sealed class WorldCatalogService
             foreach (var tok in tokens)
             {
                 if (!entry.ItemName.Contains(tok, StringComparison.OrdinalIgnoreCase) &&
-                    !idStr.Contains(tok, StringComparison.Ordinal))
+                    !string.Equals(idStr, tok, StringComparison.Ordinal))
                 {
                     allMatched = false;
                     break;

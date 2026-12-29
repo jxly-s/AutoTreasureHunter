@@ -1,5 +1,7 @@
 using System.Numerics;
+using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using QuickGoto.Data;
 using QuickGoto.IPC;
 using QuickGoto.Services;
@@ -1198,19 +1200,24 @@ public sealed class NavigationEngine
         }
 
         var playerPos = _interaction.GetPlayerPosition();
-        var arrivalDist = entry.AutoInteract ? MathF.Max(2.0f, _config.InteractDistance - 0.3f) : 1.8f;
-        var navTolerance = entry.AutoInteract ? MathF.Max(1.0f, arrivalDist - 0.3f) : MathF.Max(0.8f, arrivalDist - 0.4f);
 
         // If looking for an NPC/Object, snap target position once it enters ObjectTable range.
+        IGameObject? foundObj = null;
         if (entry.TargetType == WaypointTargetType.NpcOrObject)
         {
-            var foundObj = _interaction.FindTargetNearDestination(entry, 24f);
+            foundObj = _interaction.FindTargetNearDestination(entry, 24f);
             if (foundObj != null)
             {
                 _targetWorldPos = foundObj.Position;
                 _floorResolved = true;
             }
         }
+
+        var effectiveInteractDist = GetEffectiveInteractDistance(foundObj);
+        var arrivalDist = entry.AutoInteract ? MathF.Max(2.8f, effectiveInteractDist - 0.15f) : 1.8f;
+        var navTolerance = entry.AutoInteract
+            ? MathF.Max(1.0f, MathF.Min(2.4f, arrivalDist - 1.2f))
+            : MathF.Max(0.8f, arrivalDist - 0.4f);
 
         var dist = GetHorizontalOrFullDistance();
         if (dist <= arrivalDist)
@@ -1226,6 +1233,39 @@ public sealed class NavigationEngine
                   _interaction.IsMounted() &&
                   dist > 15f &&
                   _interaction.CanFlyInCurrentTerritory();
+
+        // Immediate settled arrival or short-range direct-move check once navigation finishes.
+        if (_lastMoveIssuedUtc != DateTime.MinValue)
+        {
+            var sinceLastMoveSec = (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds;
+            if (sinceLastMoveSec >= 0.35 && !_nav.IsRunning() && !_nav.IsPathfinding())
+            {
+                if (entry.AutoInteract && dist <= effectiveInteractDist + 0.6f)
+                {
+                    _nav.Stop();
+                    OnArrived();
+                    return;
+                }
+
+                if (!entry.AutoInteract && dist <= 2.6f)
+                {
+                    _nav.Stop();
+                    OnArrived();
+                    return;
+                }
+
+                if (verticalDiff <= 1.5f && dist <= 10f && !_usedDirectMoveFallback && sinceLastMoveSec >= 0.8)
+                {
+                    _usedDirectMoveFallback = true;
+                    var diag = _nav.GetLastDiagnostic();
+                    var diagSuffix = string.IsNullOrEmpty(diag) ? string.Empty : $" [{diag}]";
+                    AddLog($"寻路已停于目标近处，立即直线靠拢 ({dist:F1}m)...{diagSuffix}");
+                    _nav.MoveDirect(_targetWorldPos, fly: false, tolerance: MathF.Max(2.5f, arrivalDist));
+                    _lastMoveIssuedUtc = DateTime.UtcNow;
+                    return;
+                }
+            }
+        }
 
         // Stuck detection with height-aware reroute or short-range flat direct-move fallback.
         if ((DateTime.UtcNow - _lastProgressCheckUtc).TotalSeconds >= 2.5)
@@ -1423,13 +1463,14 @@ public sealed class NavigationEngine
             return;
         }
 
+        var effectiveInteractDist = GetEffectiveInteractDistance(target);
         var dist = Vector3.Distance(_interaction.GetPlayerPosition(), target.Position);
-        if (dist > _config.InteractDistance)
+        if (dist > effectiveInteractDist)
         {
             if (ShouldIssueGroundMove(minCooldownSec: 1.2, refreshIntervalSec: 2.5))
             {
                 var floor = ResolveWalkableDestination(target.Position, strictHeight: true, tryRadialOffsets: false);
-                _nav.MoveTo(floor, fly: false, tolerance: MathF.Max(0.8f, _config.InteractDistance - 0.6f));
+                _nav.MoveTo(floor, fly: false, tolerance: MathF.Max(0.8f, MathF.Min(2.2f, effectiveInteractDist - 1.2f)));
                 _lastMoveIssuedUtc = DateTime.UtcNow;
                 _lastIssuedTargetPos = floor;
                 _lastIssuedDesiredPos = target.Position;
@@ -1612,6 +1653,74 @@ public sealed class NavigationEngine
         }
 
         return targetChanged || !_nav.IsRunning() || elapsed >= refreshIntervalSec;
+    }
+
+    public unsafe bool TryNativeTeleportToEstate(EstateKind kind, out string message)
+    {
+        if (!_interaction.IsPlayerAvailable())
+        {
+            message = "当前角色不可用，无法执行传送。";
+            return false;
+        }
+
+        if (_interaction.IsInCombat())
+        {
+            message = "处于战斗中，无法执行房屋传送。";
+            return false;
+        }
+
+        if (_interaction.IsCasting())
+        {
+            message = "正在读条中，请稍后再试。";
+            return false;
+        }
+
+        if (_interaction.IsBetweenAreas())
+        {
+            message = "正在过图切换区域中，请稍后再试。";
+            return false;
+        }
+
+        if (_interaction.IsOccupied())
+        {
+            message = "当前处于交互或过场状态，无法执行传送。";
+            return false;
+        }
+
+        if (!_resolver.TryGetNativeEstateTeleport(kind, out var aetheryteId, out var subIndex, out var desc))
+        {
+            message = $"未在游戏传送列表中找到[{ZoneResolver.GetEstateKindLabel(kind)}]（请确认已拥有该房屋且已解锁住宅区传送）。";
+            return false;
+        }
+
+        StopInternal(silent: true);
+
+        try
+        {
+            var telepo = Telepo.Instance();
+            var ok = telepo != null && telepo->Teleport(aetheryteId, subIndex);
+            if (!ok)
+            {
+                message = $"调用游戏传送前往[{desc}]失败，请确认当前状态允许传送且金币充足。";
+                return false;
+            }
+
+            AddLog($"已调用游戏自带传送前往：{desc} (ID:{aetheryteId}, Sub:{subIndex})");
+            message = $"正在传送：{desc}";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, $"TryNativeTeleportToEstate failed for Kind={kind}.");
+            message = $"调用游戏传送异常：{ex.Message}";
+            return false;
+        }
+    }
+
+    private float GetEffectiveInteractDistance(IGameObject? target)
+    {
+        var hitboxBonus = target != null ? Math.Clamp(target.HitboxRadius, 0f, 2.5f) : 0f;
+        return MathF.Max(_config.InteractDistance, 3.8f) + hitboxBonus;
     }
 
     private float GetHorizontalOrFullDistance()

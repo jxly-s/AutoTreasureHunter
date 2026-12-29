@@ -123,7 +123,7 @@ public sealed class MainWindow : Window
             SizeConstraints = new WindowSizeConstraints
             {
                 MinimumSize = new Vector2(520, 56),
-                MaximumSize = new Vector2(8192, 8192),
+                MaximumSize = new Vector2(8192, MathF.Max(64f, _collapsedWindowHeight)),
             };
         }
         else
@@ -134,16 +134,6 @@ public sealed class MainWindow : Window
                 MinimumSize = new Vector2(520, 380),
                 MaximumSize = new Vector2(8192, 8192),
             };
-        }
-
-        if (_pendingCollapseResize)
-        {
-            var targetW = MathF.Max(520f, _lastWindowWidth);
-            var targetH = _isCollapsed
-                ? _collapsedWindowHeight
-                : MathF.Max(380f, _expandedWindowHeight);
-            ImGui.SetNextWindowSize(new Vector2(targetW, targetH), ImGuiCond.Always);
-            _pendingCollapseResize = false;
         }
     }
 
@@ -156,15 +146,27 @@ public sealed class MainWindow : Window
     {
         ImGui.SetWindowFontScale(_config.UiFontScale);
 
-        var winSize = ImGui.GetWindowSize();
-        if (winSize.X >= 520f)
+        if (_pendingCollapseResize)
         {
-            _lastWindowWidth = winSize.X;
+            ImGui.SetWindowSize(
+                new Vector2(
+                    MathF.Max(520f, _lastWindowWidth),
+                    _isCollapsed ? MathF.Max(64f, _collapsedWindowHeight) : MathF.Max(380f, _expandedWindowHeight)),
+                ImGuiCond.Always);
+            _pendingCollapseResize = false;
         }
-
-        if (!_isCollapsed && winSize.Y >= 380f)
+        else
         {
-            _expandedWindowHeight = winSize.Y;
+            var winSize = ImGui.GetWindowSize();
+            if (winSize.X >= 520f)
+            {
+                _lastWindowWidth = winSize.X;
+            }
+
+            if (!_isCollapsed && winSize.Y >= 380f)
+            {
+                _expandedWindowHeight = winSize.Y;
+            }
         }
 
         QgTheme.DrawTopAccentStrip();
@@ -190,6 +192,10 @@ public sealed class MainWindow : Window
             });
 
         _collapsedWindowHeight = MathF.Max(64f, ImGui.GetCursorPosY() + ImGui.GetStyle().WindowPadding.Y);
+        if (_isCollapsed && MathF.Abs(ImGui.GetWindowSize().Y - _collapsedWindowHeight) > 2f)
+        {
+            ImGui.SetWindowSize(new Vector2(ImGui.GetWindowSize().X, _collapsedWindowHeight), ImGuiCond.Always);
+        }
 
         if (requestThemePopup)
         {
@@ -439,12 +445,14 @@ public sealed class MainWindow : Window
             var activeNavName = useNavex ? "Navex" : "vnavmesh";
             var activeNavOk = useNavex ? _cachedNavexOk : _cachedVnavOk;
             var lifeOk = _cachedLifeOk;
+            var frameH = ImGui.GetFrameHeight();
 
             QgTheme.DrawPillBadge(
                 activeNavOk ? activeNavName : $"{activeNavName} 缺失",
                 activeNavOk ? QgTheme.Emerald : QgTheme.Rose,
                 activeNavOk ? new Vector4(0.20f, 0.83f, 0.60f, 0.14f) : new Vector4(0.98f, 0.44f, 0.52f, 0.14f),
-                withDot: true);
+                withDot: true,
+                alignHeight: frameH);
             if (ImGui.IsItemHovered())
             {
                 ImGui.BeginTooltip();
@@ -464,16 +472,53 @@ public sealed class MainWindow : Window
                 lifeOk ? "Lifestream" : "Lifestream 缺失",
                 lifeOk ? QgTheme.Emerald : QgTheme.Rose,
                 lifeOk ? new Vector4(0.20f, 0.83f, 0.60f, 0.14f) : new Vector4(0.98f, 0.44f, 0.52f, 0.14f),
-                withDot: true);
+                withDot: true,
+                alignHeight: frameH);
 
             var framePadX = ImGui.GetStyle().FramePadding.X;
+            var personalBtnW = ImGui.CalcTextSize("个人房屋").X + framePadX * 2f + 4f;
+            var fcBtnW = ImGui.CalcTextSize("部队房屋").X + framePadX * 2f + 4f;
             var barBtnLabel = _config.ShowQuickBar ? "隐藏悬浮栏" : "显示悬浮栏";
             var barBtnW = ImGui.CalcTextSize(barBtnLabel).X + framePadX * 2f + 2f;
             var stopBtnW = MathF.Max(88f, ImGui.CalcTextSize("停止导航").X + framePadX * 2f + 6f);
-            var rightTotalW = barBtnW + 6f + stopBtnW;
+            var rightTotalW = personalBtnW + 6f + fcBtnW + 6f + barBtnW + 6f + stopBtnW;
 
             ImGui.SameLine(MathF.Max(ImGui.GetCursorPosX() + 8f, ImGui.GetWindowContentRegionMax().X - rightTotalW));
-            if (ImGui.Button(barBtnLabel, new Vector2(barBtnW, 0f)))
+            if (QgTheme.DrawSemanticButton(
+                    "个人房屋##QG_TopPersonal",
+                    QgTheme.BgCardAlt,
+                    QgTheme.CyanHover,
+                    QgTheme.CyanBorder,
+                    new Vector2(personalBtnW, frameH)))
+            {
+                var ok = _engine.TryNativeTeleportToEstate(EstateKind.Personal, out var msg);
+                SetFeedback(msg, isError: !ok);
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("直接调用游戏自带传送前往个人房屋");
+            }
+
+            ImGui.SameLine(0, 6f);
+            if (QgTheme.DrawSemanticButton(
+                    "部队房屋##QG_TopFC",
+                    QgTheme.BgCardAlt,
+                    QgTheme.CyanHover,
+                    QgTheme.CyanBorder,
+                    new Vector2(fcBtnW, frameH)))
+            {
+                var ok = _engine.TryNativeTeleportToEstate(EstateKind.FreeCompany, out var msg);
+                SetFeedback(msg, isError: !ok);
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("直接调用游戏自带传送前往部队房屋");
+            }
+
+            ImGui.SameLine(0, 6f);
+            if (ImGui.Button(barBtnLabel, new Vector2(barBtnW, frameH)))
             {
                 _config.ShowQuickBar = !_config.ShowQuickBar;
                 _config.Save();
@@ -485,7 +530,7 @@ public sealed class MainWindow : Window
                     QgTheme.RoseBg,
                     QgTheme.RoseHover,
                     new Vector4(0.98f, 0.44f, 0.52f, 0.55f),
-                    new Vector2(stopBtnW, 0f),
+                    new Vector2(stopBtnW, frameH),
                     disabled: !_engine.IsBusy))
             {
                 _engine.Stop("已手动停止导航");
@@ -941,12 +986,11 @@ public sealed class MainWindow : Window
                 var rowH = frameH + 16f;
                 var goBtnW = MathF.Max(62f, ImGui.CalcTextSize("前往中").X + 20f);
                 var padX2 = ImGui.GetStyle().FramePadding.X * 2f;
-                var actionsColW = MathF.Max(
-                    172f,
-                    ImGui.CalcTextSize("↑").X + padX2 +
-                    ImGui.CalcTextSize("↓").X + padX2 +
-                    ImGui.CalcTextSize("编辑").X + padX2 +
-                    ImGui.CalcTextSize("删").X + padX2 + 24f);
+                var upBtnW = MathF.Max(28f, ImGui.CalcTextSize("↑").X + padX2 + 2f);
+                var downBtnW = MathF.Max(28f, ImGui.CalcTextSize("↓").X + padX2 + 2f);
+                var editBtnW = MathF.Max(46f, ImGui.CalcTextSize("编辑").X + padX2 + 4f);
+                var delBtnW = MathF.Max(34f, ImGui.CalcTextSize("删").X + padX2 + 4f);
+                var actionsColW = upBtnW + downBtnW + editBtnW + delBtnW + 12f + 6f;
                 var activeRowBg = Vector4.Lerp(QgTheme.BgCard, new Vector4(QgTheme.Cyan.X, QgTheme.Cyan.Y, QgTheme.Cyan.Z, 1f), 0.18f);
 
                 for (var fi = 0; fi < filtered.Count; fi++)
@@ -1036,34 +1080,28 @@ public sealed class MainWindow : Window
                             ImGui.AlignTextToFramePadding();
                             QgTheme.DrawColoredText(QgTheme.TextDim, $"{zoneDisplay} ({entry.MapX:F1}, {entry.MapY:F1})");
 
-                            var badgeOffsetY = MathF.Max(0f, (frameH - (ImGui.GetTextLineHeight() + 4f)) * 0.5f);
                             if (entry.TargetType == WaypointTargetType.NpcOrObject)
                             {
                                 ImGui.SameLine(0, 5f);
-                                ImGui.SetCursorPosY(ImGui.GetCursorPosY() + badgeOffsetY);
-                                QgTheme.DrawPillBadge("NPC", QgTheme.Amber, new Vector4(0.98f, 0.75f, 0.14f, 0.14f));
+                                QgTheme.DrawPillBadge("NPC", QgTheme.Amber, new Vector4(0.98f, 0.75f, 0.14f, 0.14f), alignHeight: frameH);
                             }
 
                             if (entry.AutoInteract)
                             {
                                 ImGui.SameLine(0, 4f);
-                                ImGui.SetCursorPosY(ImGui.GetCursorPosY() + badgeOffsetY);
-                                QgTheme.DrawPillBadge("交互", QgTheme.Emerald, new Vector4(0.20f, 0.83f, 0.60f, 0.14f));
+                                QgTheme.DrawPillBadge("交互", QgTheme.Emerald, new Vector4(0.20f, 0.83f, 0.60f, 0.14f), alignHeight: frameH);
                             }
 
                             if (entry.ShowInQuickBar)
                             {
                                 ImGui.SameLine(0, 4f);
-                                ImGui.SetCursorPosY(ImGui.GetCursorPosY() + badgeOffsetY);
-                                QgTheme.DrawPillBadge("栏", QgTheme.CyanBright, QgTheme.CyanSoft);
+                                QgTheme.DrawPillBadge("栏", QgTheme.CyanBright, QgTheme.CyanSoft, alignHeight: frameH);
                             }
 
                             ImGui.TableNextColumn();
-                            var smallBtnOffsetY = MathF.Max(0f, (frameH - ImGui.GetTextLineHeight()) * 0.5f);
-                            ImGui.SetCursorPosY(ImGui.GetCursorPosY() + smallBtnOffsetY);
 
                             ImGui.BeginDisabled(fi <= 0);
-                            if (!removedOrMoved && ImGui.SmallButton("↑") && fi > 0)
+                            if (!removedOrMoved && ImGui.Button("↑", new Vector2(upBtnW, frameH)) && fi > 0)
                             {
                                 var prevIdx = filtered[fi - 1];
                                 (_config.Entries[prevIdx], _config.Entries[idx]) = (_config.Entries[idx], _config.Entries[prevIdx]);
@@ -1075,7 +1113,7 @@ public sealed class MainWindow : Window
 
                             ImGui.SameLine(0, 4f);
                             ImGui.BeginDisabled(fi >= filtered.Count - 1);
-                            if (!removedOrMoved && ImGui.SmallButton("↓") && fi < filtered.Count - 1)
+                            if (!removedOrMoved && ImGui.Button("↓", new Vector2(downBtnW, frameH)) && fi < filtered.Count - 1)
                             {
                                 var nextIdx = filtered[fi + 1];
                                 (_config.Entries[nextIdx], _config.Entries[idx]) = (_config.Entries[idx], _config.Entries[nextIdx]);
@@ -1086,13 +1124,13 @@ public sealed class MainWindow : Window
                             ImGui.EndDisabled();
 
                             ImGui.SameLine(0, 4f);
-                            if (!removedOrMoved && ImGui.SmallButton("编辑"))
+                            if (!removedOrMoved && ImGui.Button("编辑", new Vector2(editBtnW, frameH)))
                             {
                                 OpenEditForEntry(entry);
                             }
 
                             ImGui.SameLine(0, 4f);
-                            if (!removedOrMoved && ImGui.SmallButton("删"))
+                            if (!removedOrMoved && ImGui.Button("删", new Vector2(delBtnW, frameH)))
                             {
                                 if (_engine.ActiveEntry?.Id == entry.Id)
                                 {
@@ -1466,7 +1504,6 @@ public sealed class MainWindow : Window
         var goW = MathF.Max(56f, ImGui.CalcTextSize("前往").X + padX2 + 6f);
         var addW = MathF.Max(68f, ImGui.CalcTextSize("+ 快捷").X + padX2 + 6f);
         var actionsW = goW + addW + 10f;
-        var badgeOffsetY = MathF.Max(0f, (frameH - (ImGui.GetTextLineHeight() + 4f)) * 0.5f);
 
         if (ImGui.BeginTable("##QG_CatNpcTable", 2, ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
         {
@@ -1486,9 +1523,7 @@ public sealed class MainWindow : Window
                 if (!string.IsNullOrWhiteSpace(npc.Title))
                 {
                     ImGui.SameLine(0, 6f);
-                    var curY = ImGui.GetCursorPosY();
-                    ImGui.SetCursorPosY(curY + badgeOffsetY);
-                    QgTheme.DrawPillBadge(npc.Title, QgTheme.Amber, new Vector4(0.98f, 0.75f, 0.14f, 0.14f));
+                    QgTheme.DrawPillBadge(npc.Title, QgTheme.Amber, new Vector4(0.98f, 0.75f, 0.14f, 0.14f), alignHeight: frameH);
                 }
 
                 ImGui.SameLine(0, 8f);
@@ -1539,7 +1574,6 @@ public sealed class MainWindow : Window
         var goW = MathF.Max(56f, ImGui.CalcTextSize("前往").X + padX2 + 6f);
         var addW = MathF.Max(68f, ImGui.CalcTextSize("+ 快捷").X + padX2 + 6f);
         var actionsW = goW + addW + 10f;
-        var badgeOffsetY = MathF.Max(0f, (frameH - (ImGui.GetTextLineHeight() + 4f)) * 0.5f);
 
         for (var idx = 0; idx < _cachedItemResults.Count; idx++)
         {
@@ -1601,9 +1635,7 @@ public sealed class MainWindow : Window
                         if (!string.IsNullOrWhiteSpace(npc.Title))
                         {
                             ImGui.SameLine(0, 6f);
-                            var curY = ImGui.GetCursorPosY();
-                            ImGui.SetCursorPosY(curY + badgeOffsetY);
-                            QgTheme.DrawPillBadge(npc.Title, QgTheme.Amber, new Vector4(0.98f, 0.75f, 0.14f, 0.14f));
+                            QgTheme.DrawPillBadge(npc.Title, QgTheme.Amber, new Vector4(0.98f, 0.75f, 0.14f, 0.14f), alignHeight: frameH);
                         }
 
                         ImGui.SameLine(0, 8f);
@@ -1611,9 +1643,7 @@ public sealed class MainWindow : Window
                         QgTheme.DrawColoredText(QgTheme.TextMuted, $"{npc.ZoneName} ({npc.MapX:F1}, {npc.MapY:F1})");
 
                         ImGui.SameLine(0, 8f);
-                        var priceCurY = ImGui.GetCursorPosY();
-                        ImGui.SetCursorPosY(priceCurY + badgeOffsetY);
-                        QgTheme.DrawPillBadge(offer.PriceText, QgTheme.CyanBright, QgTheme.CyanSoft);
+                        QgTheme.DrawPillBadge(offer.PriceText, QgTheme.CyanBright, QgTheme.CyanSoft, alignHeight: frameH);
 
                         ImGui.TableNextColumn();
                         if (QgTheme.DrawSemanticButton(
@@ -1748,7 +1778,6 @@ public sealed class MainWindow : Window
                 var goBtnW = MathF.Max(56f, ImGui.CalcTextSize("前往").X + padX2 + 4f);
                 var editBtnW = MathF.Max(56f, ImGui.CalcTextSize("编辑").X + padX2 + 4f);
                 var moveBtnW = MathF.Max(56f, ImGui.CalcTextSize("改组").X + padX2 + 4f);
-                var badgeOffsetY = MathF.Max(0f, (frameH - (ImGui.GetTextLineHeight() + 4f)) * 0.5f);
 
                 int? deleteGroupIdx = null;
                 (int Index, string OldName, string NewName)? renameGroupAction = null;
@@ -1815,8 +1844,8 @@ public sealed class MainWindow : Window
                         g);
 
                     var badgeX = titleTextX + ImGui.CalcTextSize(g).X + 10f;
-                    ImGui.SetCursorScreenPos(new Vector2(badgeX, headerRowY + badgeOffsetY));
-                    QgTheme.DrawPillBadge($"{groupEntries.Count} 条", QgTheme.CyanBright, QgTheme.CyanSoft);
+                    ImGui.SetCursorScreenPos(new Vector2(badgeX, headerRowY));
+                    QgTheme.DrawPillBadge($"{groupEntries.Count} 条", QgTheme.CyanBright, QgTheme.CyanSoft, alignHeight: frameH);
 
                     var rightButtonsX = cardStart.X + cardWidth - cardPadX - rightButtonsW;
                     ImGui.SetCursorScreenPos(new Vector2(rightButtonsX, headerRowY));
@@ -1902,6 +1931,13 @@ public sealed class MainWindow : Window
                                 var isActiveEntry = _engine.ActiveEntry?.Id == ge.Id;
                                 ImGui.PushID($"ge_{ge.Id}");
 
+                                var entryRightX = cardStart.X + cardWidth - cardPadX - entryRightW;
+                                var leftClipMaxX = MathF.Max(cardStart.X + cardPadX + goBtnW + 16f, entryRightX - 8f);
+                                cardDraw.PushClipRect(
+                                    new Vector2(cardStart.X + cardPadX, entryCurY - 1f),
+                                    new Vector2(leftClipMaxX, entryCurY + frameH + 2f),
+                                    true);
+
                                 ImGui.SetCursorScreenPos(new Vector2(cardStart.X + cardPadX, entryCurY));
                                 if (QgTheme.DrawSemanticButton(
                                         isActiveEntry ? "前往中" : "前往",
@@ -1914,36 +1950,34 @@ public sealed class MainWindow : Window
                                 }
 
                                 ImGui.SameLine(0, 8f);
-                                ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, entryCurY + ((frameH - ImGui.GetTextLineHeight()) * 0.5f)));
+                                ImGui.AlignTextToFramePadding();
                                 ImGui.TextUnformatted(ge.Name);
 
                                 var zDisp = ZoneResolver.FormatZoneWithWard(ge.ZoneName, ge.TerritoryTypeId, ge.HousingWard, ge.HousingSubdivision);
                                 ImGui.SameLine(0, 6f);
-                                ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, entryCurY + ((frameH - ImGui.GetTextLineHeight()) * 0.5f)));
+                                ImGui.AlignTextToFramePadding();
                                 QgTheme.DrawColoredText(QgTheme.TextMuted, $"{zDisp} ({ge.MapX:F1}, {ge.MapY:F1})");
 
                                 if (ge.TargetType == WaypointTargetType.NpcOrObject)
                                 {
                                     ImGui.SameLine(0, 5f);
-                                    ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, entryCurY + badgeOffsetY));
-                                    QgTheme.DrawPillBadge("NPC", QgTheme.Amber, new Vector4(QgTheme.Amber.X, QgTheme.Amber.Y, QgTheme.Amber.Z, 0.14f));
+                                    QgTheme.DrawPillBadge("NPC", QgTheme.Amber, new Vector4(QgTheme.Amber.X, QgTheme.Amber.Y, QgTheme.Amber.Z, 0.14f), alignHeight: frameH);
                                 }
 
                                 if (ge.AutoInteract)
                                 {
                                     ImGui.SameLine(0, 4f);
-                                    ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, entryCurY + badgeOffsetY));
-                                    QgTheme.DrawPillBadge("交互", QgTheme.Emerald, new Vector4(QgTheme.Emerald.X, QgTheme.Emerald.Y, QgTheme.Emerald.Z, 0.14f));
+                                    QgTheme.DrawPillBadge("交互", QgTheme.Emerald, new Vector4(QgTheme.Emerald.X, QgTheme.Emerald.Y, QgTheme.Emerald.Z, 0.14f), alignHeight: frameH);
                                 }
 
                                 if (ge.ShowInQuickBar)
                                 {
                                     ImGui.SameLine(0, 4f);
-                                    ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, entryCurY + badgeOffsetY));
-                                    QgTheme.DrawPillBadge("栏", QgTheme.CyanBright, QgTheme.CyanSoft);
+                                    QgTheme.DrawPillBadge("栏", QgTheme.CyanBright, QgTheme.CyanSoft, alignHeight: frameH);
                                 }
 
-                                var entryRightX = cardStart.X + cardWidth - cardPadX - entryRightW;
+                                cardDraw.PopClipRect();
+
                                 ImGui.SetCursorScreenPos(new Vector2(entryRightX, entryCurY));
                                 if (ImGui.Button("编辑", new Vector2(editBtnW, frameH)))
                                 {
@@ -2248,18 +2282,21 @@ public sealed class MainWindow : Window
                         ImGui.TableNextRow();
 
                         ImGui.TableNextColumn();
+                        ImGui.AlignTextToFramePadding();
                         var estateLabel = string.IsNullOrWhiteSpace(estate.Label)
                             ? ZoneResolver.GetEstateKindLabel(estate.Kind)
                             : estate.Label;
                         ImGui.TextUnformatted(estateLabel);
 
                         ImGui.TableNextColumn();
+                        ImGui.AlignTextToFramePadding();
                         var zName = _resolver.GetZoneName(estate.TerritoryTypeId);
                         var wardDisplay = ZoneResolver.FormatZoneWithWard(zName, estate.TerritoryTypeId, estate.HousingWard, estate.HousingSubdivision);
                         var plotSuffix = estate.Plot > 0 ? $" {estate.Plot}号" : string.Empty;
                         QgTheme.DrawColoredText(QgTheme.TextMuted, $"{wardDisplay}{plotSuffix}");
 
                         ImGui.TableNextColumn();
+                        ImGui.AlignTextToFramePadding();
                         if (!estate.HasWorldPosition)
                         {
                             QgTheme.DrawColoredText(QgTheme.Amber, "未记录坐标");
@@ -2495,9 +2532,9 @@ public sealed class MainWindow : Window
         if (QgTheme.BeginCard("##QG_LogsCard", height: logH))
         {
             ImGui.SetWindowFontScale(_config.UiFontScale);
-            QgTheme.DrawCardTitle("运行日志", QgTheme.Cyan);
+            QgTheme.DrawCardTitle("运行日志", QgTheme.Cyan, alignToFrame: true);
             var clearBtnW = ImGui.CalcTextSize("清空").X + ImGui.GetStyle().FramePadding.X * 2f + 2f;
-            var clearBtnH = MathF.Max(24f, ImGui.GetFrameHeight() - 2f);
+            var clearBtnH = ImGui.GetFrameHeight();
             ImGui.SameLine(MathF.Max(100f, ImGui.GetWindowContentRegionMax().X - clearBtnW));
             if (ImGui.Button("清空##QG_ClearLogs", new Vector2(clearBtnW, clearBtnH)))
             {

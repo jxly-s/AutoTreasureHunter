@@ -670,6 +670,59 @@ public sealed class ZoneResolver
         return false;
     }
 
+    public unsafe bool TryGetNativeEstateTeleport(
+        EstateKind kind,
+        out uint aetheryteId,
+        out byte subIndex,
+        out string description)
+    {
+        aetheryteId = 0;
+        subIndex = 0;
+        description = string.Empty;
+
+        try
+        {
+            var telepo = Telepo.Instance();
+            if (telepo == null)
+            {
+                return false;
+            }
+
+            if (telepo->TeleportList.Count == 0)
+            {
+                _ = telepo->UpdateAetheryteList();
+            }
+
+            for (var pass = 0; pass < 2; pass++)
+            {
+                foreach (var info in telepo->TeleportList)
+                {
+                    if (!TryParseResidentialEstateInfo(in info, out var parsedKind, out var ward, out var plot, out var subdivision) ||
+                        parsedKind != kind)
+                    {
+                        continue;
+                    }
+
+                    aetheryteId = info.AetheryteId;
+                    subIndex = info.SubIndex;
+                    description = BuildEstateLabel(parsedKind, info.TerritoryId, ward, subdivision, plot);
+                    return true;
+                }
+
+                if (pass == 0)
+                {
+                    _ = telepo->UpdateAetheryteList();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"TryGetNativeEstateTeleport failed for Kind={kind}.");
+        }
+
+        return false;
+    }
+
     public SavedEstateAnchor? FindBestNearbyEstate(
         Configuration config,
         uint territoryId,

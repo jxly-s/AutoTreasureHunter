@@ -139,7 +139,7 @@ public sealed class Configuration : IPluginConfiguration
 {
     public const string DefaultGroupName = "默认分组";
 
-    public int Version { get; set; } = 2;
+    public int Version { get; set; } = 3;
 
     public List<WaypointEntry> Entries { get; set; } = [];
 
@@ -163,7 +163,7 @@ public sealed class Configuration : IPluginConfiguration
 
     public float MountDistanceThreshold { get; set; } = 25f;
 
-    public float InteractDistance { get; set; } = 3.5f;
+    public float InteractDistance { get; set; } = 4.2f;
 
     public bool AutoDismountOnArrival { get; set; } = true;
 
@@ -303,40 +303,54 @@ public sealed class Configuration : IPluginConfiguration
 
     public void MigrateCoordinatesIfNeeded(ZoneResolver resolver)
     {
-        if (Version >= 2)
+        if (Version >= 3)
         {
             return;
         }
 
-        foreach (var entry in Entries)
+        if (Version < 2)
         {
-            var zone = resolver.GetZoneByMapId(entry.MapId) ?? resolver.GetZoneByTerritory(entry.TerritoryTypeId);
-            if (zone == null || zone.SizeFactor == 100)
+            foreach (var entry in Entries)
             {
-                continue;
-            }
-
-            if (entry.HasExactWorldY)
-            {
-                var oldAutoPosName = $"{entry.ZoneName} ({entry.MapX:F1}, {entry.MapY:F1})";
-                var (newMapX, newMapY) = ZoneResolver.WorldToMapCoords(entry.WorldX, entry.WorldZ, zone.SizeFactor, zone.OffsetX, zone.OffsetY);
-                if (string.Equals(entry.Name, oldAutoPosName, StringComparison.Ordinal))
+                var zone = resolver.GetZoneByMapId(entry.MapId) ?? resolver.GetZoneByTerritory(entry.TerritoryTypeId);
+                if (zone == null || zone.SizeFactor == 100)
                 {
-                    entry.Name = $"{entry.ZoneName} ({newMapX:F1}, {newMapY:F1})";
+                    continue;
                 }
 
-                entry.MapX = newMapX;
-                entry.MapY = newMapY;
+                if (entry.HasExactWorldY)
+                {
+                    var oldAutoPosName = $"{entry.ZoneName} ({entry.MapX:F1}, {entry.MapY:F1})";
+                    var (newMapX, newMapY) = ZoneResolver.WorldToMapCoords(entry.WorldX, entry.WorldZ, zone.SizeFactor, zone.OffsetX, zone.OffsetY);
+                    if (string.Equals(entry.Name, oldAutoPosName, StringComparison.Ordinal))
+                    {
+                        entry.Name = $"{entry.ZoneName} ({newMapX:F1}, {newMapY:F1})";
+                    }
+
+                    entry.MapX = newMapX;
+                    entry.MapY = newMapY;
+                }
+                else
+                {
+                    var (newWx, newWz) = ZoneResolver.MapToWorldCoords(entry.MapX, entry.MapY, zone.SizeFactor, zone.OffsetX, zone.OffsetY);
+                    entry.WorldX = newWx;
+                    entry.WorldZ = newWz;
+                }
             }
-            else
-            {
-                var (newWx, newWz) = ZoneResolver.MapToWorldCoords(entry.MapX, entry.MapY, zone.SizeFactor, zone.OffsetX, zone.OffsetY);
-                entry.WorldX = newWx;
-                entry.WorldZ = newWz;
-            }
+
+            Version = 2;
         }
 
-        Version = 2;
+        if (Version < 3)
+        {
+            if (MathF.Abs(InteractDistance - 3.5f) < 0.05f)
+            {
+                InteractDistance = 4.2f;
+            }
+
+            Version = 3;
+        }
+
         Save();
     }
 
