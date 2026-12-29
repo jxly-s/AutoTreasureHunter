@@ -7,7 +7,7 @@ namespace AutoTreasureHunter;
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 4;
+    public int Version { get; set; } = 5;
 
     public MapTier SelectedMapTier { get; set; } = MapTier.G14;
 
@@ -50,6 +50,8 @@ public sealed class Configuration : IPluginConfiguration
     public NavBackendKind NavBackend { get; set; } = NavBackendKind.Auto;
 
     public bool EnableBossModAi { get; set; } = true;
+
+    public float FieldCombatMaxChestDistance { get; set; } = 12.0f;
 
     public DoorPreference DoorPreference { get; set; } = DoorPreference.Left;
 
@@ -203,6 +205,27 @@ public sealed class Configuration : IPluginConfiguration
             config.CrossWorldPostBuyBehavior = CrossWorldPostBuyBehavior.StayAndHuntAutoReturnWhenNeeded;
             config.ExcludedCrossWorldIds ??= [];
             config.Version = 4;
+            needsSave = true;
+        }
+
+        if (config.Version < 5)
+        {
+            config.FieldCombatMaxChestDistance = 12.0f;
+            config.Version = 5;
+            needsSave = true;
+        }
+
+        if (float.IsNaN(config.FieldCombatMaxChestDistance) ||
+            float.IsInfinity(config.FieldCombatMaxChestDistance) ||
+            config.FieldCombatMaxChestDistance < 0f)
+        {
+            config.FieldCombatMaxChestDistance = 12.0f;
+            needsSave = true;
+        }
+        else if (config.FieldCombatMaxChestDistance > 0f &&
+                 (config.FieldCombatMaxChestDistance < 6f || config.FieldCombatMaxChestDistance > 25f))
+        {
+            config.FieldCombatMaxChestDistance = Math.Clamp(config.FieldCombatMaxChestDistance, 6f, 25f);
             needsSave = true;
         }
 

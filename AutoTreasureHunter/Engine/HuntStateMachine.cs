@@ -153,6 +153,11 @@ public sealed class HuntStateMachine : IDisposable
     private int _chocoboSummonAttempts;
     private DateTime _portalScanStartedUtc = DateTime.MinValue;
     private bool _portalRecordedForCurrentMap;
+    private Vector3? _fieldCombatAnchor;
+    private bool _fieldLeashReturning;
+    private DateTime _fieldLeashStartedUtc = DateTime.MinValue;
+    private DateTime _fieldLeashLastMoveUtc = DateTime.MinValue;
+    private DateTime _fieldLeashCooldownUntilUtc = DateTime.MinValue;
 
     // Dungeon transient tracking
     private bool _wasInDungeonCombat;
@@ -783,6 +788,7 @@ public sealed class HuntStateMachine : IDisposable
         _fieldTeleportCompleted = false;
         _chocoboSummonAttempts = 0;
         _portalRecordedForCurrentMap = false;
+        ResetFieldCombatLeash();
         _wasInDungeonCombat = false;
         _dungeonRoomsCleared = 0;
         _dungeonDiagLogged = false;
@@ -865,6 +871,11 @@ public sealed class HuntStateMachine : IDisposable
             ResetApproachTracking();
             _highLowDeclineAttempts = 0;
             _wasHighLowActive = false;
+
+            if (_currentState == HuntState.FieldCombat || nextState is HuntState.FieldLootChest or HuntState.ResolveMapCoords)
+            {
+                ResetFieldCombatLeash();
+            }
 
             if (nextState == HuntState.PreCheckBagAndDurability)
             {
@@ -4002,11 +4013,21 @@ public sealed class HuntStateMachine : IDisposable
         }
     }
 
+    private void ResetFieldCombatLeash()
+    {
+        _fieldCombatAnchor = null;
+        _fieldLeashReturning = false;
+        _fieldLeashStartedUtc = DateTime.MinValue;
+        _fieldLeashLastMoveUtc = DateTime.MinValue;
+        _fieldLeashCooldownUntilUtc = DateTime.MinValue;
+    }
+
     private void TickFieldDig()
     {
         var chest = _interaction.FindFieldTreasureChest();
         if (chest != null && Vector3.Distance(GetPlayerPosition(), chest.Position) <= 30f)
         {
+            _fieldCombatAnchor = chest.Position;
             _activeTarget = null;
             _stats.AddLog($"已挖出宝箱：{chest.Name.TextValue}");
             TransitionTo(HuntState.FieldInteractChest);
@@ -4045,6 +4066,13 @@ public sealed class HuntStateMachine : IDisposable
                 _interaction.Dismount();
             }
 
+            var preChest = _interaction.FindFieldTreasureChest();
+            if (preChest != null)
+            {
+                _fieldCombatAnchor = preChest.Position;
+            }
+
+            _fieldCombatAnchor ??= _activeTarget?.WorldPosition ?? GetPlayerPosition();
             _stats.AddLog("宝箱守卫已刷出，进入野外宝箱战斗！");
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.FieldCombat, applyActionDelay: false);
@@ -4087,6 +4115,7 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
+        _fieldCombatAnchor = chest.Position;
         var playerPos = GetPlayerPosition();
         var dist = Vector3.Distance(playerPos, chest.Position);
         if (dist > 2.8f)
@@ -4115,8 +4144,8 @@ public sealed class HuntStateMachine : IDisposable
 
     private void TickFieldCombat()
     {
-        // Strict movement exclusivity: navigation backend MUST stop so BossMod AI controls dodging cleanly.
-        if (_nav.IsMovingOrPathfinding())
+        // Strict movement exclusivity: navigation backend MUST stop unless actively leash-returning to chest.
+        if (!_fieldLeashReturning && _nav.IsMovingOrPathfinding())
         {
             _nav.Stop();
         }
@@ -4130,6 +4159,14 @@ public sealed class HuntStateMachine : IDisposable
 
             return;
         }
+
+        var liveChest = _interaction.FindFieldTreasureChest();
+        if (liveChest != null)
+        {
+            _fieldCombatAnchor = liveChest.Position;
+        }
+
+        _fieldCombatAnchor ??= _activeTarget?.WorldPosition ?? GetPlayerPosition();
 
         // Only consider genuinely aggroed / in-combat enemies in the overworld so distant passive mobs
         // never trap the state machine or get pulled by auto-targeting rotation plugins.
@@ -4158,9 +4195,66 @@ public sealed class HuntStateMachine : IDisposable
                 }
             }
 
+            if (_config.FieldCombatMaxChestDistance >= 6.0f && _fieldCombatAnchor.HasValue)
+            {
+                var anchor = _fieldCombatAnchor.Value;
+                var playerPos = GetPlayerPosition();
+                var distToChest = Vector2.Distance(
+                    new Vector2(playerPos.X, playerPos.Z),
+                    new Vector2(anchor.X, anchor.Z));
+                var returnTargetDist = MathF.Min(5.0f, _config.FieldCombatMaxChestDistance * 0.45f);
+
+                if (_fieldLeashReturning)
+                {
+                    var leashElapsed = (DateTime.UtcNow - _fieldLeashStartedUtc).TotalSeconds;
+                    var timedOut = distToChest > returnTargetDist && leashElapsed >= 6.0;
+                    if (distToChest <= returnTargetDist || leashElapsed >= 6.0)
+                    {
+                        _nav.Stop();
+                        _fieldLeashReturning = false;
+                        _fieldLeashCooldownUntilUtc = DateTime.UtcNow.AddSeconds(1.2);
+                        if (_config.EnableBossModAi)
+                        {
+                            _combat.SetBossModAiEnabled(true);
+                        }
+
+                        _stats.AddLog(timedOut
+                            ? $"拉回宝箱超时 ({distToChest:F1}m)，恢复 BossMod AI 自动走位。"
+                            : $"已回到宝箱附近 ({distToChest:F1}m)，恢复 BossMod AI 自动走位。");
+                    }
+                    else if ((DateTime.UtcNow - _fieldLeashLastMoveUtc).TotalSeconds >= 0.8 &&
+                             !_nav.IsMovingOrPathfinding())
+                    {
+                        var floorAnchor = _nav.PointOnFloor(anchor, false, 4f) ?? anchor;
+                        if (leashElapsed >= 2.0 || !_nav.MoveTo(floorAnchor, fly: false, tolerance: 2.0f))
+                        {
+                            _nav.MoveDirect(floorAnchor, fly: false, tolerance: 2.0f);
+                        }
+
+                        _fieldLeashLastMoveUtc = DateTime.UtcNow;
+                    }
+                }
+                else if (distToChest > _config.FieldCombatMaxChestDistance &&
+                         DateTime.UtcNow >= _fieldLeashCooldownUntilUtc)
+                {
+                    _fieldLeashReturning = true;
+                    _fieldLeashStartedUtc = DateTime.UtcNow;
+                    _combat.SetBossModAiEnabled(false);
+                    var floorAnchor = _nav.PointOnFloor(anchor, false, 4f) ?? anchor;
+                    if (!_nav.MoveTo(floorAnchor, fly: false, tolerance: 2.0f))
+                    {
+                        _nav.MoveDirect(floorAnchor, fly: false, tolerance: 2.0f);
+                    }
+
+                    _fieldLeashLastMoveUtc = DateTime.UtcNow;
+                    _stats.AddLog(
+                        $"检测到野外战斗偏离宝箱过远 ({distToChest:F1}m > {_config.FieldCombatMaxChestDistance:F1}m)，暂时暂停 BossMod AI 并拉回宝箱附近防止怪物脱战无敌！");
+                }
+            }
+
             if (CanAttemptAction(3.0))
             {
-                _combat.EngageCombat(_config.EnableBossModAi);
+                _combat.EngageCombat(_config.EnableBossModAi && !_fieldLeashReturning);
             }
 
             return;
@@ -4170,6 +4264,11 @@ public sealed class HuntStateMachine : IDisposable
         // so rotation auto-targeters cannot lock onto distant passive overworld mobs before we loot.
         if (_combatClearSinceUtc == null)
         {
+            if (_fieldLeashReturning)
+            {
+                _nav.Stop();
+            }
+
             _combat.DisengageCombat();
             _interaction.ClearTarget();
             _combatClearSinceUtc = DateTime.UtcNow;
@@ -4181,6 +4280,12 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
+        if (_fieldLeashReturning)
+        {
+            _nav.Stop();
+        }
+
+        ResetFieldCombatLeash();
         _combatClearSinceUtc = null;
         _combat.DisengageCombat();
         _interaction.ClearTarget();
@@ -4194,6 +4299,13 @@ public sealed class HuntStateMachine : IDisposable
         if (_condition[ConditionFlag.InCombat])
         {
             _nav.Stop();
+            var combatChest = _interaction.FindFieldTreasureChest();
+            if (combatChest != null)
+            {
+                _fieldCombatAnchor = combatChest.Position;
+            }
+
+            _fieldCombatAnchor ??= _activeTarget?.WorldPosition ?? GetPlayerPosition();
             _combat.EngageCombat(_config.EnableBossModAi);
             TransitionTo(HuntState.FieldCombat, applyActionDelay: false);
             return;

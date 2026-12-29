@@ -515,6 +515,42 @@ public sealed class CombatOrchestrator : IDisposable
         return combatEnabled;
     }
 
+    public bool SetBossModAiEnabled(bool enabled)
+    {
+        try
+        {
+            if (!BossModAi.IsLoaded())
+            {
+                if (!enabled)
+                {
+                    _bossModEngaged = false;
+                }
+
+                return false;
+            }
+
+            if (enabled)
+            {
+                _bossModEngaged = BossModAi.EnableAi();
+                return _bossModEngaged;
+            }
+
+            var ok = BossModAi.DisableAi();
+            _bossModEngaged = false;
+            return ok;
+        }
+        catch (Exception ex)
+        {
+            _log.Warning(ex, $"Error while toggling BossMod AI ({enabled}).");
+            if (!enabled)
+            {
+                _bossModEngaged = false;
+            }
+
+            return false;
+        }
+    }
+
     public void DisengageCombat()
     {
         try

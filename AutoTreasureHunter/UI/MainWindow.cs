@@ -1264,7 +1264,7 @@ public sealed class MainWindow : Window
 
     private void DrawCombatCard()
     {
-        if (AthTheme.BeginAutoCard("##ATH_CfgCombat", initialHeight: 148f))
+        if (AthTheme.BeginAutoCard("##ATH_CfgCombat", initialHeight: 178f))
         {
             AthTheme.DrawCardTitle("4. 寻路导航与战斗设置");
 
@@ -1312,6 +1312,19 @@ public sealed class MainWindow : Window
                 _config.EnableBossModAi = enableBmAi;
                 SaveConfig();
                 _lastDependencyRefreshUtc = DateTime.MinValue;
+            }
+
+            var maxChestDist = _config.FieldCombatMaxChestDistance;
+            ImGui.SetNextItemWidth(220f);
+            if (ImGui.SliderFloat("野外战斗离箱拉回距离 (m，0=关闭)", ref maxChestDist, 0f, 25f, maxChestDist < 6f ? "关闭" : "%.0f m"))
+            {
+                _config.FieldCombatMaxChestDistance = maxChestDist < 6f ? 0f : Math.Clamp(MathF.Round(maxChestDist), 6f, 25f);
+                SaveConfig();
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("野外开箱战斗时若 AI 躲技能导致偏离宝箱超过此距离，会暂时关闭 BossMod AI 并自动跑回宝箱 5m 内（期间保持输出），防止宝箱怪被拉脱无敌。默认 12m。");
             }
         }
 
