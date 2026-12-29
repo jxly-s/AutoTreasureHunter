@@ -494,8 +494,23 @@ public sealed class MainWindow : Window
     {
         if (AthTheme.BeginCard("##ATH_CW_TabCard", height: ImGui.GetContentRegionAvail().Y))
         {
+            var boundTierInfo = TreasureMapData.GetInfo(_config.SelectedMapTier);
+            var querying = _crossWorldMarket.IsQueryInProgress;
+            var queryBtnLabel = querying ? "查价中..." : "立即查价";
+            var queryBtnW = ImGui.CalcTextSize(queryBtnLabel).X + 16f;
+            var clearBtnW = ImGui.CalcTextSize("清空比价记录").X + 16f;
+
             AthTheme.DrawCardTitle("跨服比价服务器账本", AthTheme.Gold);
-            ImGui.SameLine(MathF.Max(180f, ImGui.GetContentRegionMax().X - 108f));
+            ImGui.SameLine(MathF.Max(180f, ImGui.GetContentRegionMax().X - (queryBtnW + clearBtnW + 8f)));
+            ImGui.BeginDisabled(querying);
+            if (ImGui.SmallButton($"{queryBtnLabel}##ATH_CW_QueryNow"))
+            {
+                _crossWorldMarket.BeginUniversalisQuery(boundTierInfo.ItemId);
+            }
+
+            ImGui.EndDisabled();
+
+            ImGui.SameLine(0, 6f);
             if (ImGui.SmallButton("清空比价记录"))
             {
                 _crossWorldMarket.ClearLedger();
@@ -507,36 +522,46 @@ public sealed class MainWindow : Window
             }
 
             var (curId, _, homeId, homeName, dcName) = _crossWorldMarket.GetPlayerWorldInfo();
-            var boundTierInfo = TreasureMapData.GetInfo(_config.SelectedMapTier);
+            var ledger = _crossWorldMarket.GetLedgerSnapshot();
             var limitText = _config.MaxMarketUnitPrice > 0 ? $"{_config.MaxMarketUnitPrice:N0} 金币" : "不限";
             AthTheme.DrawColoredText(AthTheme.TextDim, $"当前宝图：{boundTierInfo.DisplayName}  ·  单张限价：{limitText}（不含税标价）");
             if (!string.IsNullOrEmpty(homeName))
             {
-                AthTheme.DrawColoredText(AthTheme.TextDim, $"当前大区：{dcName}  ·  本服：{homeName}");
+                AthTheme.DrawColoredText(AthTheme.TextDim, $"当前大区：{dcName}  ·  本服：{homeName}  ·  可跨服服务器：{ledger.Count} 个（支持跨大区）");
+            }
+            else
+            {
+                AthTheme.DrawColoredText(AthTheme.TextDim, $"可跨服服务器：{ledger.Count} 个（支持跨大区）");
             }
 
             ImGui.Spacing();
-            var ledger = _crossWorldMarket.GetLedgerSnapshot();
             if (ledger.Count == 0)
             {
-                AthTheme.DrawColoredText(AthTheme.TextDim, "暂未读取到同大区服务器列表（登录角色后自动加载）。");
+                AthTheme.DrawColoredText(AthTheme.TextDim, "暂未读取到全区跨服服务器列表（登录角色后自动加载）。");
             }
-            else if (ImGui.BeginTable("##ATH_CW_Ledger", 5, ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.ScrollY))
+            else if (ImGui.BeginTable("##ATH_CW_Ledger", 6, ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.ScrollY))
             {
-                ImGui.TableSetupColumn("服务器", ImGuiTableColumnFlags.WidthFixed, 130f);
-                ImGui.TableSetupColumn("查价参考", ImGuiTableColumnFlags.WidthFixed, 86f);
-                ImGui.TableSetupColumn("实测最低价", ImGuiTableColumnFlags.WidthFixed, 92f);
-                ImGui.TableSetupColumn("剩余低价数", ImGuiTableColumnFlags.WidthFixed, 82f);
+                ImGui.TableSetupColumn("大区", ImGuiTableColumnFlags.WidthFixed, 68f);
+                ImGui.TableSetupColumn("服务器", ImGuiTableColumnFlags.WidthFixed, 126f);
+                ImGui.TableSetupColumn("查价参考", ImGuiTableColumnFlags.WidthFixed, 84f);
+                ImGui.TableSetupColumn("实测最低价", ImGuiTableColumnFlags.WidthFixed, 90f);
+                ImGui.TableSetupColumn("剩余低价数", ImGuiTableColumnFlags.WidthFixed, 80f);
                 ImGui.TableSetupColumn("状态");
                 ImGui.TableHeadersRow();
 
                 foreach (var rec in ledger)
                 {
                     ImGui.TableNextRow();
-                    ImGui.TableNextColumn();
                     var excluded = _config.ExcludedCrossWorldIds.Contains(rec.WorldId);
-                    var isCurrent = rec.WorldId == curId;
-                    var isHome = rec.WorldId == homeId;
+                    var isCurrent = curId != 0 && rec.WorldId == curId;
+                    var isHome = homeId != 0 && rec.WorldId == homeId;
+                    var isSameDc = !string.IsNullOrEmpty(dcName) && string.Equals(rec.DataCenterName, dcName, StringComparison.Ordinal);
+
+                    ImGui.TableNextColumn();
+                    var dcCol = excluded ? AthTheme.TextDim : (isSameDc ? AthTheme.Gold : AthTheme.TextMuted);
+                    AthTheme.DrawColoredText(dcCol, string.IsNullOrWhiteSpace(rec.DataCenterName) ? "-" : rec.DataCenterName);
+
+                    ImGui.TableNextColumn();
                     var worldSuffix = isCurrent && isHome ? " (当前/本服)" : isCurrent ? " (当前)" : isHome ? " (本服)" : string.Empty;
                     var worldCol = excluded ? AthTheme.TextDim : (isCurrent ? AthTheme.GoldBright : AthTheme.TextPrimary);
                     AthTheme.DrawColoredText(worldCol, $"{rec.WorldName}{worldSuffix}");
@@ -545,7 +570,7 @@ public sealed class MainWindow : Window
                     AthTheme.DrawColoredText(AthTheme.TextMuted, rec.UniversalisMinPrice.HasValue ? $"{rec.UniversalisMinPrice.Value:N0}" : "-");
                     if (ImGui.IsItemHovered())
                     {
-                        ImGui.SetTooltip("Universalis 大区参考最低价（不含税标价）");
+                        ImGui.SetTooltip("Universalis 全区参考最低价（不含税标价）");
                     }
 
                     ImGui.TableNextColumn();
@@ -856,24 +881,109 @@ public sealed class MainWindow : Window
                         ImGui.EndCombo();
                     }
 
-                    if (ImGui.TreeNode("选择参与跨服的大区服务器（取消勾选则跳过）"))
+                    if (ImGui.TreeNode("选择参与跨服的全区服务器（取消勾选则跳过，支持跨大区）"))
                     {
-                        var dcWorlds = _crossWorldMarket.GetSameDataCenterWorlds();
-                        foreach (var w in dcWorlds)
+                        var allWorlds = _crossWorldMarket.GetAllCrossWorlds();
+                        if (allWorlds.Count == 0)
                         {
-                            var included = !_config.ExcludedCrossWorldIds.Contains(w.WorldId);
-                            if (ImGui.Checkbox($"{w.WorldName}##cw_inc_{w.WorldId}", ref included))
+                            AthTheme.DrawColoredText(AthTheme.TextDim, "暂未读取到服务器列表（登录角色后自动加载）。");
+                        }
+                        else
+                        {
+                            var dcGroups = new List<(string DcName, List<WorldInfoEntry> Worlds)>();
+                            foreach (var w in allWorlds)
                             {
-                                if (included)
+                                var groupName = string.IsNullOrWhiteSpace(w.DataCenterName) ? "未知大区" : w.DataCenterName;
+                                var existingIdx = dcGroups.FindIndex(g => string.Equals(g.DcName, groupName, StringComparison.Ordinal));
+                                if (existingIdx < 0)
                                 {
-                                    _config.ExcludedCrossWorldIds.Remove(w.WorldId);
+                                    dcGroups.Add((groupName, [w]));
                                 }
-                                else if (!_config.ExcludedCrossWorldIds.Contains(w.WorldId))
+                                else
                                 {
-                                    _config.ExcludedCrossWorldIds.Add(w.WorldId);
+                                    dcGroups[existingIdx].Worlds.Add(w);
+                                }
+                            }
+
+                            for (var gi = 0; gi < dcGroups.Count; gi++)
+                            {
+                                var (grpDcName, grpWorlds) = dcGroups[gi];
+                                if (gi > 0)
+                                {
+                                    ImGui.Spacing();
                                 }
 
-                                SaveConfig();
+                                ImGui.PushID($"cw_dc_{gi}_{grpDcName}");
+                                var selectedInDc = grpWorlds.Count(w => !_config.ExcludedCrossWorldIds.Contains(w.WorldId));
+                                AthTheme.DrawColoredText(AthTheme.Gold, $"{grpDcName} ({selectedInDc}/{grpWorlds.Count})");
+                                ImGui.SameLine(0, 10f);
+                                if (ImGui.SmallButton("全选"))
+                                {
+                                    var changed = false;
+                                    foreach (var w in grpWorlds)
+                                    {
+                                        if (_config.ExcludedCrossWorldIds.Remove(w.WorldId))
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+
+                                    if (changed)
+                                    {
+                                        SaveConfig();
+                                    }
+                                }
+
+                                ImGui.SameLine(0, 6f);
+                                if (ImGui.SmallButton("全不选"))
+                                {
+                                    var changed = false;
+                                    foreach (var w in grpWorlds)
+                                    {
+                                        if (!_config.ExcludedCrossWorldIds.Contains(w.WorldId))
+                                        {
+                                            _config.ExcludedCrossWorldIds.Add(w.WorldId);
+                                            changed = true;
+                                        }
+                                    }
+
+                                    if (changed)
+                                    {
+                                        SaveConfig();
+                                    }
+                                }
+
+                                if (ImGui.BeginTable($"##cw_grid_{gi}", 4, ImGuiTableFlags.SizingStretchSame))
+                                {
+                                    for (var wi = 0; wi < grpWorlds.Count; wi++)
+                                    {
+                                        if (wi % 4 == 0)
+                                        {
+                                            ImGui.TableNextRow();
+                                        }
+
+                                        ImGui.TableNextColumn();
+                                        var w = grpWorlds[wi];
+                                        var included = !_config.ExcludedCrossWorldIds.Contains(w.WorldId);
+                                        if (ImGui.Checkbox($"{w.WorldName}##cw_inc_{w.WorldId}", ref included))
+                                        {
+                                            if (included)
+                                            {
+                                                _config.ExcludedCrossWorldIds.Remove(w.WorldId);
+                                            }
+                                            else if (!_config.ExcludedCrossWorldIds.Contains(w.WorldId))
+                                            {
+                                                _config.ExcludedCrossWorldIds.Add(w.WorldId);
+                                            }
+
+                                            SaveConfig();
+                                        }
+                                    }
+
+                                    ImGui.EndTable();
+                                }
+
+                                ImGui.PopID();
                             }
                         }
 

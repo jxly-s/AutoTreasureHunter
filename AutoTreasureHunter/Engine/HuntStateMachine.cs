@@ -1055,7 +1055,7 @@ public sealed class HuntStateMachine : IDisposable
         HuntState.DungeonSelectDoor => WatchdogService.InteractionTimeoutSeconds,
 
         HuntState.RestockMarketCrossWorldTravel or
-        HuntState.CrossWorldReturnHome => 180.0,
+        HuntState.CrossWorldReturnHome => 210.0,
 
         HuntState.RestockMarketUniversalisQuery => 25.0,
 
@@ -1368,7 +1368,7 @@ public sealed class HuntStateMachine : IDisposable
             var (curWorldId, curWorldName, _, _, _) = _crossWorldMarket.GetPlayerWorldInfo();
             if (_crossWorldMarket.ShouldRefreshUniversalis(tierInfo.ItemId))
             {
-                _stats.AddLog($"正在通过 Universalis 查询大区 [{tierInfo.DisplayName}] 实时挂单价格...");
+                _stats.AddLog($"正在通过 Universalis 查询全区 [{tierInfo.DisplayName}] 实时挂单价格...");
                 _cwUniversalisStartedUtc = DateTime.UtcNow;
                 _crossWorldMarket.BeginUniversalisQuery(tierInfo.ItemId);
                 TransitionTo(HuntState.RestockMarketUniversalisQuery);
@@ -1497,7 +1497,7 @@ public sealed class HuntStateMachine : IDisposable
         }
 
         _stats.AddLog(string.IsNullOrWhiteSpace(summary)
-            ? (timedOut ? "Universalis 查价超时，降级为按大区顺序检查。" : "Universalis 查价完成。")
+            ? (timedOut ? "Universalis 查价超时，降级为按全区顺序检查。" : "Universalis 查价完成。")
             : summary);
 
         var (curWorldId, curWorldName, _, _, _) = _crossWorldMarket.GetPlayerWorldInfo();
@@ -1560,12 +1560,21 @@ public sealed class HuntStateMachine : IDisposable
         var (curWorldId, _, _, _, _) = _crossWorldMarket.GetPlayerWorldInfo();
         if (curWorldId != 0 && curWorldId == _cwTargetWorldId && !_lifestream.IsBusy())
         {
-            _stats.AddLog($"已成功跨服到达 [{_cwTargetWorldName}]，前往海都市场布告板继续买图！");
             _cwTravelIssued = false;
             _cwLimsaTeleportIssued = false;
             _marketTeleportIssued = false;
             _marketPackStage = DetermineNextMarketPackStage(TreasureMapData.GetInfo(_config.SelectedMapTier).ItemId);
-            TransitionTo(HuntState.RestockMarketNavToBoard);
+            if (_clientState.TerritoryType == 129)
+            {
+                _stats.AddLog($"已成功跨服到达 [{_cwTargetWorldName}]，前往海都市场布告板继续买图！");
+                TransitionTo(HuntState.RestockMarketNavToBoard);
+            }
+            else
+            {
+                _stats.AddLog($"已成功跨服到达 [{_cwTargetWorldName}]，传送前往市场布告板目的地继续买图！");
+                TransitionTo(HuntState.RestockMarketTeleport);
+            }
+
             return;
         }
 
@@ -1592,7 +1601,7 @@ public sealed class HuntStateMachine : IDisposable
         if (_cwTravelIssued)
         {
             var elapsed = (DateTime.UtcNow - _cwTravelIssuedUtc).TotalSeconds;
-            if (_lifestream.IsBusy() && elapsed < 150.0)
+            if (_lifestream.IsBusy() && elapsed < 180.0)
             {
                 return;
             }
@@ -1717,7 +1726,7 @@ public sealed class HuntStateMachine : IDisposable
         if (_cwTravelIssued)
         {
             var elapsed = (DateTime.UtcNow - _cwTravelIssuedUtc).TotalSeconds;
-            if (_lifestream.IsBusy() && elapsed < 150.0)
+            if (_lifestream.IsBusy() && elapsed < 180.0)
             {
                 return;
             }
@@ -1781,7 +1790,7 @@ public sealed class HuntStateMachine : IDisposable
     {
         if (_mapResolver.HasActiveDecipheredMap())
         {
-            _stats.AddLog($"全大区市场均无低于限价的 [{tierInfo.DisplayName}]，但身上已持有已解读宝图，先出发挖掘现有宝图！");
+            _stats.AddLog($"全区市场均无低于限价的 [{tierInfo.DisplayName}]，但身上已持有已解读宝图，先出发挖掘现有宝图！");
             if (_config.CrossWorldPostBuyBehavior == CrossWorldPostBuyBehavior.ReturnHomeImmediately &&
                 !_crossWorldMarket.IsOnHomeWorld())
             {
@@ -1798,8 +1807,8 @@ public sealed class HuntStateMachine : IDisposable
             return;
         }
 
-        var title = "全大区市场宝图超限价";
-        var reason = $"同大区全部可用服务器的 [{tierInfo.DisplayName}] 最低价均高于设定上限 {_config.MaxMarketUnitPrice:N0} 金币（或断货/跨服失败），已返回本服并暂停。";
+        var title = "全区市场宝图超限价";
+        var reason = $"全区全部可用服务器的 [{tierInfo.DisplayName}] 最低价均高于设定上限 {_config.MaxMarketUnitPrice:N0} 金币（或断货/跨服失败），已返回本服并暂停。";
         if (!_crossWorldMarket.IsOnHomeWorld())
         {
             BeginCrossWorldReturnHome(
@@ -1807,7 +1816,7 @@ public sealed class HuntStateMachine : IDisposable
                 pauseOnArrival: true,
                 alertTitle: title,
                 alertReason: reason,
-                logReason: "全大区均无低于限价的宝图，正在返回本服后暂停告警...");
+                logReason: "全区均无低于限价的宝图，正在返回本服后暂停告警...");
             return;
         }
 

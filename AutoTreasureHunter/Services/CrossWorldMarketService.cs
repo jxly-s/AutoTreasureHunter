@@ -24,6 +24,8 @@ public sealed class WorldPriceRecord
 
     public string WorldName { get; set; } = string.Empty;
 
+    public string DataCenterName { get; set; } = string.Empty;
+
     public int? UniversalisMinPrice { get; set; }
 
     public int? ObservedLowestPrice { get; set; }
@@ -38,6 +40,7 @@ public sealed class WorldPriceRecord
     {
         WorldId = WorldId,
         WorldName = WorldName,
+        DataCenterName = DataCenterName,
         UniversalisMinPrice = UniversalisMinPrice,
         ObservedLowestPrice = ObservedLowestPrice,
         ObservedAffordableCount = ObservedAffordableCount,
@@ -53,6 +56,48 @@ public sealed class CrossWorldMarketService : IDisposable
         Timeout = TimeSpan.FromSeconds(7),
     };
 
+    private static readonly WorldInfoEntry[] KnownCnWorlds =
+    [
+        // 陆行鸟 (8)
+        new(1042, "拉诺西亚", 1, "陆行鸟"),
+        new(1044, "幻影群岛", 1, "陆行鸟"),
+        new(1060, "萌芽池", 1, "陆行鸟"),
+        new(1081, "神意之地", 1, "陆行鸟"),
+        new(1167, "红玉海", 1, "陆行鸟"),
+        new(1173, "宇宙和音", 1, "陆行鸟"),
+        new(1174, "沃仙曦染", 1, "陆行鸟"),
+        new(1175, "晨曦王座", 1, "陆行鸟"),
+
+        // 莫古力 (8)
+        new(1076, "白金幻象", 2, "莫古力"),
+        new(1113, "旅人栈桥", 2, "莫古力"),
+        new(1121, "拂晓之间", 2, "莫古力"),
+        new(1166, "龙巢神殿", 2, "莫古力"),
+        new(1170, "潮风亭", 2, "莫古力"),
+        new(1171, "神拳痕", 2, "莫古力"),
+        new(1172, "白银乡", 2, "莫古力"),
+        new(1176, "梦羽宝境", 2, "莫古力"),
+
+        // 猫小胖 (7)
+        new(1043, "紫水栈桥", 3, "猫小胖"),
+        new(1045, "摩杜纳", 3, "猫小胖"),
+        new(1106, "静语庄园", 3, "猫小胖"),
+        new(1169, "延夏", 3, "猫小胖"),
+        new(1177, "海猫茶屋", 3, "猫小胖"),
+        new(1178, "柔风海湾", 3, "猫小胖"),
+        new(1179, "琥珀原", 3, "猫小胖"),
+
+        // 豆豆柴 (5)
+        new(1180, "太阳海岸", 4, "豆豆柴"),
+        new(1183, "银泪湖", 4, "豆豆柴"),
+        new(1186, "伊修加德", 4, "豆豆柴"),
+        new(1192, "水晶塔", 4, "豆豆柴"),
+        new(1201, "红茶川", 4, "豆豆柴"),
+    ];
+
+    private static readonly Dictionary<uint, WorldInfoEntry> KnownCnWorldsById =
+        KnownCnWorlds.ToDictionary(static w => w.WorldId);
+
     private readonly Configuration _config;
     private readonly IObjectTable _objectTable;
     private readonly IDataManager _dataManager;
@@ -60,8 +105,10 @@ public sealed class CrossWorldMarketService : IDisposable
 
     private readonly Lock _ledgerLock = new();
     private readonly Dictionary<uint, WorldPriceRecord> _ledger = [];
-    private List<WorldInfoEntry>? _cachedDcWorlds;
-    private uint _cachedDcId;
+    private List<WorldInfoEntry>? _cachedCrossWorlds;
+    private uint _cachedHomeWorldId;
+    private bool _cachedIsCnRegion;
+    private uint _cachedHomeRegion;
     private string _cachedDcName = string.Empty;
     private uint _lastUniversalisItemId;
     private uint _ledgerItemId;
@@ -180,6 +227,28 @@ public sealed class CrossWorldMarketService : IDisposable
                 }
             }
 
+            if (KnownCnWorldsById.TryGetValue(currentWorldId, out var knownCur))
+            {
+                if (string.IsNullOrWhiteSpace(currentName))
+                {
+                    currentName = knownCur.WorldName;
+                }
+
+                dcName = knownCur.DataCenterName;
+            }
+            else if (KnownCnWorldsById.TryGetValue(homeWorldId, out var knownHome))
+            {
+                if (string.IsNullOrWhiteSpace(dcName) || !IsKnownCnDcName(dcName))
+                {
+                    dcName = knownHome.DataCenterName;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(homeName) && KnownCnWorldsById.TryGetValue(homeWorldId, out var khFallback))
+            {
+                homeName = khFallback.WorldName;
+            }
+
             return (currentWorldId, currentName, homeWorldId, homeName, dcName);
         }
         catch (Exception ex)
@@ -195,57 +264,178 @@ public sealed class CrossWorldMarketService : IDisposable
         return homeId == 0 || currentId == 0 || currentId == homeId;
     }
 
+    public IReadOnlyList<WorldInfoEntry> GetAllCrossWorlds() => GetSameDataCenterWorlds();
+
     public IReadOnlyList<WorldInfoEntry> GetSameDataCenterWorlds()
     {
         try
         {
-            var player = _objectTable.LocalPlayer;
-            if (player == null || !player.IsValid())
-            {
-                return _cachedDcWorlds ?? [];
-            }
-
-            var homeWorldId = player.HomeWorld.RowId;
             var worldSheet = _dataManager.GetExcelSheet<World>();
-            if (worldSheet == null || !worldSheet.TryGetRow(homeWorldId, out var homeWorld))
+            var player = _objectTable.LocalPlayer;
+            var homeWorldId = player != null && player.IsValid() ? player.HomeWorld.RowId : 0u;
+
+            uint homeDcId = 0;
+            uint homeRegion = 0;
+            var homeDcName = string.Empty;
+
+            if (homeWorldId != 0 && worldSheet != null && worldSheet.TryGetRow(homeWorldId, out var homeWorld))
             {
-                return _cachedDcWorlds ?? [];
+                homeDcId = homeWorld.DataCenter.RowId;
+                if (homeDcId != 0 && homeWorld.DataCenter.IsValid)
+                {
+                    homeRegion = homeWorld.DataCenter.Value.Region.RowId;
+                    homeDcName = homeWorld.DataCenter.Value.Name.ToString();
+                }
             }
 
-            var dcId = homeWorld.DataCenter.RowId;
-            if (dcId == 0)
+            if (KnownCnWorldsById.TryGetValue(homeWorldId, out var knownHome))
+            {
+                homeDcName = knownHome.DataCenterName;
+            }
+
+            var isCnBySheet = worldSheet != null &&
+                              worldSheet.TryGetRow(1060, out var probeRow) &&
+                              string.Equals(probeRow.Name.ToString(), "萌芽池", StringComparison.Ordinal);
+
+            var isCnRegion = homeRegion == 5 ||
+                             KnownCnWorldsById.ContainsKey(homeWorldId) ||
+                             IsKnownCnDcName(homeDcName) ||
+                             (homeWorldId == 0 && isCnBySheet);
+
+            if (!isCnRegion && homeWorldId == 0)
+            {
+                return _cachedCrossWorlds ?? [];
+            }
+
+            if (_cachedCrossWorlds is { Count: > 0 } &&
+                _cachedHomeWorldId == homeWorldId &&
+                _cachedIsCnRegion == isCnRegion)
+            {
+                return _cachedCrossWorlds;
+            }
+
+            var list = new List<WorldInfoEntry>();
+            if (isCnRegion)
+            {
+                var byId = new Dictionary<uint, WorldInfoEntry>(KnownCnWorlds.Length + 8);
+                foreach (var known in KnownCnWorlds)
+                {
+                    var resolvedName = known.WorldName;
+                    var resolvedDcId = known.DataCenterId;
+                    if (worldSheet != null && worldSheet.TryGetRow(known.WorldId, out var sheetRow))
+                    {
+                        var sheetName = sheetRow.Name.ToString();
+                        if (!string.IsNullOrWhiteSpace(sheetName))
+                        {
+                            resolvedName = sheetName;
+                        }
+
+                        if (sheetRow.DataCenter.RowId != 0)
+                        {
+                            resolvedDcId = sheetRow.DataCenter.RowId;
+                        }
+                    }
+
+                    byId[known.WorldId] = new WorldInfoEntry(known.WorldId, resolvedName, resolvedDcId, known.DataCenterName);
+                }
+
+                if (homeWorldId != 0 && worldSheet != null)
+                {
+                    foreach (var row in worldSheet)
+                    {
+                        if (row.RowId == 0 || byId.ContainsKey(row.RowId) || row.DataCenter.RowId == 0 || !row.DataCenter.IsValid)
+                        {
+                            continue;
+                        }
+
+                        var sameCnScope = homeRegion != 0
+                            ? row.DataCenter.Value.Region.RowId == homeRegion
+                            : (homeDcId != 0 && row.DataCenter.RowId == homeDcId);
+                        if (!sameCnScope)
+                        {
+                            continue;
+                        }
+
+                        var name = row.Name.ToString();
+                        var rowDcName = row.DataCenter.Value.Name.ToString();
+                        if (!IsLikelyPlayableCnWorldRow(in row, name, rowDcName))
+                        {
+                            continue;
+                        }
+
+                        byId[row.RowId] = new WorldInfoEntry(row.RowId, name, row.DataCenter.RowId, rowDcName);
+                    }
+                }
+
+                list.AddRange(byId.Values);
+            }
+            else if (worldSheet != null && (homeRegion != 0 || homeDcId != 0))
+            {
+                foreach (var row in worldSheet)
+                {
+                    if (row.RowId == 0 || !row.IsPublic || row.DataCenter.RowId == 0 || !row.DataCenter.IsValid)
+                    {
+                        continue;
+                    }
+
+                    var sameRegion = homeRegion != 0
+                        ? row.DataCenter.Value.Region.RowId == homeRegion
+                        : row.DataCenter.RowId == homeDcId;
+                    if (!sameRegion)
+                    {
+                        continue;
+                    }
+
+                    var name = row.Name.ToString();
+                    if (string.IsNullOrWhiteSpace(name))
+                    {
+                        continue;
+                    }
+
+                    var rowDcName = row.DataCenter.Value.Name.ToString();
+                    list.Add(new WorldInfoEntry(row.RowId, name, row.DataCenter.RowId, rowDcName));
+                }
+            }
+
+            if (list.Count == 0)
             {
                 return [];
             }
 
-            if (_cachedDcWorlds != null && _cachedDcId == dcId && _cachedDcWorlds.Count > 0)
+            list.Sort((a, b) =>
             {
-                return _cachedDcWorlds;
-            }
-
-            var dcName = homeWorld.DataCenter.IsValid ? homeWorld.DataCenter.Value.Name.ToString() : string.Empty;
-            var list = new List<WorldInfoEntry>();
-
-            foreach (var row in worldSheet)
-            {
-                if (row.RowId == 0 || !row.IsPublic || row.DataCenter.RowId != dcId)
+                var aIsHomeDc = !string.IsNullOrEmpty(homeDcName) &&
+                                string.Equals(a.DataCenterName, homeDcName, StringComparison.Ordinal);
+                var bIsHomeDc = !string.IsNullOrEmpty(homeDcName) &&
+                                string.Equals(b.DataCenterName, homeDcName, StringComparison.Ordinal);
+                if (aIsHomeDc != bIsHomeDc)
                 {
-                    continue;
+                    return aIsHomeDc ? -1 : 1;
                 }
 
-                var name = row.Name.ToString();
-                if (string.IsNullOrWhiteSpace(name))
+                if (isCnRegion)
                 {
-                    continue;
+                    var orderCmp = GetCnDcOrder(a.DataCenterName).CompareTo(GetCnDcOrder(b.DataCenterName));
+                    if (orderCmp != 0)
+                    {
+                        return orderCmp;
+                    }
                 }
 
-                list.Add(new WorldInfoEntry(row.RowId, name, dcId, dcName));
-            }
+                var dcCmp = string.Compare(a.DataCenterName, b.DataCenterName, StringComparison.Ordinal);
+                if (dcCmp != 0)
+                {
+                    return dcCmp;
+                }
 
-            list.Sort((a, b) => a.WorldId.CompareTo(b.WorldId));
-            _cachedDcWorlds = list;
-            _cachedDcId = dcId;
-            _cachedDcName = dcName;
+                return a.WorldId.CompareTo(b.WorldId);
+            });
+
+            _cachedCrossWorlds = list;
+            _cachedHomeWorldId = homeWorldId;
+            _cachedIsCnRegion = isCnRegion;
+            _cachedHomeRegion = isCnRegion ? 5u : homeRegion;
+            _cachedDcName = homeDcName;
             return list;
         }
         catch (Exception ex)
@@ -253,6 +443,42 @@ public sealed class CrossWorldMarketService : IDisposable
             _log.Error(ex, "GetSameDataCenterWorlds failed.");
             return [];
         }
+    }
+
+    private static bool IsKnownCnDcName(string dcName) =>
+        dcName is "陆行鸟" or "莫古力" or "猫小胖" or "豆豆柴";
+
+    private static int GetCnDcOrder(string dcName) => dcName switch
+    {
+        "陆行鸟" => 1,
+        "莫古力" => 2,
+        "猫小胖" => 3,
+        "豆豆柴" => 4,
+        _ => 99,
+    };
+
+    private static bool IsLikelyPlayableCnWorldRow(in World row, string worldName, string dcName)
+    {
+        if (row.RowId is < 1000 or >= 2500 || string.IsNullOrWhiteSpace(worldName))
+        {
+            return false;
+        }
+
+        if (IsKnownCnDcName(dcName))
+        {
+            return true;
+        }
+
+        foreach (var ch in worldName)
+        {
+            if (ch is >= '\u4E00' and <= '\u9FFF')
+            {
+                return !worldName.Contains("测试", StringComparison.Ordinal) &&
+                       !worldName.Contains("开发", StringComparison.Ordinal);
+            }
+        }
+
+        return false;
     }
 
     public bool ShouldRefreshUniversalis(uint itemId)
@@ -282,14 +508,32 @@ public sealed class CrossWorldMarketService : IDisposable
 
         EnsureItemScope(itemId);
 
-        var dcWorlds = GetSameDataCenterWorlds();
+        var allWorlds = GetAllCrossWorlds();
         var dcName = !string.IsNullOrWhiteSpace(_cachedDcName)
             ? _cachedDcName
             : GetPlayerWorldInfo().DataCenterName;
 
-        if (string.IsNullOrWhiteSpace(dcName) || dcWorlds.Count == 0)
+        string queryScope;
+        if (_cachedIsCnRegion || allWorlds.Any(static w => KnownCnWorldsById.ContainsKey(w.WorldId)))
         {
-            _lastQuerySummary = "未获取到当前大区名称，降级为本大区顺序轮询。";
+            queryScope = "China";
+        }
+        else
+        {
+            queryScope = _cachedHomeRegion switch
+            {
+                1 => "Japan",
+                2 => "North-America",
+                3 => "Europe",
+                4 => "Oceania",
+                5 => "China",
+                _ => dcName,
+            };
+        }
+
+        if (string.IsNullOrWhiteSpace(queryScope) || allWorlds.Count == 0)
+        {
+            _lastQuerySummary = "未获取到跨服区域信息，降级为全区顺序轮询。";
             _activeQueryTask = Task.FromResult(false);
             return;
         }
@@ -306,8 +550,8 @@ public sealed class CrossWorldMarketService : IDisposable
 
         _queryCts = new CancellationTokenSource();
         var token = _queryCts.Token;
-        var worldLookup = dcWorlds.ToDictionary(w => w.WorldId, w => w.WorldName);
-        var url = $"https://universalis.app/api/v2/{Uri.EscapeDataString(dcName)}/{itemId}?listings=150&hq=false";
+        var worldLookup = allWorlds.ToDictionary(static w => w.WorldId);
+        var url = $"https://universalis.app/api/v2/{Uri.EscapeDataString(queryScope)}/{itemId}?listings=500&hq=false";
 
         _activeQueryTask = Task.Run(async () =>
         {
@@ -362,15 +606,21 @@ public sealed class CrossWorldMarketService : IDisposable
                         rec.UniversalisMinPrice = null;
                     }
 
-                    foreach (var (worldId, worldName) in worldLookup)
+                    foreach (var (worldId, worldInfo) in worldLookup)
                     {
                         if (!_ledger.TryGetValue(worldId, out var rec))
                         {
-                            rec = new WorldPriceRecord { WorldId = worldId, WorldName = worldName };
+                            rec = new WorldPriceRecord
+                            {
+                                WorldId = worldId,
+                                WorldName = worldInfo.WorldName,
+                                DataCenterName = worldInfo.DataCenterName,
+                            };
                             _ledger[worldId] = rec;
                         }
 
-                        rec.WorldName = worldName;
+                        rec.WorldName = worldInfo.WorldName;
+                        rec.DataCenterName = worldInfo.DataCenterName;
                         if (minByWorld.TryGetValue(worldId, out var minPrice))
                         {
                             rec.UniversalisMinPrice = minPrice;
@@ -381,7 +631,7 @@ public sealed class CrossWorldMarketService : IDisposable
                 _lastUniversalisItemId = itemId;
                 _lastUniversalisSuccessUtc = DateTime.UtcNow;
                 _lastQuerySummary = minByWorld.Count > 0
-                    ? $"Universalis 已获取 {minByWorld.Count} 个服实时参考价。"
+                    ? $"Universalis 全区查价：已获取 {minByWorld.Count}/{worldLookup.Count} 个服实时参考价。"
                     : "Universalis 当前无挂单数据，降级为顺序轮询。";
                 return minByWorld.Count > 0;
             }
@@ -562,13 +812,14 @@ public sealed class CrossWorldMarketService : IDisposable
         }
 
         // Otherwise compare Universalis estimate: if another unskipped world is strictly cheaper and affordable, go there.
+        var allWorlds = GetAllCrossWorlds();
         lock (_ledgerLock)
         {
             PruneExpiredUnlocked();
             if (currentRec?.UniversalisMinPrice is int curUni && curUni <= maxUnitPrice)
             {
                 var hasCheaper = false;
-                foreach (var w in GetSameDataCenterWorlds())
+                foreach (var w in allWorlds)
                 {
                     if (w.WorldId == currentWorldId || _config.ExcludedCrossWorldIds.Contains(w.WorldId))
                     {
@@ -603,12 +854,15 @@ public sealed class CrossWorldMarketService : IDisposable
         nextWorldName = string.Empty;
         reason = string.Empty;
 
-        var dcWorlds = GetSameDataCenterWorlds();
-        if (dcWorlds.Count == 0)
+        var allWorlds = GetAllCrossWorlds();
+        if (allWorlds.Count == 0)
         {
-            reason = "未读取到同大区服务器列表。";
+            reason = "未读取到全区跨服服务器列表。";
             return false;
         }
+
+        var currentDcName = allWorlds.FirstOrDefault(w => w.WorldId == currentWorldId)?.DataCenterName
+                            ?? GetPlayerWorldInfo().DataCenterName;
 
         lock (_ledgerLock)
         {
@@ -617,7 +871,7 @@ public sealed class CrossWorldMarketService : IDisposable
             var affordableByUni = new List<(WorldInfoEntry World, int Price)>();
             var unknownWorlds = new List<WorldInfoEntry>();
 
-            foreach (var w in dcWorlds)
+            foreach (var w in allWorlds)
             {
                 if (w.WorldId == currentWorldId || _config.ExcludedCrossWorldIds.Contains(w.WorldId))
                 {
@@ -660,24 +914,74 @@ public sealed class CrossWorldMarketService : IDisposable
 
             if (affordableByUni.Count > 0)
             {
-                affordableByUni.Sort((a, b) => a.Price.CompareTo(b.Price));
+                affordableByUni.Sort((a, b) =>
+                {
+                    var priceCmp = a.Price.CompareTo(b.Price);
+                    if (priceCmp != 0)
+                    {
+                        return priceCmp;
+                    }
+
+                    var aSameDc = !string.IsNullOrEmpty(currentDcName) &&
+                                  string.Equals(a.World.DataCenterName, currentDcName, StringComparison.Ordinal);
+                    var bSameDc = !string.IsNullOrEmpty(currentDcName) &&
+                                  string.Equals(b.World.DataCenterName, currentDcName, StringComparison.Ordinal);
+                    if (aSameDc != bSameDc)
+                    {
+                        return aSameDc ? -1 : 1;
+                    }
+
+                    return a.World.WorldId.CompareTo(b.World.WorldId);
+                });
                 var best = affordableByUni[0];
                 nextWorldId = best.World.WorldId;
                 nextWorldName = best.World.WorldName;
-                reason = $"参考最低价 {best.Price:N0} 金币";
+                reason = string.IsNullOrWhiteSpace(best.World.DataCenterName)
+                    ? $"参考最低价 {best.Price:N0} 金币"
+                    : $"{best.World.DataCenterName} · 参考最低价 {best.Price:N0} 金币";
                 return true;
             }
 
             if (unknownWorlds.Count > 0)
             {
+                unknownWorlds.Sort((a, b) =>
+                {
+                    var aSameDc = !string.IsNullOrEmpty(currentDcName) &&
+                                  string.Equals(a.DataCenterName, currentDcName, StringComparison.Ordinal);
+                    var bSameDc = !string.IsNullOrEmpty(currentDcName) &&
+                                  string.Equals(b.DataCenterName, currentDcName, StringComparison.Ordinal);
+                    if (aSameDc != bSameDc)
+                    {
+                        return aSameDc ? -1 : 1;
+                    }
+
+                    if (_cachedIsCnRegion)
+                    {
+                        var orderCmp = GetCnDcOrder(a.DataCenterName).CompareTo(GetCnDcOrder(b.DataCenterName));
+                        if (orderCmp != 0)
+                        {
+                            return orderCmp;
+                        }
+                    }
+
+                    var dcCmp = string.Compare(a.DataCenterName, b.DataCenterName, StringComparison.Ordinal);
+                    if (dcCmp != 0)
+                    {
+                        return dcCmp;
+                    }
+
+                    return a.WorldId.CompareTo(b.WorldId);
+                });
                 var next = unknownWorlds[0];
                 nextWorldId = next.WorldId;
                 nextWorldName = next.WorldName;
-                reason = "顺序轮询未查价服务器";
+                reason = string.IsNullOrWhiteSpace(next.DataCenterName)
+                    ? "顺序轮询未查价服务器"
+                    : $"{next.DataCenterName} · 顺序轮询未查价服务器";
                 return true;
             }
 
-            reason = "同大区全部可用服务器均已超上限或跳过。";
+            reason = "全区全部可用服务器均已超上限或跳过。";
             return false;
         }
     }
@@ -696,16 +1000,27 @@ public sealed class CrossWorldMarketService : IDisposable
 
     public IReadOnlyList<WorldPriceRecord> GetLedgerSnapshot()
     {
-        var dcWorlds = GetSameDataCenterWorlds();
+        var allWorlds = GetAllCrossWorlds();
         lock (_ledgerLock)
         {
             PruneExpiredUnlocked();
-            var result = new List<WorldPriceRecord>(dcWorlds.Count);
-            foreach (var w in dcWorlds)
+            var result = new List<WorldPriceRecord>(allWorlds.Count);
+            foreach (var w in allWorlds)
             {
                 if (_ledger.TryGetValue(w.WorldId, out var rec))
                 {
-                    result.Add(rec.Clone());
+                    var copy = rec.Clone();
+                    if (string.IsNullOrWhiteSpace(copy.WorldName))
+                    {
+                        copy.WorldName = w.WorldName;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(copy.DataCenterName))
+                    {
+                        copy.DataCenterName = w.DataCenterName;
+                    }
+
+                    result.Add(copy);
                 }
                 else
                 {
@@ -713,6 +1028,7 @@ public sealed class CrossWorldMarketService : IDisposable
                     {
                         WorldId = w.WorldId,
                         WorldName = w.WorldName,
+                        DataCenterName = w.DataCenterName,
                         Status = WorldPriceStatus.Unknown,
                     });
                 }
@@ -724,14 +1040,31 @@ public sealed class CrossWorldMarketService : IDisposable
 
     private WorldPriceRecord GetOrCreateUnlocked(uint worldId, string worldName)
     {
+        var dcName = KnownCnWorldsById.TryGetValue(worldId, out var known)
+            ? known.DataCenterName
+            : (_cachedCrossWorlds?.FirstOrDefault(w => w.WorldId == worldId)?.DataCenterName ?? string.Empty);
+
         if (!_ledger.TryGetValue(worldId, out var rec))
         {
-            rec = new WorldPriceRecord { WorldId = worldId, WorldName = worldName };
+            rec = new WorldPriceRecord
+            {
+                WorldId = worldId,
+                WorldName = worldName,
+                DataCenterName = dcName,
+            };
             _ledger[worldId] = rec;
         }
-        else if (!string.IsNullOrWhiteSpace(worldName))
+        else
         {
-            rec.WorldName = worldName;
+            if (!string.IsNullOrWhiteSpace(worldName))
+            {
+                rec.WorldName = worldName;
+            }
+
+            if (string.IsNullOrWhiteSpace(rec.DataCenterName) && !string.IsNullOrWhiteSpace(dcName))
+            {
+                rec.DataCenterName = dcName;
+            }
         }
 
         return rec;
