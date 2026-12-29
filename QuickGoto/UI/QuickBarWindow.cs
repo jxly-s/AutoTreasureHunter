@@ -259,13 +259,6 @@ public sealed class QuickBarWindow : Window
             ImGui.SetTooltip("收藏大地图插旗点");
         }
 
-        if (!string.IsNullOrEmpty(_feedbackMessage) && DateTime.UtcNow < _feedbackUntilUtc)
-        {
-            ImGui.PushStyleColor(ImGuiCol.Text, _feedbackColor);
-            ImGui.TextWrapped(_feedbackMessage);
-            ImGui.PopStyleColor();
-        }
-
         if (_config.QuickBarShowGroupTabs && _config.Groups.Count > 0)
         {
             var tabs = new List<string>(_config.Groups.Count + 1) { AllGroupsLabel };
@@ -463,6 +456,11 @@ public sealed class QuickBarWindow : Window
         }
 
         ImGui.EndChild();
+
+        if (!string.IsNullOrEmpty(_feedbackMessage) && DateTime.UtcNow < _feedbackUntilUtc)
+        {
+            QgTheme.DrawFloatingToast(_feedbackMessage, _feedbackColor);
+        }
     }
 
     private void AddCapturedEntry(CapturedWaypointData data, string group, bool autoInteract)

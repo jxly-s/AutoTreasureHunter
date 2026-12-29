@@ -397,4 +397,63 @@ internal static class QgTheme
         ImGui.TextUnformatted(text);
         ImGui.PopStyleColor();
     }
+
+    public static void DrawFloatingToast(string message, Vector4 accentColor)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+
+        var winPos = ImGui.GetWindowPos();
+        var winSize = ImGui.GetWindowSize();
+        if (winSize.X < 40f || winSize.Y < 40f)
+        {
+            return;
+        }
+
+        var textSize = ImGui.CalcTextSize(message);
+        const float padX = 12f;
+        const float padY = 6f;
+        const float dotAreaW = 14f;
+        var maxToastW = MathF.Max(48f, winSize.X - 24f);
+        var desiredW = dotAreaW + textSize.X + padX * 2f;
+        var toastW = MathF.Min(maxToastW, desiredW);
+        var toastH = MathF.Max(26f, textSize.Y + padY * 2f);
+
+        var minX = winPos.X + (winSize.X - toastW) * 0.5f;
+        var maxY = winPos.Y + winSize.Y - 14f;
+        var minY = maxY - toastH;
+        var min = new Vector2(minX, minY);
+        var max = new Vector2(minX + toastW, maxY);
+
+        var draw = ImGui.GetForegroundDrawList();
+        draw.PushClipRect(winPos, winPos + winSize, true);
+
+        var bgCol = new Vector4(BgHeader.X, BgHeader.Y, BgHeader.Z, 0.95f);
+        var borderCol = new Vector4(accentColor.X, accentColor.Y, accentColor.Z, 0.85f);
+        var rounding = MathF.Min(13f, toastH * 0.5f);
+
+        draw.AddRectFilled(min, max, ImGui.ColorConvertFloat4ToU32(bgCol), rounding);
+        draw.AddRect(min, max, ImGui.ColorConvertFloat4ToU32(borderCol), rounding, 0, 1.2f);
+
+        var dotCenter = new Vector2(min.X + padX + 3.5f, (min.Y + max.Y) * 0.5f);
+        draw.AddCircleFilled(dotCenter, 3.6f, ImGui.ColorConvertFloat4ToU32(accentColor));
+
+        var textStartX = min.X + padX + dotAreaW;
+        var textMaxX = max.X - padX;
+        if (textMaxX > textStartX + 4f)
+        {
+            draw.PushClipRect(new Vector2(textStartX, min.Y), new Vector2(textMaxX, max.Y), true);
+            draw.AddText(
+                ImGui.GetFont(),
+                ImGui.GetFontSize(),
+                new Vector2(textStartX, min.Y + (toastH - textSize.Y) * 0.5f),
+                ImGui.ColorConvertFloat4ToU32(TextPrimary),
+                message);
+            draw.PopClipRect();
+        }
+
+        draw.PopClipRect();
+    }
 }

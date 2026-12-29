@@ -14,11 +14,12 @@ public sealed class MainWindow : Window
     private const string AllGroupsLabel = "全部";
     private static readonly string[] TabLabels = ["快捷列表", "分组管理", "设置与备份"];
     private static readonly string[] ManualControlModeLabels = ["直接停止寻路", "暂停并记住进度，松手后自动继续"];
+    private static readonly string[] NavBackendLabels = ["自动选择（优先 vnavmesh）", "vnavmesh", "Navex"];
     private static readonly string VersionTag = BuildVersionTag();
 
     private readonly Configuration _config;
     private readonly ZoneResolver _resolver;
-    private readonly VnavmeshIpc _vnavmesh;
+    private readonly NavigationRouter _nav;
     private readonly LifestreamIpc _lifestream;
     private readonly InteractionService _interaction;
     private readonly NavigationEngine _engine;
@@ -30,6 +31,7 @@ public sealed class MainWindow : Window
     private Vector4 _feedbackColor = QgTheme.Emerald;
     private DateTime _feedbackUntilUtc = DateTime.MinValue;
     private bool _cachedVnavOk;
+    private bool _cachedNavexOk;
     private bool _cachedLifeOk;
     private DateTime _lastDepCheckUtc = DateTime.MinValue;
 
@@ -61,7 +63,7 @@ public sealed class MainWindow : Window
     public MainWindow(
         Configuration config,
         ZoneResolver resolver,
-        VnavmeshIpc vnavmesh,
+        NavigationRouter nav,
         LifestreamIpc lifestream,
         InteractionService interaction,
         NavigationEngine engine)
@@ -69,7 +71,7 @@ public sealed class MainWindow : Window
     {
         _config = config;
         _resolver = resolver;
-        _vnavmesh = vnavmesh;
+        _nav = nav;
         _lifestream = lifestream;
         _interaction = interaction;
         _engine = engine;
@@ -125,7 +127,6 @@ public sealed class MainWindow : Window
 
         ImGui.Spacing();
         DrawStatusStripCard();
-        DrawFeedbackBanner();
         ImGui.Spacing();
 
         _activeTab = QgTheme.DrawSegmentedTabs("##QG_SegTabs", TabLabels, _activeTab);
@@ -163,6 +164,7 @@ public sealed class MainWindow : Window
         DrawLogSplitter(maxLogH);
         DrawLogsCard(effectiveLogH);
         DrawEditModal();
+        DrawFeedbackBanner();
     }
 
     public void OpenEditForEntry(WaypointEntry entry)
@@ -340,19 +342,36 @@ public sealed class MainWindow : Window
             var now = DateTime.UtcNow;
             if ((now - _lastDepCheckUtc).TotalSeconds >= 1.0)
             {
-                _cachedVnavOk = _vnavmesh.IsAvailable();
+                _cachedVnavOk = _nav.Vnavmesh.IsAvailable();
+                _cachedNavexOk = _nav.Navex.IsAvailable();
                 _cachedLifeOk = _lifestream.IsAvailable();
                 _lastDepCheckUtc = now;
             }
 
-            var vnavOk = _cachedVnavOk;
+            var useNavex = _nav.UseNavex;
+            var activeNavName = useNavex ? "Navex" : "vnavmesh";
+            var activeNavOk = useNavex ? _cachedNavexOk : _cachedVnavOk;
             var lifeOk = _cachedLifeOk;
 
             QgTheme.DrawPillBadge(
-                vnavOk ? "vnavmesh" : "vnavmesh 缺失",
-                vnavOk ? QgTheme.Emerald : QgTheme.Rose,
-                vnavOk ? new Vector4(0.20f, 0.83f, 0.60f, 0.14f) : new Vector4(0.98f, 0.44f, 0.52f, 0.14f),
+                activeNavOk ? activeNavName : $"{activeNavName} 缺失",
+                activeNavOk ? QgTheme.Emerald : QgTheme.Rose,
+                activeNavOk ? new Vector4(0.20f, 0.83f, 0.60f, 0.14f) : new Vector4(0.98f, 0.44f, 0.52f, 0.14f),
                 withDot: true);
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.BeginTooltip();
+                ImGui.SetWindowFontScale(_config.UiFontScale);
+                ImGui.TextUnformatted($"当前使用寻路引擎：{activeNavName}");
+                QgTheme.DrawColoredText(
+                    _cachedVnavOk ? QgTheme.Emerald : QgTheme.TextDim,
+                    $"vnavmesh：{(_cachedVnavOk ? "已加载" : "未加载")}");
+                QgTheme.DrawColoredText(
+                    _cachedNavexOk ? QgTheme.Emerald : QgTheme.TextDim,
+                    $"Navex：{(_cachedNavexOk ? "已加载" : "未加载")}");
+                ImGui.EndTooltip();
+            }
+
             ImGui.SameLine(0, 6f);
             QgTheme.DrawPillBadge(
                 lifeOk ? "Lifestream" : "Lifestream 缺失",
@@ -410,7 +429,7 @@ public sealed class MainWindow : Window
     {
         if (!string.IsNullOrEmpty(_feedbackMessage) && DateTime.UtcNow < _feedbackUntilUtc)
         {
-            QgTheme.DrawColoredText(_feedbackColor, _feedbackMessage);
+            QgTheme.DrawFloatingToast(_feedbackMessage, _feedbackColor);
         }
     }
 
@@ -1276,6 +1295,170 @@ public sealed class MainWindow : Window
                 ImGui.EndCombo();
             }
 
+            var backendIdx = Math.Clamp((int)_config.NavBackend, 0, NavBackendLabels.Length - 1);
+            ImGui.SetNextItemWidth(260);
+            if (ImGui.BeginCombo("寻路引擎", NavBackendLabels[backendIdx]))
+            {
+                ImGui.SetWindowFontScale(_config.UiFontScale);
+                for (var bi = 0; bi < NavBackendLabels.Length; bi++)
+                {
+                    var selected = bi == backendIdx;
+                    if (ImGui.Selectable(NavBackendLabels[bi], selected) && !selected)
+                    {
+                        _nav.Stop();
+                        _config.NavBackend = (NavBackendKind)bi;
+                        _config.Save();
+                    }
+
+                    if (selected)
+                    {
+                        ImGui.SetItemDefaultFocus();
+                    }
+                }
+
+                ImGui.EndCombo();
+            }
+
+            QgTheme.DrawColoredText(
+                QgTheme.TextDim,
+                $"当前检测到：vnavmesh ({(_cachedVnavOk ? "已加载" : "未加载")}) · Navex ({(_cachedNavexOk ? "已加载" : "未加载")})");
+
+            ImGui.Spacing();
+            ImGui.Separator();
+            QgTheme.DrawCardTitle("我的房屋快捷传送（仅住宅区生效）", QgTheme.Amber);
+
+            var enableEstateShortcut = _config.EnableEstateShortcut;
+            if (ImGui.Checkbox("目标在自家房屋附近时直传对应房屋", ref enableEstateShortcut))
+            {
+                _config.EnableEstateShortcut = enableEstateShortcut;
+                changed = true;
+            }
+
+            var estateMaxDist = _config.EstateShortcutMaxDistance;
+            ImGui.SetNextItemWidth(220);
+            if (ImGui.SliderFloat("房屋直传最大距离 (m)", ref estateMaxDist, 20f, 400f, "%.0f"))
+            {
+                _config.EstateShortcutMaxDistance = Math.Clamp(estateMaxDist, 20f, 400f);
+                changed = true;
+            }
+
+            if (QgTheme.DrawSemanticButton(
+                    "自动识别我的房屋",
+                    QgTheme.CyanBg,
+                    QgTheme.CyanHover,
+                    QgTheme.CyanBorder,
+                    new Vector2(0f, 0f)))
+            {
+                var syncedCount = _resolver.SyncOwnedEstatesFromGame(_config, _lifestream);
+                if (syncedCount > 0)
+                {
+                    var withPosCount = _config.SavedEstates.Count(static e => e.HasWorldPosition);
+                    SetFeedback($"已识别 {syncedCount} 处自有房屋（其中 {withPosCount} 处已就绪门口坐标）。");
+                }
+                else
+                {
+                    SetFeedback("传送列表中未检测到住宅区自有房屋（请确认角色已登录并拥有房屋）。", isError: true);
+                }
+            }
+
+            var canRecordHere = _interaction.IsPlayerAvailable() &&
+                                ZoneResolver.IsResidentialTerritory(_interaction.GetCurrentTerritoryId());
+            ImGui.BeginDisabled(!canRecordHere);
+            if (ImGui.Button("记此处为个人房"))
+            {
+                RecordCurrentPositionAsEstate(EstateKind.Personal);
+            }
+
+            ImGui.SameLine(0, 6f);
+            if (ImGui.Button("记此处为部队房"))
+            {
+                RecordCurrentPositionAsEstate(EstateKind.FreeCompany);
+            }
+
+            ImGui.SameLine(0, 6f);
+            if (ImGui.Button("记此处为公寓"))
+            {
+                RecordCurrentPositionAsEstate(EstateKind.Apartment);
+            }
+
+            ImGui.SameLine(0, 6f);
+            if (ImGui.Button("记此处为共享房"))
+            {
+                RecordCurrentPositionAsEstate(EstateKind.Shared);
+            }
+
+            ImGui.EndDisabled();
+
+            if (!canRecordHere)
+            {
+                QgTheme.DrawColoredText(QgTheme.TextDim, "提示：进入住宅区站在自家院门或公寓大厅外，可点击上方按钮精确记录房屋落地坐标。");
+            }
+
+            if (_config.SavedEstates.Count == 0)
+            {
+                QgTheme.DrawColoredText(QgTheme.TextDim, "暂未保存自有房屋锚点。");
+            }
+            else if (ImGui.BeginTable("##QG_SavedEstatesTable", 4, ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
+            {
+                ImGui.TableSetupColumn("房屋标签", ImGuiTableColumnFlags.WidthStretch, 2.2f);
+                ImGui.TableSetupColumn("地图与小区", ImGuiTableColumnFlags.WidthStretch, 1.8f);
+                ImGui.TableSetupColumn("坐标状态", ImGuiTableColumnFlags.WidthStretch, 1.3f);
+                ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, 68f);
+                ImGui.TableHeadersRow();
+
+                for (var ei = 0; ei < _config.SavedEstates.Count; ei++)
+                {
+                    var estate = _config.SavedEstates[ei];
+                    ImGui.PushID(estate.Id);
+                    ImGui.TableNextRow();
+
+                    ImGui.TableNextColumn();
+                    var estateLabel = string.IsNullOrWhiteSpace(estate.Label)
+                        ? ZoneResolver.GetEstateKindLabel(estate.Kind)
+                        : estate.Label;
+                    ImGui.TextUnformatted(estateLabel);
+
+                    ImGui.TableNextColumn();
+                    var zName = _resolver.GetZoneName(estate.TerritoryTypeId);
+                    var wardDisplay = ZoneResolver.FormatZoneWithWard(zName, estate.TerritoryTypeId, estate.HousingWard, estate.HousingSubdivision);
+                    var plotSuffix = estate.Plot > 0 ? $" {estate.Plot}号" : string.Empty;
+                    QgTheme.DrawColoredText(QgTheme.TextMuted, $"{wardDisplay}{plotSuffix}");
+
+                    ImGui.TableNextColumn();
+                    if (!estate.HasWorldPosition)
+                    {
+                        QgTheme.DrawColoredText(QgTheme.Amber, "未记录坐标");
+                    }
+                    else if (estate.AetheryteId == 0)
+                    {
+                        QgTheme.DrawColoredText(QgTheme.Amber, $"({estate.MapX:F1}, {estate.MapY:F1}) 待绑水晶");
+                    }
+                    else
+                    {
+                        QgTheme.DrawColoredText(QgTheme.Emerald, $"({estate.MapX:F1}, {estate.MapY:F1})");
+                    }
+
+                    ImGui.TableNextColumn();
+                    if (QgTheme.DrawSemanticButton(
+                            "删除",
+                            QgTheme.RoseBg,
+                            QgTheme.RoseHover,
+                            new Vector4(0.98f, 0.44f, 0.52f, 0.55f),
+                            new Vector2(-1f, 0f)))
+                    {
+                        _config.SavedEstates.RemoveAt(ei);
+                        _config.Save();
+                        SetFeedback($"已移除房屋锚点：{estateLabel}");
+                        ImGui.PopID();
+                        break;
+                    }
+
+                    ImGui.PopID();
+                }
+
+                ImGui.EndTable();
+            }
+
             ImGui.Spacing();
             ImGui.Separator();
             QgTheme.DrawCardTitle("悬浮快捷栏（/qgbar）", QgTheme.Indigo);
@@ -1672,6 +1855,84 @@ public sealed class MainWindow : Window
         }
 
         ImGui.EndPopup();
+    }
+
+    private void RecordCurrentPositionAsEstate(EstateKind kind)
+    {
+        if (!_interaction.IsPlayerAvailable())
+        {
+            SetFeedback("当前角色尚未加载完成。", isError: true);
+            return;
+        }
+
+        var terr = _interaction.GetCurrentTerritoryId();
+        if (!ZoneResolver.IsResidentialTerritory(terr))
+        {
+            SetFeedback("当前不在住宅区地图，无法记录房屋坐标。", isError: true);
+            return;
+        }
+
+        var pos = _interaction.GetPlayerPosition();
+        var ward = _interaction.GetCurrentHousingWard();
+        var sub = ward > 0 && _interaction.IsInHousingSubdivision();
+        var (mapX, mapY) = _resolver.WorldToMapCoords(terr, pos.X, pos.Z);
+        var matched = _resolver.TryFindOwnedEstateTeleportMatch(terr, ward, sub, kind, out var aeId, out var subIdx);
+
+        SavedEstateAnchor? anchor = null;
+        if (matched && aeId != 0)
+        {
+            anchor = _config.SavedEstates.FirstOrDefault(
+                e => e.AetheryteId == aeId && e.SubIndex == subIdx && e.Kind == kind);
+        }
+
+        anchor ??= _config.SavedEstates.FirstOrDefault(
+            e => e.Kind == kind &&
+                 e.TerritoryTypeId == terr &&
+                 (ward <= 0 || e.HousingWard == 0 || e.HousingWard == ward));
+
+        if (anchor == null)
+        {
+            anchor = new SavedEstateAnchor
+            {
+                Kind = kind,
+                TerritoryTypeId = terr,
+                HousingWard = ward,
+                HousingSubdivision = sub,
+            };
+            _config.SavedEstates.Add(anchor);
+        }
+        else
+        {
+            anchor.Kind = kind;
+            anchor.TerritoryTypeId = terr;
+            anchor.HousingWard = ward;
+            anchor.HousingSubdivision = sub;
+        }
+
+        if (matched && aeId != 0)
+        {
+            anchor.AetheryteId = aeId;
+            anchor.SubIndex = subIdx;
+        }
+
+        anchor.WorldX = pos.X;
+        anchor.WorldY = pos.Y;
+        anchor.WorldZ = pos.Z;
+        anchor.MapX = mapX;
+        anchor.MapY = mapY;
+        anchor.HasWorldPosition = true;
+        anchor.Label = _resolver.BuildEstateLabel(kind, terr, ward, sub, anchor.Plot);
+
+        _config.Save();
+
+        if (anchor.AetheryteId != 0)
+        {
+            SetFeedback($"已记录{ZoneResolver.GetEstateKindLabel(kind)}坐标：{anchor.Label} ({mapX:F1}, {mapY:F1})");
+        }
+        else
+        {
+            SetFeedback($"已记录{ZoneResolver.GetEstateKindLabel(kind)}位置 ({mapX:F1}, {mapY:F1})，但未匹配到自有房屋传送水晶（可点击“自动识别我的房屋”同步）。", isError: true);
+        }
     }
 
     private static string BuildVersionTag()

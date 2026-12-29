@@ -40,7 +40,7 @@ public sealed class NavigationEngine
     private readonly IClientState _clientState;
     private readonly IPluginLog _log;
     private readonly ZoneResolver _resolver;
-    private readonly VnavmeshIpc _vnavmesh;
+    private readonly NavigationRouter _nav;
     private readonly LifestreamIpc _lifestream;
     private readonly InteractionService _interaction;
 
@@ -78,13 +78,14 @@ public sealed class NavigationEngine
     private DateTime _castCancelledSinceUtc = DateTime.MinValue;
     private NavState _pausedState = NavState.Idle;
     private DateTime _lastManualInputUtc = DateTime.MinValue;
+    private bool _forceGroundThisRun;
 
     public NavigationEngine(
         Configuration config,
         IClientState clientState,
         IPluginLog log,
         ZoneResolver resolver,
-        VnavmeshIpc vnavmesh,
+        NavigationRouter nav,
         LifestreamIpc lifestream,
         InteractionService interaction)
     {
@@ -92,7 +93,7 @@ public sealed class NavigationEngine
         _clientState = clientState;
         _log = log;
         _resolver = resolver;
-        _vnavmesh = vnavmesh;
+        _nav = nav;
         _lifestream = lifestream;
         _interaction = interaction;
     }
@@ -127,7 +128,7 @@ public sealed class NavigationEngine
     {
         ArgumentNullException.ThrowIfNull(entry);
 
-        var wasExternalBusy = !IsBusy && (_vnavmesh.IsMovingOrPathfinding() || _lifestream.IsBusy());
+        var wasExternalBusy = !IsBusy && (_nav.IsAnyMovingOrPathfinding() || _lifestream.IsBusy());
         StopInternal(silent: true);
 
         if (wasExternalBusy)
@@ -163,6 +164,7 @@ public sealed class NavigationEngine
         _castCancelledSinceUtc = DateTime.MinValue;
         _pausedState = NavState.Idle;
         _lastManualInputUtc = DateTime.MinValue;
+        _forceGroundThisRun = false;
 
         var zoneLabel = ZoneResolver.FormatZoneWithWard(
             _activeEntry.ZoneName,
@@ -297,7 +299,7 @@ public sealed class NavigationEngine
 
     private void StopInternal(bool silent, string reason = "已停止")
     {
-        _vnavmesh.Stop();
+        _nav.Stop();
         if (_lifestream.IsBusy())
         {
             _lifestream.Abort();
@@ -316,6 +318,7 @@ public sealed class NavigationEngine
         _castCancelledSinceUtc = DateTime.MinValue;
         _pausedState = NavState.Idle;
         _lastManualInputUtc = DateTime.MinValue;
+        _forceGroundThisRun = false;
         RemainingDistance = 0f;
         StatusText = "空闲";
 
@@ -345,10 +348,21 @@ public sealed class NavigationEngine
             return;
         }
 
-        if (!_vnavmesh.IsAvailable())
+        if (!_nav.IsAvailable())
         {
-            StopInternal(silent: false, "未检测到 vnavmesh 插件，无法自动寻路。");
+            StopInternal(silent: false, $"未检测到 {_nav.ActiveBackendName} 寻路插件，无法自动寻路。");
             return;
+        }
+
+        if (ZoneResolver.IsResidentialTerritory(entry.TerritoryTypeId) &&
+            _config.EnableEstateShortcut &&
+            _config.SavedEstates.Count == 0)
+        {
+            var synced = _resolver.SyncOwnedEstatesFromGame(_config, _lifestream);
+            if (synced > 0)
+            {
+                AddLog($"已自动识别并缓存 {synced} 处自有房屋传送锚点。");
+            }
         }
 
         var currentTerritory = _clientState.TerritoryType;
@@ -361,7 +375,34 @@ public sealed class NavigationEngine
             {
                 needTeleport = true;
             }
-            else if (!ZoneResolver.IsResidentialTerritory(entry.TerritoryTypeId))
+            else if (ZoneResolver.IsResidentialTerritory(entry.TerritoryTypeId))
+            {
+                var directDist = Vector2.Distance(
+                    new Vector2(playerPos.X, playerPos.Z),
+                    new Vector2(_targetWorldPos.X, _targetWorldPos.Z));
+
+                if (directDist > SameZoneTeleportMinDistance)
+                {
+                    var estate = _resolver.FindBestNearbyEstate(
+                        _config,
+                        entry.TerritoryTypeId,
+                        _targetWorldPos,
+                        entry.HousingWard,
+                        entry.HousingSubdivision,
+                        out var estateDist);
+                    if (estate != null && estateDist < directDist * SameZoneTeleportRatio)
+                    {
+                        var estateDistFromPlayer = Vector2.Distance(
+                            new Vector2(playerPos.X, playerPos.Z),
+                            new Vector2(estate.WorldX, estate.WorldZ));
+                        if (estateDistFromPlayer > 45f)
+                        {
+                            needTeleport = true;
+                        }
+                    }
+                }
+            }
+            else
             {
                 var directDist = Vector2.Distance(
                     new Vector2(playerPos.X, playerPos.Z),
@@ -443,11 +484,19 @@ public sealed class NavigationEngine
                 }
                 else
                 {
+                    if (ZoneResolver.IsResidentialTerritory(entry.TerritoryTypeId) &&
+                        _config.EnableEstateShortcut &&
+                        _config.SavedEstates.Count == 0)
+                    {
+                        _ = _resolver.SyncOwnedEstatesFromGame(_config, _lifestream);
+                    }
+
                     resolvedRoute = _resolver.ResolveTeleportRoute(
                         entry.TerritoryTypeId,
                         _targetWorldPos,
                         entry.HousingWard,
-                        entry.HousingSubdivision);
+                        entry.HousingSubdivision,
+                        _config);
                 }
 
                 if (resolvedRoute == null)
@@ -477,8 +526,17 @@ public sealed class NavigationEngine
                         return;
                     }
 
-                    AddLog($"通过 Lifestream 传送至最近以太之光：[{route.AetheryteName}] (ID:{route.AetheryteId})");
-                    if (_lifestream.TeleportToAetheryte(route.AetheryteId))
+                    if (route.Description.StartsWith("自家房屋直传", StringComparison.Ordinal))
+                    {
+                        StatusText = route.Description;
+                        AddLog($"{route.Description} (ID:{route.AetheryteId}, Sub:{route.AetheryteSubIndex})");
+                    }
+                    else
+                    {
+                        AddLog($"通过 Lifestream 传送至最近以太之光：[{route.AetheryteName}] (ID:{route.AetheryteId})");
+                    }
+
+                    if (_lifestream.TeleportToAetheryte(route.AetheryteId, route.AetheryteSubIndex))
                     {
                         _teleportIssued = true;
                         _teleportAttemptedThisRun = true;
@@ -584,24 +642,37 @@ public sealed class NavigationEngine
         {
             case TeleportRouteKind.DirectAetheryte:
             {
+                var destLabel = ZoneResolver.FormatZoneWithWard(entry.ZoneName, entry.TerritoryTypeId, entry.HousingWard, entry.HousingSubdivision);
                 if (_interaction.IsBetweenAreas() || _interaction.IsCasting() || _lifestream.IsBusy())
                 {
+                    _zoneSettledSinceUtc = DateTime.MinValue;
                     return;
                 }
 
-                if (_clientState.TerritoryType == entry.TerritoryTypeId)
+                if (IsAtDestinationTerritoryAndWard(entry))
                 {
-                    if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds < 1.2)
+                    if ((DateTime.UtcNow - _subPhaseEnteredUtc).TotalSeconds < 1.5)
                     {
                         return;
                     }
 
-                    AddLog($"已抵达目标地图 [{entry.ZoneName}]。");
+                    if (_zoneSettledSinceUtc == DateTime.MinValue)
+                    {
+                        _zoneSettledSinceUtc = DateTime.UtcNow;
+                    }
+
+                    if ((DateTime.UtcNow - _zoneSettledSinceUtc).TotalSeconds < 1.0)
+                    {
+                        return;
+                    }
+
+                    AddLog($"已抵达目标地图 [{destLabel}]。");
                     TransitionTo(NavState.WaitingZoneAndNavmesh, "等待导航网格就绪...");
                     return;
                 }
 
-                if (_clientState.TerritoryType != _originTerritoryId)
+                _zoneSettledSinceUtc = DateTime.MinValue;
+                if (_clientState.TerritoryType != _originTerritoryId && _clientState.TerritoryType != entry.TerritoryTypeId)
                 {
                     StopInternal(silent: false, $"传送后地图未匹配预期（当前 TerritoryId={_clientState.TerritoryType}）。");
                     return;
@@ -816,7 +887,7 @@ public sealed class NavigationEngine
 
     private void TriggerManualInterrupt(string reason, DateTime now)
     {
-        _vnavmesh.Stop();
+        _nav.Stop();
         if (_lifestream.IsBusy())
         {
             _lifestream.Abort();
@@ -954,16 +1025,16 @@ public sealed class NavigationEngine
             return;
         }
 
-        if (!_vnavmesh.IsReady())
+        if (!_nav.IsReady())
         {
-            var progress = _vnavmesh.BuildProgress();
+            var progress = _nav.BuildProgress();
             StatusText = progress > 0f && progress < 1f
                 ? $"等待导航网格构建 ({progress * 100f:F0}%)..."
                 : "等待导航网格就绪...";
 
             if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 90.0)
             {
-                StopInternal(silent: false, "等待 vnavmesh 网格就绪超时。");
+                StopInternal(silent: false, $"等待 {_nav.ActiveBackendName} 网格就绪超时。");
             }
 
             return;
@@ -990,7 +1061,7 @@ public sealed class NavigationEngine
             foreach (var h in probeHeights)
             {
                 var probe = new Vector3(_targetWorldPos.X, h, _targetWorldPos.Z);
-                var floor = _vnavmesh.PointOnFloor(probe, allowUnlandable: false, halfExtentXZ: extent);
+                var floor = _nav.PointOnFloor(probe, allowUnlandable: false, halfExtentXZ: extent);
                 if (floor.HasValue)
                 {
                     resolved = floor.Value;
@@ -1077,6 +1148,7 @@ public sealed class NavigationEngine
         _lastIssuedDesiredPos = Vector3.Zero;
         _usedDirectMoveFallback = false;
         _navMoveLogged = false;
+        _forceGroundThisRun = false;
         _stuckCount = 0;
         TransitionTo(NavState.Navigating, $"寻路前往：{_activeEntry!.Name}");
     }
@@ -1106,13 +1178,17 @@ public sealed class NavigationEngine
         var dist = GetHorizontalOrFullDistance();
         if (dist <= arrivalDist)
         {
-            _vnavmesh.Stop();
+            _nav.Stop();
             OnArrived();
             return;
         }
 
         var verticalDiff = MathF.Abs(playerPos.Y - _targetWorldPos.Y);
-        var fly = entry.PreferFly && _interaction.IsMounted() && dist > 15f;
+        var fly = !_forceGroundThisRun &&
+                  entry.PreferFly &&
+                  _interaction.IsMounted() &&
+                  dist > 15f &&
+                  _interaction.CanFlyInCurrentTerritory();
 
         // Stuck detection with height-aware reroute or short-range flat direct-move fallback.
         if ((DateTime.UtcNow - _lastProgressCheckUtc).TotalSeconds >= 2.5)
@@ -1121,14 +1197,27 @@ public sealed class NavigationEngine
             _lastProgressPos = playerPos;
             _lastProgressCheckUtc = DateTime.UtcNow;
 
-            if (moved < 0.8f && !_vnavmesh.IsPathfinding())
+            if (moved < 0.8f && !_nav.IsPathfinding())
             {
                 _stuckCount++;
+                if (fly && !_forceGroundThisRun)
+                {
+                    _forceGroundThisRun = true;
+                    _nav.Stop();
+                    var groundTarget = ResolveWalkableDestination(_targetWorldPos, strictHeight: _floorResolved, tryRadialOffsets: true);
+                    AddLog($"飞行寻路无位移，已自动切换地面绕路寻路 ({_stuckCount}/4)...");
+                    _nav.MoveTo(groundTarget, fly: false);
+                    _lastMoveIssuedUtc = DateTime.UtcNow;
+                    _lastIssuedTargetPos = groundTarget;
+                    _lastIssuedDesiredPos = _targetWorldPos;
+                    return;
+                }
+
                 if (verticalDiff <= 1.5f && dist <= 10f && !_usedDirectMoveFallback)
                 {
                     _usedDirectMoveFallback = true;
                     AddLog($"短距寻路无位移，尝试直线移动至目标 ({dist:F1}m)...");
-                    _vnavmesh.MoveDirect(_targetWorldPos, fly: false);
+                    _nav.MoveDirect(_targetWorldPos, fly: false);
                     _lastMoveIssuedUtc = DateTime.UtcNow;
                     return;
                 }
@@ -1141,11 +1230,11 @@ public sealed class NavigationEngine
 
                 if (verticalDiff > 1.5f)
                 {
-                    _vnavmesh.Stop();
+                    _nav.Stop();
                     var adjustedTarget = ResolveWalkableDestination(_targetWorldPos, strictHeight: true, tryRadialOffsets: true);
-                    AddLog($"存在高低差 (ΔY={verticalDiff:F1}m)，尝试内移目标点并重新由 vnavmesh 绕路寻路 ({_stuckCount}/4)...");
+                    AddLog($"存在高低差 (ΔY={verticalDiff:F1}m)，尝试内移目标点并重新由 {_nav.ActiveBackendName} 绕路寻路 ({_stuckCount}/4)...");
                     _lastMoveIssuedUtc = DateTime.MinValue;
-                    _vnavmesh.MoveTo(adjustedTarget, fly: fly);
+                    _nav.MoveTo(adjustedTarget, fly: fly);
                     _lastMoveIssuedUtc = DateTime.UtcNow;
                     _lastIssuedTargetPos = adjustedTarget;
                     _lastIssuedDesiredPos = _targetWorldPos;
@@ -1153,7 +1242,7 @@ public sealed class NavigationEngine
                 }
 
                 AddLog($"检测到导航卡住 ({_stuckCount}/4)，重新算路...");
-                _vnavmesh.Stop();
+                _nav.Stop();
                 _lastMoveIssuedUtc = DateTime.MinValue;
             }
             else if (moved >= 1.5f)
@@ -1173,14 +1262,14 @@ public sealed class NavigationEngine
                 strictHeight: _floorResolved,
                 tryRadialOffsets: _stuckCount > 0);
 
-            var moveStarted = _vnavmesh.MoveTo(target, fly: fly);
+            var moveStarted = _nav.MoveTo(target, fly: fly);
             if (!moveStarted && _floorResolved && _stuckCount == 0)
             {
                 var radialTarget = ResolveWalkableDestination(_targetWorldPos, strictHeight: true, tryRadialOffsets: true);
                 if (Vector3.DistanceSquared(radialTarget, target) > 0.01f)
                 {
                     target = radialTarget;
-                    moveStarted = _vnavmesh.MoveTo(target, fly: fly);
+                    moveStarted = _nav.MoveTo(target, fly: fly);
                 }
             }
 
@@ -1191,14 +1280,14 @@ public sealed class NavigationEngine
             if (!_navMoveLogged)
             {
                 _navMoveLogged = true;
-                AddLog($"已调用 vnavmesh 寻路前往 ({target.X:F1}, {target.Y:F1}, {target.Z:F1})，距离 {dist:F1}m{(fly ? " [飞行]" : "")} (结果: {(moveStarted ? "已启动" : "失败")})");
+                AddLog($"已调用 {_nav.ActiveBackendName} 寻路前往 ({target.X:F1}, {target.Y:F1}, {target.Z:F1})，距离 {dist:F1}m{(fly ? " [飞行]" : "")} (结果: {(moveStarted ? "已启动" : "失败")})");
             }
 
             if (!moveStarted && verticalDiff <= 1.5f && dist <= 10f && !_usedDirectMoveFallback)
             {
                 _usedDirectMoveFallback = true;
-                AddLog($"vnavmesh 网格寻路未启动，尝试直线移动至目标 ({dist:F1}m)...");
-                _vnavmesh.MoveDirect(_targetWorldPos, fly: false);
+                AddLog($"{_nav.ActiveBackendName} 网格寻路未启动，尝试直线移动至目标 ({dist:F1}m)...");
+                _nav.MoveDirect(_targetWorldPos, fly: false);
             }
         }
     }
@@ -1282,7 +1371,7 @@ public sealed class NavigationEngine
             if (ShouldIssueGroundMove(minCooldownSec: 1.2, refreshIntervalSec: 2.5))
             {
                 var floor = ResolveWalkableDestination(target.Position, strictHeight: true, tryRadialOffsets: false);
-                _vnavmesh.MoveTo(floor, fly: false);
+                _nav.MoveTo(floor, fly: false);
                 _lastMoveIssuedUtc = DateTime.UtcNow;
                 _lastIssuedTargetPos = floor;
                 _lastIssuedDesiredPos = target.Position;
@@ -1291,7 +1380,7 @@ public sealed class NavigationEngine
             return;
         }
 
-        _vnavmesh.Stop();
+        _nav.Stop();
         if (_interactAttempts >= MaxInteractAttempts)
         {
             if (_interactSentPendingConfirm && (DateTime.UtcNow - _lastActionUtc).TotalSeconds < 1.0)
@@ -1325,14 +1414,14 @@ public sealed class NavigationEngine
     {
         if (!strictHeight)
         {
-            return _vnavmesh.PointOnFloor(desired, allowUnlandable: false, halfExtentXZ: 2.0f)
-                ?? _vnavmesh.PointOnFloor(desired, allowUnlandable: false, halfExtentXZ: 5.0f)
+            return _nav.PointOnFloor(desired, allowUnlandable: false, halfExtentXZ: 2.0f)
+                ?? _nav.PointOnFloor(desired, allowUnlandable: false, halfExtentXZ: 5.0f)
                 ?? desired;
         }
 
         Vector3? directCandidate = null;
 
-        var nearTight = _vnavmesh.NearestPoint(desired, 2.0f, 1.5f);
+        var nearTight = _nav.NearestPoint(desired, 2.0f, 1.5f);
         if (nearTight.HasValue && MathF.Abs(nearTight.Value.Y - desired.Y) <= 1.8f)
         {
             directCandidate = nearTight.Value;
@@ -1340,7 +1429,7 @@ public sealed class NavigationEngine
 
         if (!directCandidate.HasValue)
         {
-            var nearWide = _vnavmesh.NearestPoint(desired, 4.0f, 1.8f);
+            var nearWide = _nav.NearestPoint(desired, 4.0f, 1.8f);
             if (nearWide.HasValue && MathF.Abs(nearWide.Value.Y - desired.Y) <= 1.8f)
             {
                 directCandidate = nearWide.Value;
@@ -1349,7 +1438,7 @@ public sealed class NavigationEngine
 
         if (!directCandidate.HasValue)
         {
-            var snapped = _vnavmesh.PointOnFloor(desired + new Vector3(0f, 0.5f, 0f), allowUnlandable: false, halfExtentXZ: 1.5f);
+            var snapped = _nav.PointOnFloor(desired + new Vector3(0f, 0.5f, 0f), allowUnlandable: false, halfExtentXZ: 1.5f);
             if (snapped.HasValue && MathF.Abs(snapped.Value.Y - desired.Y) <= 1.8f)
             {
                 directCandidate = snapped.Value;
@@ -1361,7 +1450,7 @@ public sealed class NavigationEngine
             return directCandidate.Value;
         }
 
-        ReadOnlySpan<float> radii = [1.5f, 2.8f];
+        ReadOnlySpan<float> radii = [1.5f, 2.8f, 4.5f];
         Vector3? bestInward = null;
         var bestInwardDistSq = float.MaxValue;
         Vector3? bestAnyRadial = null;
@@ -1377,7 +1466,7 @@ public sealed class NavigationEngine
                     desired.Y,
                     desired.Z + (MathF.Sin(angle) * r));
 
-                var p = _vnavmesh.NearestPoint(probe, 1.5f, 1.5f);
+                var p = _nav.NearestPoint(probe, 1.5f, 1.5f);
                 if (!p.HasValue || MathF.Abs(p.Value.Y - desired.Y) > 1.8f)
                 {
                     continue;
@@ -1420,12 +1509,12 @@ public sealed class NavigationEngine
             return false;
         }
 
-        if (_vnavmesh.IsPathfinding())
+        if (_nav.IsPathfinding())
         {
             return false;
         }
 
-        return targetChanged || !_vnavmesh.IsRunning() || elapsed >= refreshIntervalSec;
+        return targetChanged || !_nav.IsRunning() || elapsed >= refreshIntervalSec;
     }
 
     private float GetHorizontalOrFullDistance()

@@ -1,10 +1,12 @@
 using System.Numerics;
 using Dalamud.Plugin.Services;
 using ECommons.DalamudServices;
+using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using Lumina.Excel;
 using Lumina.Excel.Sheets;
+using QuickGoto.IPC;
 
 namespace QuickGoto.Data;
 
@@ -49,7 +51,8 @@ public sealed record TeleportRoute(
     uint ShardAetheryteId,
     string ShardName,
     string LifestreamCommand,
-    string Description);
+    string Description,
+    byte AetheryteSubIndex = 0);
 
 public sealed class ZoneResolver
 {
@@ -359,6 +362,358 @@ public sealed class ZoneResolver
         return zoneName;
     }
 
+    public static string GetEstateKindLabel(EstateKind kind) => kind switch
+    {
+        EstateKind.Personal => "个人房屋",
+        EstateKind.FreeCompany => "部队房屋",
+        EstateKind.Apartment => "公寓",
+        EstateKind.Shared => "共享房屋",
+        _ => "个人房屋",
+    };
+
+    private static bool TryParseResidentialEstateInfo(
+        in TeleportInfo info,
+        out EstateKind kind,
+        out int ward,
+        out int plot,
+        out bool subdivision)
+    {
+        kind = EstateKind.Personal;
+        ward = 0;
+        plot = 0;
+        subdivision = false;
+
+        if (info.AetheryteId == 0 || !IsResidentialTerritory(info.TerritoryId))
+        {
+            return false;
+        }
+
+        if (info.IsSharedHouse)
+        {
+            kind = EstateKind.Shared;
+        }
+        else if (info.IsApartment || info.EstateType is EstateType.ApartmentBuilding or EstateType.ApartmentRoom)
+        {
+            kind = EstateKind.Apartment;
+        }
+        else if (info.EstateType == EstateType.FreeCompanyEstate)
+        {
+            kind = EstateKind.FreeCompany;
+        }
+        else
+        {
+            kind = EstateKind.Personal;
+        }
+
+        if (info.IsSharedHouse)
+        {
+            ward = info.Ward;
+            plot = info.Plot;
+            subdivision = plot > 30;
+        }
+        else if (info.HouseId.Id != 0)
+        {
+            ward = info.HouseId.WardIndex + 1;
+            if (kind == EstateKind.Apartment)
+            {
+                subdivision = info.HouseId.ApartmentDivision == 1;
+            }
+            else
+            {
+                plot = info.HouseId.PlotIndex + 1;
+                subdivision = plot > 30;
+            }
+        }
+
+        ward = Math.Clamp(ward, 0, 30);
+        plot = Math.Clamp(plot, 0, 60);
+        return true;
+    }
+
+    public string BuildEstateLabel(EstateKind kind, uint territoryId, int ward, bool subdivision, int plot)
+    {
+        var kindLabel = GetEstateKindLabel(kind);
+        var zoneName = GetZoneName(territoryId);
+        if (ward > 0 && plot > 0)
+        {
+            return $"{kindLabel} · {zoneName} {ward}区{(subdivision ? "扩展 " : " ")}{plot}号";
+        }
+
+        if (ward > 0)
+        {
+            return $"{kindLabel} · {zoneName} {ward}区{(subdivision ? "扩展" : string.Empty)}";
+        }
+
+        return $"{kindLabel} · {zoneName}";
+    }
+
+    public unsafe int SyncOwnedEstatesFromGame(Configuration config, LifestreamIpc lifestream)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(lifestream);
+
+        try
+        {
+            var telepo = Telepo.Instance();
+            if (telepo == null)
+            {
+                return 0;
+            }
+
+            if (telepo->TeleportList.Count == 0)
+            {
+                _ = telepo->UpdateAetheryteList();
+            }
+
+            config.SavedEstates ??= [];
+            var matchedIds = new HashSet<string>(StringComparer.Ordinal);
+            var changed = false;
+            var totalFound = 0;
+
+            foreach (var info in telepo->TeleportList)
+            {
+                if (!TryParseResidentialEstateInfo(in info, out var kind, out var ward, out var plot, out var subdivision))
+                {
+                    continue;
+                }
+
+                totalFound++;
+
+                var existing = config.SavedEstates.FirstOrDefault(
+                    e => !matchedIds.Contains(e.Id) &&
+                         e.AetheryteId == info.AetheryteId &&
+                         e.SubIndex == info.SubIndex);
+
+                existing ??= config.SavedEstates.FirstOrDefault(
+                    e => !matchedIds.Contains(e.Id) &&
+                         e.Kind == kind &&
+                         e.TerritoryTypeId == info.TerritoryId &&
+                         e.HousingWard == ward &&
+                         e.Plot == plot);
+
+                if (existing == null && ward > 0)
+                {
+                    existing = config.SavedEstates.FirstOrDefault(
+                        e => !matchedIds.Contains(e.Id) &&
+                             e.Kind == kind &&
+                             e.TerritoryTypeId == info.TerritoryId &&
+                             e.HousingWard == ward &&
+                             e.Plot == 0 &&
+                             e.HousingSubdivision == subdivision);
+                }
+
+                var defaultLabel = BuildEstateLabel(kind, info.TerritoryId, ward, subdivision, plot);
+
+                if (existing == null)
+                {
+                    existing = new SavedEstateAnchor
+                    {
+                        Kind = kind,
+                        Label = defaultLabel,
+                        AetheryteId = info.AetheryteId,
+                        SubIndex = info.SubIndex,
+                        TerritoryTypeId = info.TerritoryId,
+                        HousingWard = ward,
+                        HousingSubdivision = subdivision,
+                        Plot = plot,
+                    };
+                    config.SavedEstates.Add(existing);
+                    changed = true;
+                }
+                else
+                {
+                    var metaChanged =
+                        existing.Kind != kind ||
+                        existing.AetheryteId != info.AetheryteId ||
+                        existing.SubIndex != info.SubIndex ||
+                        existing.TerritoryTypeId != info.TerritoryId ||
+                        existing.HousingWard != ward ||
+                        existing.HousingSubdivision != subdivision ||
+                        (plot > 0 && existing.Plot != plot);
+
+                    if (metaChanged || string.IsNullOrWhiteSpace(existing.Label))
+                    {
+                        existing.Kind = kind;
+                        existing.AetheryteId = info.AetheryteId;
+                        existing.SubIndex = info.SubIndex;
+                        existing.TerritoryTypeId = info.TerritoryId;
+                        existing.HousingWard = ward;
+                        existing.HousingSubdivision = subdivision;
+                        if (plot > 0)
+                        {
+                            existing.Plot = plot;
+                        }
+
+                        existing.Label = defaultLabel;
+                        changed = true;
+                    }
+                }
+
+                matchedIds.Add(existing.Id);
+
+                if (!existing.HasWorldPosition && plot is >= 1 and <= 60)
+                {
+                    var entrance = lifestream.GetPlotEntrance(info.TerritoryId, plot - 1);
+                    if (entrance.HasValue)
+                    {
+                        var pos = entrance.Value;
+                        var (mapX, mapY) = WorldToMapCoords(info.TerritoryId, pos.X, pos.Z);
+                        existing.WorldX = pos.X;
+                        existing.WorldY = pos.Y;
+                        existing.WorldZ = pos.Z;
+                        existing.MapX = mapX;
+                        existing.MapY = mapY;
+                        existing.HasWorldPosition = true;
+                        changed = true;
+                    }
+                }
+            }
+
+            if (changed)
+            {
+                config.Save();
+            }
+
+            return totalFound;
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, "SyncOwnedEstatesFromGame failed.");
+            return 0;
+        }
+    }
+
+    public unsafe bool TryFindOwnedEstateTeleportMatch(
+        uint territoryId,
+        int ward,
+        bool subdivision,
+        EstateKind preferredKind,
+        out uint aetheryteId,
+        out byte subIndex)
+    {
+        aetheryteId = 0;
+        subIndex = 0;
+
+        if (!IsResidentialTerritory(territoryId))
+        {
+            return false;
+        }
+
+        try
+        {
+            var telepo = Telepo.Instance();
+            if (telepo == null)
+            {
+                return false;
+            }
+
+            if (telepo->TeleportList.Count == 0)
+            {
+                _ = telepo->UpdateAetheryteList();
+            }
+
+            uint fallbackId = 0;
+            byte fallbackSub = 0;
+            var bestScore = -1;
+
+            foreach (var info in telepo->TeleportList)
+            {
+                if (info.TerritoryId != territoryId ||
+                    !TryParseResidentialEstateInfo(in info, out var kind, out var parsedWard, out _, out var parsedSub))
+                {
+                    continue;
+                }
+
+                var wardMatches = ward <= 0 || parsedWard <= 0 || parsedWard == ward;
+                if (!wardMatches)
+                {
+                    continue;
+                }
+
+                var subMatches = ward <= 0 || parsedWard <= 0 || parsedSub == subdivision;
+                var score = 0;
+                if (kind == preferredKind)
+                {
+                    score += 100;
+                }
+
+                if (ward > 0 && parsedWard == ward)
+                {
+                    score += 20;
+                }
+
+                if (subMatches)
+                {
+                    score += 10;
+                }
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    fallbackId = info.AetheryteId;
+                    fallbackSub = info.SubIndex;
+                }
+            }
+
+            if (fallbackId != 0)
+            {
+                aetheryteId = fallbackId;
+                subIndex = fallbackSub;
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"TryFindOwnedEstateTeleportMatch failed for TerritoryId={territoryId}, Ward={ward}.");
+        }
+
+        return false;
+    }
+
+    public SavedEstateAnchor? FindBestNearbyEstate(
+        Configuration config,
+        uint territoryId,
+        Vector3 targetPos,
+        int targetWard,
+        bool targetSubdivision,
+        out float distance)
+    {
+        distance = float.MaxValue;
+        if (config == null || !config.EnableEstateShortcut || !IsResidentialTerritory(territoryId))
+        {
+            return null;
+        }
+
+        var maxDist = Math.Clamp(config.EstateShortcutMaxDistance, 20f, 400f);
+        var targetXz = new Vector2(targetPos.X, targetPos.Z);
+        SavedEstateAnchor? best = null;
+
+        foreach (var estate in config.SavedEstates)
+        {
+            if (estate == null ||
+                !estate.HasWorldPosition ||
+                estate.AetheryteId == 0 ||
+                estate.TerritoryTypeId != territoryId)
+            {
+                continue;
+            }
+
+            if (targetWard > 0 && (estate.HousingWard != targetWard || estate.HousingSubdivision != targetSubdivision))
+            {
+                continue;
+            }
+
+            var dist = Vector2.Distance(new Vector2(estate.WorldX, estate.WorldZ), targetXz);
+            if (dist <= maxDist && dist < distance)
+            {
+                distance = dist;
+                best = estate;
+            }
+        }
+
+        return best;
+    }
+
     public string? FindSubdivisionAethernetName(uint territoryId)
     {
         if (territoryId == 0)
@@ -428,11 +783,40 @@ public sealed class ZoneResolver
         return null;
     }
 
-    public TeleportRoute? ResolveTeleportRoute(uint territoryId, Vector3 targetPos, int housingWard = 0, bool housingSubdivision = false)
+    public TeleportRoute? ResolveTeleportRoute(
+        uint territoryId,
+        Vector3 targetPos,
+        int housingWard = 0,
+        bool housingSubdivision = false,
+        Configuration? config = null)
     {
         if (territoryId == 0)
         {
             return null;
+        }
+
+        if (IsResidentialTerritory(territoryId) && config != null)
+        {
+            var estate = FindBestNearbyEstate(config, territoryId, targetPos, housingWard, housingSubdivision, out var dist);
+            if (estate != null)
+            {
+                var estateLabel = string.IsNullOrWhiteSpace(estate.Label)
+                    ? GetEstateKindLabel(estate.Kind)
+                    : estate.Label;
+                return new TeleportRoute(
+                    Kind: TeleportRouteKind.DirectAetheryte,
+                    AetheryteId: estate.AetheryteId,
+                    AetheryteName: estateLabel,
+                    MasterAetheryteId: 0,
+                    MasterTerritoryId: 0,
+                    MasterName: string.Empty,
+                    MasterPosition: Vector3.Zero,
+                    ShardAetheryteId: 0,
+                    ShardName: string.Empty,
+                    LifestreamCommand: string.Empty,
+                    Description: $"自家房屋直传：{estateLabel}（距目标 {dist:F0}m）",
+                    AetheryteSubIndex: estate.SubIndex);
+            }
         }
 
         if (IsResidentialTerritory(territoryId) &&

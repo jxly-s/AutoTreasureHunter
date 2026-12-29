@@ -1,3 +1,4 @@
+using System.Numerics;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using Dalamud.Plugin.Services;
@@ -21,6 +22,7 @@ public sealed class LifestreamIpc
     private readonly ICallGateSubscriber<uint, bool> _aethernetTeleportById;
     private readonly ICallGateSubscriber<string, bool> _aethernetTeleport;
     private readonly ICallGateSubscriber<uint> _getActiveAetheryte;
+    private readonly ICallGateSubscriber<uint, int, Vector3?> _getPlotEntrance;
 
     public LifestreamIpc()
         : this(Svc.PluginInterface, Svc.Commands, Svc.Log)
@@ -44,6 +46,7 @@ public sealed class LifestreamIpc
         _aethernetTeleportById = _pluginInterface.GetIpcSubscriber<uint, bool>("Lifestream.AethernetTeleportById");
         _aethernetTeleport = _pluginInterface.GetIpcSubscriber<string, bool>("Lifestream.AethernetTeleport");
         _getActiveAetheryte = _pluginInterface.GetIpcSubscriber<uint>("Lifestream.GetActiveAetheryte");
+        _getPlotEntrance = _pluginInterface.GetIpcSubscriber<uint, int, Vector3?>("Lifestream.GetPlotEntrance");
     }
 
     public bool IsAvailable()
@@ -241,6 +244,29 @@ public sealed class LifestreamIpc
         {
             _log.Debug(ex, "Lifestream.GetActiveAetheryte IPC call failed.");
             return 0;
+        }
+    }
+
+    public Vector3? GetPlotEntrance(uint territory, int plotZeroBased)
+    {
+        if (territory == 0 || plotZeroBased < 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            if (!IsPluginLoaded())
+            {
+                return null;
+            }
+
+            return _getPlotEntrance.InvokeFunc(territory, plotZeroBased);
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"Lifestream.GetPlotEntrance IPC call failed for Territory={territory}, PlotZeroBased={plotZeroBased}.");
+            return null;
         }
     }
 

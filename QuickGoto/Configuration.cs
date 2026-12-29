@@ -17,6 +17,54 @@ public enum ManualControlBehavior
     PauseAndResume = 1,
 }
 
+public enum EstateKind
+{
+    Personal = 0,
+    FreeCompany = 1,
+    Apartment = 2,
+    Shared = 3,
+}
+
+public enum NavBackendKind
+{
+    Auto = 0,
+    Vnavmesh = 1,
+    Navex = 2,
+}
+
+public sealed class SavedEstateAnchor
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+
+    public EstateKind Kind { get; set; }
+
+    public string Label { get; set; } = string.Empty;
+
+    public uint AetheryteId { get; set; }
+
+    public byte SubIndex { get; set; }
+
+    public uint TerritoryTypeId { get; set; }
+
+    public int HousingWard { get; set; }
+
+    public bool HousingSubdivision { get; set; }
+
+    public int Plot { get; set; }
+
+    public float WorldX { get; set; }
+
+    public float WorldY { get; set; }
+
+    public float WorldZ { get; set; }
+
+    public float MapX { get; set; }
+
+    public float MapY { get; set; }
+
+    public bool HasWorldPosition { get; set; }
+}
+
 public sealed class WaypointEntry
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
@@ -141,6 +189,14 @@ public sealed class Configuration : IPluginConfiguration
 
     public float UiFontScale { get; set; } = 1.00f;
 
+    public List<SavedEstateAnchor> SavedEstates { get; set; } = [];
+
+    public bool EnableEstateShortcut { get; set; } = true;
+
+    public float EstateShortcutMaxDistance { get; set; } = 120f;
+
+    public NavBackendKind NavBackend { get; set; } = NavBackendKind.Auto;
+
     [JsonIgnore]
     private IDalamudPluginInterface? _pluginInterface;
 
@@ -154,6 +210,25 @@ public sealed class Configuration : IPluginConfiguration
     {
         Groups ??= [];
         Entries ??= [];
+        SavedEstates ??= [];
+        SavedEstates.RemoveAll(static e => e == null);
+
+        foreach (var estate in SavedEstates)
+        {
+            if (string.IsNullOrWhiteSpace(estate.Id))
+            {
+                estate.Id = Guid.NewGuid().ToString("N");
+            }
+
+            if (!Enum.IsDefined(estate.Kind))
+            {
+                estate.Kind = EstateKind.Personal;
+            }
+
+            estate.Label ??= string.Empty;
+            estate.HousingWard = Math.Clamp(estate.HousingWard, 0, 30);
+            estate.Plot = Math.Clamp(estate.Plot, 0, 60);
+        }
 
         if (Groups.Count == 0)
         {
@@ -214,9 +289,15 @@ public sealed class Configuration : IPluginConfiguration
         CustomBgG = Math.Clamp(CustomBgG, 0f, 1f);
         CustomBgB = Math.Clamp(CustomBgB, 0f, 1f);
         UiFontScale = Math.Clamp(UiFontScale, 0.75f, 1.80f);
+        EstateShortcutMaxDistance = Math.Clamp(EstateShortcutMaxDistance, 20f, 400f);
         if (!Enum.IsDefined(ManualControlMode))
         {
             ManualControlMode = ManualControlBehavior.StopNavigation;
+        }
+
+        if (!Enum.IsDefined(NavBackend))
+        {
+            NavBackend = NavBackendKind.Auto;
         }
     }
 

@@ -9,6 +9,7 @@ using Dalamud.Plugin.Services;
 using ECommons.DalamudServices;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using QuickGoto.Data;
 using CsGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
@@ -91,6 +92,25 @@ public sealed unsafe class InteractionService
     public bool IsMounted() => _condition[ConditionFlag.Mounted] || _condition[ConditionFlag.RidingPillion];
 
     public bool IsInFlight() => _condition[ConditionFlag.InFlight];
+
+    public unsafe bool CanFlyInCurrentTerritory()
+    {
+        try
+        {
+            var terr = _clientState.TerritoryType;
+            if (terr == 0 || ZoneResolver.IsResidentialTerritory(terr) || terr is 886 or 1278 or 915)
+            {
+                return false;
+            }
+
+            var ps = PlayerState.Instance();
+            return ps != null && ps->CanFly;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public bool IsBetweenAreas() => _condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51];
 

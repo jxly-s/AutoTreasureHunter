@@ -32,6 +32,8 @@ public sealed class Plugin : IDalamudPlugin
     public Configuration Configuration { get; }
     public ZoneResolver ZoneResolver { get; }
     public VnavmeshIpc Vnavmesh { get; }
+    public NavexIpc Navex { get; }
+    public NavigationRouter NavRouter { get; }
     public LifestreamIpc Lifestream { get; }
     public InteractionService Interaction { get; }
     public NavigationEngine Engine { get; }
@@ -69,12 +71,14 @@ public sealed class Plugin : IDalamudPlugin
         ZoneResolver = new ZoneResolver(dataManager, log);
         Configuration.MigrateCoordinatesIfNeeded(ZoneResolver);
         Vnavmesh = new VnavmeshIpc(pluginInterface, log);
+        Navex = new NavexIpc(pluginInterface, log);
+        NavRouter = new NavigationRouter(Configuration, Vnavmesh, Navex);
         Lifestream = new LifestreamIpc(pluginInterface, commandManager, log);
         Interaction = new InteractionService(clientState, objectTable, targetManager, condition, keyState, log);
-        Engine = new NavigationEngine(Configuration, clientState, log, ZoneResolver, Vnavmesh, Lifestream, Interaction);
+        Engine = new NavigationEngine(Configuration, clientState, log, ZoneResolver, NavRouter, Lifestream, Interaction);
 
         WindowSystem = new WindowSystem(PluginName);
-        MainWindow = new MainWindow(Configuration, ZoneResolver, Vnavmesh, Lifestream, Interaction, Engine);
+        MainWindow = new MainWindow(Configuration, ZoneResolver, NavRouter, Lifestream, Interaction, Engine);
         QuickBarWindow = new QuickBarWindow(
             Configuration,
             ZoneResolver,
