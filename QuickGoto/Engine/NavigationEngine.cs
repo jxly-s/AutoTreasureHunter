@@ -44,6 +44,8 @@ public sealed class NavigationEngine
     private DateTime _lastMoveIssuedUtc = DateTime.MinValue;
     private DateTime _lastProgressCheckUtc = DateTime.MinValue;
     private Vector3 _lastProgressPos;
+    private Vector3 _lastIssuedTargetPos;
+    private Vector3 _lastIssuedDesiredPos;
 
     private WaypointEntry? _activeEntry;
     private Vector3 _targetWorldPos;
@@ -130,6 +132,8 @@ public sealed class NavigationEngine
         _lastMoveIssuedUtc = DateTime.MinValue;
         _lastProgressCheckUtc = DateTime.MinValue;
         _lastProgressPos = _interaction.GetPlayerPosition();
+        _lastIssuedTargetPos = Vector3.Zero;
+        _lastIssuedDesiredPos = Vector3.Zero;
 
         AddLog($"开始前往：[{_activeEntry.Name}] ({_activeEntry.ZoneName} {_activeEntry.MapX:F1}, {_activeEntry.MapY:F1})");
         TransitionTo(NavState.PreCheck, $"准备前往：{_activeEntry.Name}");
@@ -401,18 +405,26 @@ public sealed class NavigationEngine
 
     private void TickResolvingFloor()
     {
-        var entry = _activeEntry!;
         var playerY = _interaction.GetPlayerPosition().Y;
 
         Vector3? resolved = null;
         float[] probeHeights = [playerY + 20f, 120f, 60f, 20f, 0f, -20f, 200f];
-        foreach (var h in probeHeights)
+        ReadOnlySpan<float> probeExtents = [2.0f, 5.0f];
+        foreach (var extent in probeExtents)
         {
-            var probe = new Vector3(_targetWorldPos.X, h, _targetWorldPos.Z);
-            var floor = _vnavmesh.PointOnFloor(probe, allowUnlandable: false, halfExtentXZ: 8f);
-            if (floor.HasValue)
+            foreach (var h in probeHeights)
             {
-                resolved = floor.Value;
+                var probe = new Vector3(_targetWorldPos.X, h, _targetWorldPos.Z);
+                var floor = _vnavmesh.PointOnFloor(probe, allowUnlandable: false, halfExtentXZ: extent);
+                if (floor.HasValue)
+                {
+                    resolved = floor.Value;
+                    break;
+                }
+            }
+
+            if (resolved.HasValue)
+            {
                 break;
             }
         }
@@ -420,15 +432,16 @@ public sealed class NavigationEngine
         if (resolved.HasValue)
         {
             _targetWorldPos = resolved.Value;
+            _floorResolved = true;
             AddLog($"已解析目标地面坐标：({resolved.Value.X:F1}, {resolved.Value.Y:F1}, {resolved.Value.Z:F1})");
         }
         else
         {
             _targetWorldPos = new Vector3(_targetWorldPos.X, playerY, _targetWorldPos.Z);
+            _floorResolved = false;
             AddLog($"未探测到精确地面高度，使用当前高度 Y={playerY:F1} 前往。");
         }
 
-        _floorResolved = true;
         CheckMountOrNavigate();
     }
 
@@ -485,6 +498,8 @@ public sealed class NavigationEngine
         _lastMoveIssuedUtc = DateTime.MinValue;
         _lastProgressCheckUtc = DateTime.UtcNow;
         _lastProgressPos = _interaction.GetPlayerPosition();
+        _lastIssuedTargetPos = Vector3.Zero;
+        _lastIssuedDesiredPos = Vector3.Zero;
         _usedDirectMoveFallback = false;
         _navMoveLogged = false;
         _stuckCount = 0;
@@ -521,21 +536,20 @@ public sealed class NavigationEngine
             return;
         }
 
+        var verticalDiff = MathF.Abs(playerPos.Y - _targetWorldPos.Y);
         var fly = entry.PreferFly && _interaction.IsMounted() && dist > 15f;
 
-        // Stuck detection with short-range direct-move fallback.
+        // Stuck detection with height-aware reroute or short-range flat direct-move fallback.
         if ((DateTime.UtcNow - _lastProgressCheckUtc).TotalSeconds >= 2.5)
         {
-            var moved = Vector2.Distance(
-                new Vector2(playerPos.X, playerPos.Z),
-                new Vector2(_lastProgressPos.X, _lastProgressPos.Z));
+            var moved = Vector3.Distance(playerPos, _lastProgressPos);
             _lastProgressPos = playerPos;
             _lastProgressCheckUtc = DateTime.UtcNow;
 
             if (moved < 0.8f && !_vnavmesh.IsPathfinding())
             {
                 _stuckCount++;
-                if (dist <= 18f && !_usedDirectMoveFallback)
+                if (verticalDiff <= 1.5f && dist <= 10f && !_usedDirectMoveFallback)
                 {
                     _usedDirectMoveFallback = true;
                     AddLog($"短距寻路无位移，尝试直线移动至目标 ({dist:F1}m)...");
@@ -550,6 +564,19 @@ public sealed class NavigationEngine
                     return;
                 }
 
+                if (verticalDiff > 1.5f)
+                {
+                    _vnavmesh.Stop();
+                    var adjustedTarget = ResolveWalkableDestination(_targetWorldPos, strictHeight: true, tryRadialOffsets: true);
+                    AddLog($"存在高低差 (ΔY={verticalDiff:F1}m)，尝试内移目标点并重新由 vnavmesh 绕路寻路 ({_stuckCount}/4)...");
+                    _lastMoveIssuedUtc = DateTime.MinValue;
+                    _vnavmesh.MoveTo(adjustedTarget, fly: fly);
+                    _lastMoveIssuedUtc = DateTime.UtcNow;
+                    _lastIssuedTargetPos = adjustedTarget;
+                    _lastIssuedDesiredPos = _targetWorldPos;
+                    return;
+                }
+
                 AddLog($"检测到导航卡住 ({_stuckCount}/4)，重新算路...");
                 _vnavmesh.Stop();
                 _lastMoveIssuedUtc = DateTime.MinValue;
@@ -560,16 +587,31 @@ public sealed class NavigationEngine
             }
         }
 
-        if (ShouldIssueGroundMove(minCooldownSec: 1.5, refreshIntervalSec: 4.0))
+        var targetChanged = _lastMoveIssuedUtc != DateTime.MinValue &&
+            Vector3.Distance(_targetWorldPos, _lastIssuedDesiredPos) > 1.5f &&
+            Vector3.Distance(_targetWorldPos, _lastIssuedTargetPos) > 1.5f;
+
+        if (ShouldIssueGroundMove(minCooldownSec: 1.5, refreshIntervalSec: 15.0, targetChanged: targetChanged))
         {
-            var target = _targetWorldPos;
-            if (!fly)
-            {
-                target = _vnavmesh.PointOnFloor(_targetWorldPos, allowUnlandable: false, halfExtentXZ: 3f) ?? _targetWorldPos;
-            }
+            var target = ResolveWalkableDestination(
+                _targetWorldPos,
+                strictHeight: _floorResolved,
+                tryRadialOffsets: _stuckCount > 0);
 
             var moveStarted = _vnavmesh.MoveTo(target, fly: fly);
+            if (!moveStarted && _floorResolved && _stuckCount == 0)
+            {
+                var radialTarget = ResolveWalkableDestination(_targetWorldPos, strictHeight: true, tryRadialOffsets: true);
+                if (Vector3.DistanceSquared(radialTarget, target) > 0.01f)
+                {
+                    target = radialTarget;
+                    moveStarted = _vnavmesh.MoveTo(target, fly: fly);
+                }
+            }
+
             _lastMoveIssuedUtc = DateTime.UtcNow;
+            _lastIssuedTargetPos = target;
+            _lastIssuedDesiredPos = _targetWorldPos;
 
             if (!_navMoveLogged)
             {
@@ -577,7 +619,7 @@ public sealed class NavigationEngine
                 AddLog($"已调用 vnavmesh 寻路前往 ({target.X:F1}, {target.Y:F1}, {target.Z:F1})，距离 {dist:F1}m{(fly ? " [飞行]" : "")} (结果: {(moveStarted ? "已启动" : "失败")})");
             }
 
-            if (!moveStarted && dist <= 18f && !_usedDirectMoveFallback)
+            if (!moveStarted && verticalDiff <= 1.5f && dist <= 10f && !_usedDirectMoveFallback)
             {
                 _usedDirectMoveFallback = true;
                 AddLog($"vnavmesh 网格寻路未启动，尝试直线移动至目标 ({dist:F1}m)...");
@@ -664,9 +706,11 @@ public sealed class NavigationEngine
         {
             if (ShouldIssueGroundMove(minCooldownSec: 1.2, refreshIntervalSec: 2.5))
             {
-                var floor = _vnavmesh.PointOnFloor(target.Position, allowUnlandable: false, halfExtentXZ: 3f) ?? target.Position;
+                var floor = ResolveWalkableDestination(target.Position, strictHeight: true, tryRadialOffsets: false);
                 _vnavmesh.MoveTo(floor, fly: false);
                 _lastMoveIssuedUtc = DateTime.UtcNow;
+                _lastIssuedTargetPos = floor;
+                _lastIssuedDesiredPos = target.Position;
             }
 
             return;
@@ -702,7 +746,98 @@ public sealed class NavigationEngine
         }
     }
 
-    private bool ShouldIssueGroundMove(double minCooldownSec, double refreshIntervalSec)
+    private Vector3 ResolveWalkableDestination(Vector3 desired, bool strictHeight, bool tryRadialOffsets = false)
+    {
+        if (!strictHeight)
+        {
+            return _vnavmesh.PointOnFloor(desired, allowUnlandable: false, halfExtentXZ: 2.0f)
+                ?? _vnavmesh.PointOnFloor(desired, allowUnlandable: false, halfExtentXZ: 5.0f)
+                ?? desired;
+        }
+
+        Vector3? directCandidate = null;
+
+        var nearTight = _vnavmesh.NearestPoint(desired, 2.0f, 1.5f);
+        if (nearTight.HasValue && MathF.Abs(nearTight.Value.Y - desired.Y) <= 1.8f)
+        {
+            directCandidate = nearTight.Value;
+        }
+
+        if (!directCandidate.HasValue)
+        {
+            var nearWide = _vnavmesh.NearestPoint(desired, 4.0f, 1.8f);
+            if (nearWide.HasValue && MathF.Abs(nearWide.Value.Y - desired.Y) <= 1.8f)
+            {
+                directCandidate = nearWide.Value;
+            }
+        }
+
+        if (!directCandidate.HasValue)
+        {
+            var snapped = _vnavmesh.PointOnFloor(desired + new Vector3(0f, 0.5f, 0f), allowUnlandable: false, halfExtentXZ: 1.5f);
+            if (snapped.HasValue && MathF.Abs(snapped.Value.Y - desired.Y) <= 1.8f)
+            {
+                directCandidate = snapped.Value;
+            }
+        }
+
+        if (directCandidate.HasValue && !tryRadialOffsets)
+        {
+            return directCandidate.Value;
+        }
+
+        ReadOnlySpan<float> radii = [1.5f, 2.8f];
+        Vector3? bestInward = null;
+        var bestInwardDistSq = float.MaxValue;
+        Vector3? bestAnyRadial = null;
+        var bestAnyRadialDistSq = float.MaxValue;
+
+        foreach (var r in radii)
+        {
+            for (var i = 0; i < 8; i++)
+            {
+                var angle = i * (MathF.PI / 4f);
+                var probe = new Vector3(
+                    desired.X + (MathF.Cos(angle) * r),
+                    desired.Y,
+                    desired.Z + (MathF.Sin(angle) * r));
+
+                var p = _vnavmesh.NearestPoint(probe, 1.5f, 1.5f);
+                if (!p.HasValue || MathF.Abs(p.Value.Y - desired.Y) > 1.8f)
+                {
+                    continue;
+                }
+
+                var distSq = Vector3.DistanceSquared(p.Value, desired);
+                if (distSq < bestAnyRadialDistSq)
+                {
+                    bestAnyRadialDistSq = distSq;
+                    bestAnyRadial = p.Value;
+                }
+
+                var probeOffsetXZ = Vector2.Distance(
+                    new Vector2(probe.X, probe.Z),
+                    new Vector2(p.Value.X, p.Value.Z));
+                var movedOffLastIssued = _lastMoveIssuedUtc == DateTime.MinValue ||
+                    Vector3.Distance(p.Value, _lastIssuedTargetPos) > 0.5f;
+
+                if (probeOffsetXZ <= 0.8f && movedOffLastIssued && distSq < bestInwardDistSq)
+                {
+                    bestInwardDistSq = distSq;
+                    bestInward = p.Value;
+                }
+            }
+        }
+
+        if (tryRadialOffsets && directCandidate.HasValue)
+        {
+            return bestInward ?? bestAnyRadial ?? directCandidate.Value;
+        }
+
+        return bestAnyRadial ?? directCandidate ?? desired;
+    }
+
+    private bool ShouldIssueGroundMove(double minCooldownSec, double refreshIntervalSec, bool targetChanged = false)
     {
         var elapsed = (DateTime.UtcNow - _lastMoveIssuedUtc).TotalSeconds;
         if (elapsed < minCooldownSec)
@@ -715,7 +850,7 @@ public sealed class NavigationEngine
             return false;
         }
 
-        return !_vnavmesh.IsRunning() || elapsed >= refreshIntervalSec;
+        return targetChanged || !_vnavmesh.IsRunning() || elapsed >= refreshIntervalSec;
     }
 
     private float GetHorizontalOrFullDistance()

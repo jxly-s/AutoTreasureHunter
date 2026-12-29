@@ -21,6 +21,7 @@ public sealed class VnavmeshIpc
     private readonly ICallGateSubscriber<bool> _pathIsRunning;
     private readonly ICallGateSubscriber<object> _pathStop;
     private readonly ICallGateSubscriber<Vector3, bool, float, Vector3?> _pointOnFloor;
+    private readonly ICallGateSubscriber<Vector3, float, float, Vector3?> _nearestPoint;
 
     public VnavmeshIpc()
         : this(Svc.PluginInterface, Svc.Log)
@@ -43,6 +44,7 @@ public sealed class VnavmeshIpc
         _pathIsRunning = _pluginInterface.GetIpcSubscriber<bool>("vnavmesh.Path.IsRunning");
         _pathStop = _pluginInterface.GetIpcSubscriber<object>("vnavmesh.Path.Stop");
         _pointOnFloor = _pluginInterface.GetIpcSubscriber<Vector3, bool, float, Vector3?>("vnavmesh.Query.Mesh.PointOnFloor");
+        _nearestPoint = _pluginInterface.GetIpcSubscriber<Vector3, float, float, Vector3?>("vnavmesh.Query.Mesh.NearestPoint");
     }
 
     public bool IsAvailable()
@@ -208,6 +210,24 @@ public sealed class VnavmeshIpc
         catch (Exception ex)
         {
             _log.Debug(ex, $"vnavmesh.Query.Mesh.PointOnFloor failed for pos={pos}.");
+            return null;
+        }
+    }
+
+    public Vector3? NearestPoint(Vector3 pos, float halfExtentXZ = 2f, float halfExtentY = 1.5f)
+    {
+        try
+        {
+            if (!IsPluginLoaded())
+            {
+                return null;
+            }
+
+            return _nearestPoint.InvokeFunc(pos, halfExtentXZ, halfExtentY);
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"vnavmesh.Query.Mesh.NearestPoint failed for pos={pos}.");
             return null;
         }
     }
