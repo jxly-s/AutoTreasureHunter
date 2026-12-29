@@ -18,6 +18,9 @@ public sealed class LifestreamIpc
     private readonly ICallGateSubscriber<bool> _isBusy;
     private readonly ICallGateSubscriber<uint, byte, bool> _teleport;
     private readonly ICallGateSubscriber<object> _abort;
+    private readonly ICallGateSubscriber<uint, bool> _aethernetTeleportById;
+    private readonly ICallGateSubscriber<string, bool> _aethernetTeleport;
+    private readonly ICallGateSubscriber<uint> _getActiveAetheryte;
 
     public LifestreamIpc()
         : this(Svc.PluginInterface, Svc.Commands, Svc.Log)
@@ -38,6 +41,9 @@ public sealed class LifestreamIpc
         _isBusy = _pluginInterface.GetIpcSubscriber<bool>("Lifestream.IsBusy");
         _teleport = _pluginInterface.GetIpcSubscriber<uint, byte, bool>("Lifestream.Teleport");
         _abort = _pluginInterface.GetIpcSubscriber<object>("Lifestream.Abort");
+        _aethernetTeleportById = _pluginInterface.GetIpcSubscriber<uint, bool>("Lifestream.AethernetTeleportById");
+        _aethernetTeleport = _pluginInterface.GetIpcSubscriber<string, bool>("Lifestream.AethernetTeleport");
+        _getActiveAetheryte = _pluginInterface.GetIpcSubscriber<uint>("Lifestream.GetActiveAetheryte");
     }
 
     public bool IsAvailable()
@@ -171,6 +177,70 @@ public sealed class LifestreamIpc
         catch (Exception ex)
         {
             _log.Debug(ex, "Lifestream.Abort IPC call failed.");
+        }
+    }
+
+    public bool AethernetTeleportById(uint aethernetSheetRowId)
+    {
+        if (aethernetSheetRowId == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!IsPluginLoaded())
+            {
+                return false;
+            }
+
+            return _aethernetTeleportById.InvokeFunc(aethernetSheetRowId);
+        }
+        catch (Exception ex)
+        {
+            _log.Warning(ex, $"Lifestream.AethernetTeleportById IPC failed for RowId={aethernetSheetRowId}.");
+            return false;
+        }
+    }
+
+    public bool AethernetTeleport(string destination)
+    {
+        if (string.IsNullOrWhiteSpace(destination))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!IsPluginLoaded())
+            {
+                return false;
+            }
+
+            return _aethernetTeleport.InvokeFunc(destination.Trim());
+        }
+        catch (Exception ex)
+        {
+            _log.Warning(ex, $"Lifestream.AethernetTeleport IPC failed for destination='{destination}'.");
+            return false;
+        }
+    }
+
+    public uint GetActiveAetheryte()
+    {
+        try
+        {
+            if (!IsPluginLoaded())
+            {
+                return 0;
+            }
+
+            return _getActiveAetheryte.InvokeFunc();
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "Lifestream.GetActiveAetheryte IPC call failed.");
+            return 0;
         }
     }
 

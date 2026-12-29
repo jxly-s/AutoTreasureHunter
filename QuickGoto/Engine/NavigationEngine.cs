@@ -21,6 +21,14 @@ public enum NavState
 
 public sealed class NavigationEngine
 {
+    private enum TeleportSubPhase
+    {
+        None,
+        WaitingMasterTeleport,
+        WaitingAethernet,
+        WaitingLifestreamCommand,
+    }
+
     private const double TickIntervalMs = 200.0;
     private const int MaxLogEntries = 100;
     private const int MaxInteractAttempts = 3;
@@ -59,6 +67,11 @@ public sealed class NavigationEngine
     private int _interactAttempts;
     private bool _interactSentPendingConfirm;
     private uint _originTerritoryId;
+    private TeleportRoute? _activeRoute;
+    private TeleportSubPhase _routeSubPhase;
+    private bool _masterTeleportSameZone;
+    private DateTime _subPhaseEnteredUtc;
+    private DateTime _zoneSettledSinceUtc;
 
     public NavigationEngine(
         Configuration config,
@@ -128,6 +141,11 @@ public sealed class NavigationEngine
         _interactAttempts = 0;
         _interactSentPendingConfirm = false;
         _originTerritoryId = _clientState.TerritoryType;
+        _activeRoute = null;
+        _routeSubPhase = TeleportSubPhase.None;
+        _masterTeleportSameZone = false;
+        _subPhaseEnteredUtc = DateTime.MinValue;
+        _zoneSettledSinceUtc = DateTime.MinValue;
         _lastActionUtc = DateTime.MinValue;
         _lastMoveIssuedUtc = DateTime.MinValue;
         _lastProgressCheckUtc = DateTime.MinValue;
@@ -214,6 +232,11 @@ public sealed class NavigationEngine
         var prevName = _activeEntry?.Name;
         State = NavState.Idle;
         _activeEntry = null;
+        _activeRoute = null;
+        _routeSubPhase = TeleportSubPhase.None;
+        _masterTeleportSameZone = false;
+        _subPhaseEnteredUtc = DateTime.MinValue;
+        _zoneSettledSinceUtc = DateTime.MinValue;
         RemainingDistance = 0f;
         StatusText = "空闲";
 
@@ -286,6 +309,11 @@ public sealed class NavigationEngine
         {
             _originTerritoryId = currentTerritory;
             _teleportIssued = false;
+            _activeRoute = null;
+            _routeSubPhase = TeleportSubPhase.None;
+            _masterTeleportSameZone = false;
+            _subPhaseEnteredUtc = DateTime.MinValue;
+            _zoneSettledSinceUtc = DateTime.MinValue;
             TransitionTo(NavState.Teleporting, $"正在传送前往：{entry.ZoneName}");
             return;
         }
@@ -296,7 +324,8 @@ public sealed class NavigationEngine
     private void TickTeleporting()
     {
         var entry = _activeEntry!;
-        if (!_teleportIssued)
+
+        if (_activeRoute == null || (!_teleportIssued && _routeSubPhase == TeleportSubPhase.None))
         {
             if (_interaction.IsInCombat())
             {
@@ -309,67 +338,415 @@ public sealed class NavigationEngine
                 return;
             }
 
-            var nearestAe = _resolver.FindNearestAetheryte(entry.TerritoryTypeId, _targetWorldPos);
-            if (nearestAe == null)
+            if (_activeRoute == null)
             {
+                TeleportRoute? resolvedRoute;
                 if (_clientState.TerritoryType == entry.TerritoryTypeId)
                 {
-                    AddLog($"未找到 [{entry.ZoneName}] 可用以太之光，改为当前地图直接寻路。");
-                    _teleportAttemptedThisRun = true;
+                    var nearestAe = _resolver.FindNearestAetheryte(entry.TerritoryTypeId, _targetWorldPos);
+                    resolvedRoute = nearestAe != null
+                        ? new TeleportRoute(
+                            Kind: TeleportRouteKind.DirectAetheryte,
+                            AetheryteId: nearestAe.AetheryteId,
+                            AetheryteName: nearestAe.Name,
+                            MasterAetheryteId: 0,
+                            MasterTerritoryId: 0,
+                            MasterName: string.Empty,
+                            MasterPosition: Vector3.Zero,
+                            ShardAetheryteId: 0,
+                            ShardName: string.Empty,
+                            LifestreamCommand: string.Empty,
+                            Description: $"以太之光：{nearestAe.Name}")
+                        : null;
+                }
+                else
+                {
+                    resolvedRoute = _resolver.ResolveTeleportRoute(entry.TerritoryTypeId, _targetWorldPos);
+                }
+
+                if (resolvedRoute == null)
+                {
+                    if (_clientState.TerritoryType == entry.TerritoryTypeId)
+                    {
+                        AddLog($"未找到 [{entry.ZoneName}] 可用以太之光，改为当前地图直接寻路。");
+                        _teleportAttemptedThisRun = true;
+                        TransitionTo(NavState.WaitingZoneAndNavmesh, "等待导航网格就绪...");
+                        return;
+                    }
+
+                    StopInternal(silent: false, $"未找到目标地图 [{entry.ZoneName}] 的可用传送路线，无法跨图传送。");
+                    return;
+                }
+
+                _activeRoute = resolvedRoute;
+            }
+
+            var route = _activeRoute;
+            switch (route.Kind)
+            {
+                case TeleportRouteKind.DirectAetheryte:
+                {
+                    if (!CanAct(1.5))
+                    {
+                        return;
+                    }
+
+                    AddLog($"通过 Lifestream 传送至最近以太之光：[{route.AetheryteName}] (ID:{route.AetheryteId})");
+                    if (_lifestream.TeleportToAetheryte(route.AetheryteId))
+                    {
+                        _teleportIssued = true;
+                        _teleportAttemptedThisRun = true;
+                        _subPhaseEnteredUtc = DateTime.UtcNow;
+                        _zoneSettledSinceUtc = DateTime.MinValue;
+                        _lastActionUtc = DateTime.UtcNow;
+                    }
+                    else
+                    {
+                        StopInternal(silent: false, $"传送至 [{route.AetheryteName}] 失败（请确认已共鸣该水晶）。");
+                    }
+
+                    return;
+                }
+
+                case TeleportRouteKind.MasterThenAethernet:
+                {
+                    if (!_lifestream.IsAvailable())
+                    {
+                        StopInternal(silent: false, $"前往 [{entry.ZoneName}] 需要经由主城都市传送网，请先安装并启用 Lifestream 插件。");
+                        return;
+                    }
+
+                    if (!CanAct(1.5))
+                    {
+                        return;
+                    }
+
+                    if (_clientState.TerritoryType == route.MasterTerritoryId && IsNearMasterAetheryte(route))
+                    {
+                        StatusText = $"正在经都市传送网前往：{route.ShardName}";
+                        if (!IssueAethernetTeleport(route))
+                        {
+                            StopInternal(silent: false, $"触发都市传送网 [{route.ShardName}] 失败，请确认已共鸣该都市传送点。");
+                            return;
+                        }
+
+                        _teleportIssued = true;
+                        _teleportAttemptedThisRun = true;
+                        _routeSubPhase = TeleportSubPhase.WaitingAethernet;
+                        _subPhaseEnteredUtc = DateTime.UtcNow;
+                        _zoneSettledSinceUtc = DateTime.MinValue;
+                        _lastActionUtc = DateTime.UtcNow;
+                        return;
+                    }
+
+                    _masterTeleportSameZone = _clientState.TerritoryType == route.MasterTerritoryId;
+                    StatusText = $"正在传送至主城水晶：{route.MasterName}";
+                    AddLog($"目标地图需经都市传送网中转：先传送至 [{route.MasterName}] (ID:{route.MasterAetheryteId}) -> [{route.ShardName}]");
+                    if (_lifestream.TeleportToAetheryte(route.MasterAetheryteId))
+                    {
+                        _teleportIssued = true;
+                        _teleportAttemptedThisRun = true;
+                        _routeSubPhase = TeleportSubPhase.WaitingMasterTeleport;
+                        _subPhaseEnteredUtc = DateTime.UtcNow;
+                        _zoneSettledSinceUtc = DateTime.MinValue;
+                        _lastActionUtc = DateTime.UtcNow;
+                    }
+                    else
+                    {
+                        StopInternal(silent: false, $"传送至主城 [{route.MasterName}] 失败（请确认已共鸣该主城大水晶）。");
+                    }
+
+                    return;
+                }
+
+                case TeleportRouteKind.LifestreamCommand:
+                {
+                    if (!_lifestream.IsAvailable())
+                    {
+                        StopInternal(silent: false, $"前往 [{entry.ZoneName}] 需要调用 Lifestream 指令 (/li {route.LifestreamCommand})，请先安装并启用 Lifestream 插件。");
+                        return;
+                    }
+
+                    if (!CanAct(1.5))
+                    {
+                        return;
+                    }
+
+                    StatusText = $"正在执行 Lifestream 传送：/li {route.LifestreamCommand}";
+                    AddLog($"通过 Lifestream 指令前往 [{entry.ZoneName}]：/li {route.LifestreamCommand}");
+                    if (_lifestream.ExecuteCommand(route.LifestreamCommand))
+                    {
+                        _teleportIssued = true;
+                        _teleportAttemptedThisRun = true;
+                        _routeSubPhase = TeleportSubPhase.WaitingLifestreamCommand;
+                        _subPhaseEnteredUtc = DateTime.UtcNow;
+                        _zoneSettledSinceUtc = DateTime.MinValue;
+                        _lastActionUtc = DateTime.UtcNow;
+                    }
+                    else
+                    {
+                        StopInternal(silent: false, $"执行 Lifestream 指令 (/li {route.LifestreamCommand}) 失败。");
+                    }
+
+                    return;
+                }
+            }
+        }
+
+        var activeRoute = _activeRoute!;
+        switch (activeRoute.Kind)
+        {
+            case TeleportRouteKind.DirectAetheryte:
+            {
+                if (_interaction.IsBetweenAreas() || _interaction.IsCasting() || _lifestream.IsBusy())
+                {
+                    return;
+                }
+
+                if (_clientState.TerritoryType == entry.TerritoryTypeId)
+                {
+                    if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds < 1.2)
+                    {
+                        return;
+                    }
+
+                    AddLog($"已抵达目标地图 [{entry.ZoneName}]。");
                     TransitionTo(NavState.WaitingZoneAndNavmesh, "等待导航网格就绪...");
                     return;
                 }
 
-                StopInternal(silent: false, $"未找到目标地图 [{entry.ZoneName}] 的可用以太之光，无法跨图传送。");
+                if (_clientState.TerritoryType != _originTerritoryId)
+                {
+                    StopInternal(silent: false, $"传送后地图未匹配预期（当前 TerritoryId={_clientState.TerritoryType}）。");
+                    return;
+                }
+
+                if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 20.0)
+                {
+                    StopInternal(silent: false, "传送超时，请检查水晶共鸣或传送状态。");
+                }
+
                 return;
             }
 
-            if (CanAct(1.5))
+            case TeleportRouteKind.MasterThenAethernet:
             {
-                AddLog($"通过 Lifestream 传送至最近以太之光：[{nearestAe.Name}] (ID:{nearestAe.AetheryteId})");
-                if (_lifestream.TeleportToAetheryte(nearestAe.AetheryteId))
+                if (_routeSubPhase == TeleportSubPhase.WaitingMasterTeleport)
                 {
-                    _teleportIssued = true;
-                    _teleportAttemptedThisRun = true;
-                    _lastActionUtc = DateTime.UtcNow;
+                    var subElapsed = (DateTime.UtcNow - _subPhaseEnteredUtc).TotalSeconds;
+                    if (subElapsed > 25.0)
+                    {
+                        StopInternal(silent: false, $"传送至主城 [{activeRoute.MasterName}] 超时，请检查水晶共鸣或传送状态。");
+                        return;
+                    }
+
+                    if (_interaction.IsBetweenAreas() || _interaction.IsCasting() || _lifestream.IsBusy())
+                    {
+                        _zoneSettledSinceUtc = DateTime.MinValue;
+                        return;
+                    }
+
+                    var currTerr = _clientState.TerritoryType;
+                    if (currTerr == entry.TerritoryTypeId)
+                    {
+                        if (_zoneSettledSinceUtc == DateTime.MinValue)
+                        {
+                            _zoneSettledSinceUtc = DateTime.UtcNow;
+                        }
+
+                        if ((DateTime.UtcNow - _zoneSettledSinceUtc).TotalSeconds >= 1.2)
+                        {
+                            AddLog($"已抵达目标地图 [{entry.ZoneName}]。");
+                            TransitionTo(NavState.WaitingZoneAndNavmesh, "等待导航网格就绪...");
+                        }
+
+                        return;
+                    }
+
+                    if (currTerr == activeRoute.MasterTerritoryId)
+                    {
+                        if (_masterTeleportSameZone)
+                        {
+                            if (!IsNearMasterAetheryte(activeRoute) && subElapsed < 5.0)
+                            {
+                                _zoneSettledSinceUtc = DateTime.MinValue;
+                                return;
+                            }
+                        }
+                        else if (subElapsed < 1.2)
+                        {
+                            return;
+                        }
+
+                        if (_zoneSettledSinceUtc == DateTime.MinValue)
+                        {
+                            _zoneSettledSinceUtc = DateTime.UtcNow;
+                        }
+
+                        var settleSec = _masterTeleportSameZone ? 1.0 : 1.2;
+                        if ((DateTime.UtcNow - _zoneSettledSinceUtc).TotalSeconds < settleSec)
+                        {
+                            return;
+                        }
+
+                        StatusText = $"正在经都市传送网前往：{activeRoute.ShardName}";
+                        if (!IssueAethernetTeleport(activeRoute))
+                        {
+                            StopInternal(silent: false, $"触发都市传送网 [{activeRoute.ShardName}] 失败，请确认前置任务与都市传送网共鸣状态。");
+                            return;
+                        }
+
+                        _routeSubPhase = TeleportSubPhase.WaitingAethernet;
+                        _subPhaseEnteredUtc = DateTime.UtcNow;
+                        _zoneSettledSinceUtc = DateTime.MinValue;
+                        _lastActionUtc = DateTime.UtcNow;
+                        return;
+                    }
+
+                    _zoneSettledSinceUtc = DateTime.MinValue;
+                    if (currTerr != _originTerritoryId)
+                    {
+                        StopInternal(silent: false, $"传送至主城后地图未匹配预期（当前 TerritoryId={currTerr}）。");
+                    }
+
+                    return;
                 }
-                else
+
+                if (_routeSubPhase == TeleportSubPhase.WaitingAethernet)
                 {
-                    StopInternal(silent: false, $"传送至 [{nearestAe.Name}] 失败（请确认已共鸣该水晶）。");
+                    var subElapsed = (DateTime.UtcNow - _subPhaseEnteredUtc).TotalSeconds;
+                    if (subElapsed > 45.0)
+                    {
+                        StopInternal(silent: false, $"经由都市传送网前往 [{entry.ZoneName}] 超时，请确认前置任务与都市传送网共鸣状态。");
+                        return;
+                    }
+
+                    if (_interaction.IsBetweenAreas() || _interaction.IsCasting() || _lifestream.IsBusy())
+                    {
+                        _zoneSettledSinceUtc = DateTime.MinValue;
+                        return;
+                    }
+
+                    var currTerr = _clientState.TerritoryType;
+                    if (currTerr == entry.TerritoryTypeId)
+                    {
+                        if (_zoneSettledSinceUtc == DateTime.MinValue)
+                        {
+                            _zoneSettledSinceUtc = DateTime.UtcNow;
+                        }
+
+                        if ((DateTime.UtcNow - _zoneSettledSinceUtc).TotalSeconds < 1.2)
+                        {
+                            return;
+                        }
+
+                        AddLog($"已抵达目标地图 [{entry.ZoneName}]。");
+                        TransitionTo(NavState.WaitingZoneAndNavmesh, "等待导航网格就绪...");
+                        return;
+                    }
+
+                    _zoneSettledSinceUtc = DateTime.MinValue;
+                    if (currTerr != _originTerritoryId && currTerr != activeRoute.MasterTerritoryId)
+                    {
+                        StopInternal(silent: false, $"都市传送后地图未匹配预期（当前 TerritoryId={currTerr}）。");
+                        return;
+                    }
+
+                    if (subElapsed > 4.0)
+                    {
+                        StopInternal(silent: false, $"未能经都市传送网抵达 [{entry.ZoneName}]（[{activeRoute.ShardName}]），请确认已完成相关前置任务并共鸣该都市传送点。");
+                    }
                 }
-            }
 
-            return;
-        }
-
-        if (_interaction.IsBetweenAreas() || _interaction.IsCasting() || _lifestream.IsBusy())
-        {
-            return;
-        }
-
-        if (_clientState.TerritoryType == entry.TerritoryTypeId)
-        {
-            if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds < 1.2)
-            {
                 return;
             }
 
-            AddLog($"已抵达目标地图 [{entry.ZoneName}]。");
-            TransitionTo(NavState.WaitingZoneAndNavmesh, "等待导航网格就绪...");
-            return;
+            case TeleportRouteKind.LifestreamCommand:
+            {
+                var subElapsed = (DateTime.UtcNow - _subPhaseEnteredUtc).TotalSeconds;
+                if (subElapsed > 90.0)
+                {
+                    StopInternal(silent: false, $"执行 Lifestream 指令 (/li {activeRoute.LifestreamCommand}) 前往 [{entry.ZoneName}] 超时，请确认前置任务或水晶共鸣状态。");
+                    return;
+                }
+
+                if (_interaction.IsBetweenAreas() || _interaction.IsCasting() || _lifestream.IsBusy())
+                {
+                    _zoneSettledSinceUtc = DateTime.MinValue;
+                    return;
+                }
+
+                if (_clientState.TerritoryType == entry.TerritoryTypeId)
+                {
+                    if (_zoneSettledSinceUtc == DateTime.MinValue)
+                    {
+                        _zoneSettledSinceUtc = DateTime.UtcNow;
+                    }
+
+                    if ((DateTime.UtcNow - _zoneSettledSinceUtc).TotalSeconds < 1.2)
+                    {
+                        return;
+                    }
+
+                    AddLog($"已抵达目标地图 [{entry.ZoneName}]。");
+                    TransitionTo(NavState.WaitingZoneAndNavmesh, "等待导航网格就绪...");
+                    return;
+                }
+
+                _zoneSettledSinceUtc = DateTime.MinValue;
+                if (subElapsed > 4.0)
+                {
+                    StopInternal(silent: false, $"执行 Lifestream 指令 (/li {activeRoute.LifestreamCommand}) 未能抵达 [{entry.ZoneName}]，请确认前置任务或水晶共鸣状态。");
+                }
+
+                return;
+            }
+        }
+    }
+
+    private bool IsNearMasterAetheryte(TeleportRoute route)
+    {
+        if (_lifestream.GetActiveAetheryte() != 0)
+        {
+            return true;
         }
 
-        if (_clientState.TerritoryType != _originTerritoryId)
+        if (route.MasterPosition == Vector3.Zero)
         {
-            // Arrived somewhere unexpected; abort rather than looping forever.
-            StopInternal(silent: false, $"传送后地图未匹配预期（当前 TerritoryId={_clientState.TerritoryType}）。");
-            return;
+            return false;
         }
 
-        if ((DateTime.UtcNow - _stateEnteredUtc).TotalSeconds > 20.0)
+        var playerPos = _interaction.GetPlayerPosition();
+        var xzDist = Vector2.Distance(
+            new Vector2(playerPos.X, playerPos.Z),
+            new Vector2(route.MasterPosition.X, route.MasterPosition.Z));
+        return xzDist <= 22f;
+    }
+
+    private bool IssueAethernetTeleport(TeleportRoute route)
+    {
+        if (_lifestream.AethernetTeleportById(route.ShardAetheryteId))
         {
-            StopInternal(silent: false, "传送超时，请检查水晶共鸣或传送状态。");
+            AddLog($"通过都市传送网前往：[{route.ShardName}] (ID:{route.ShardAetheryteId})");
+            return true;
         }
+
+        if (!string.IsNullOrWhiteSpace(route.ShardName))
+        {
+            if (_lifestream.AethernetTeleport(route.ShardName))
+            {
+                AddLog($"通过都市传送网名称前往：[{route.ShardName}]");
+                return true;
+            }
+
+            if (_lifestream.ExecuteCommand(route.ShardName))
+            {
+                AddLog($"通过 Lifestream 指令回退前往都市传送点：[{route.ShardName}]");
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void TickWaitingZoneAndNavmesh()

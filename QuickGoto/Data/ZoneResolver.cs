@@ -31,9 +31,44 @@ public sealed record FlagMarkerResult(
     float WorldX,
     float WorldZ);
 
+public enum TeleportRouteKind
+{
+    DirectAetheryte,
+    MasterThenAethernet,
+    LifestreamCommand,
+}
+
+public sealed record TeleportRoute(
+    TeleportRouteKind Kind,
+    uint AetheryteId,
+    string AetheryteName,
+    uint MasterAetheryteId,
+    uint MasterTerritoryId,
+    string MasterName,
+    Vector3 MasterPosition,
+    uint ShardAetheryteId,
+    string ShardName,
+    string LifestreamCommand,
+    string Description);
+
 public sealed class ZoneResolver
 {
     private const byte MapMarkerAetheryteDataType = 3;
+    private const byte MapMarkerAethernetDataType = 4;
+
+    public static readonly IReadOnlyDictionary<uint, string> SpecialLifestreamRoutes = new Dictionary<uint, string>
+    {
+        [886] = "firmament",
+        [1237] = "cosmic",
+        [1055] = "island",
+        [1252] = "occult s",
+        [1346] = "occult",
+        [339] = "mist w1",
+        [340] = "lavender w1",
+        [341] = "goblet w1",
+        [641] = "shirogane w1",
+        [979] = "empyreum w1",
+    };
 
     private readonly IDataManager _dataManager;
     private readonly IPluginLog _log;
@@ -297,6 +332,135 @@ public sealed class ZoneResolver
         }
     }
 
+    public TeleportRoute? ResolveTeleportRoute(uint territoryId, Vector3 targetPos)
+    {
+        if (territoryId == 0)
+        {
+            return null;
+        }
+
+        var direct = FindNearestAetheryte(territoryId, targetPos);
+        if (direct != null)
+        {
+            return new TeleportRoute(
+                Kind: TeleportRouteKind.DirectAetheryte,
+                AetheryteId: direct.AetheryteId,
+                AetheryteName: direct.Name,
+                MasterAetheryteId: 0,
+                MasterTerritoryId: 0,
+                MasterName: string.Empty,
+                MasterPosition: Vector3.Zero,
+                ShardAetheryteId: 0,
+                ShardName: string.Empty,
+                LifestreamCommand: string.Empty,
+                Description: $"以太之光：{direct.Name}");
+        }
+
+        try
+        {
+            var aetheryteSheet = _dataManager.GetExcelSheet<Aetheryte>();
+            if (aetheryteSheet != null)
+            {
+                var mastersByGroup = new Dictionary<uint, Aetheryte>();
+                foreach (var row in aetheryteSheet)
+                {
+                    if (row.RowId == 0 || !row.IsAetheryte || row.AethernetGroup == 0)
+                    {
+                        continue;
+                    }
+
+                    var groupKey = (uint)row.AethernetGroup;
+                    if (!mastersByGroup.TryGetValue(groupKey, out var existing) || (existing.Invisible && !row.Invisible))
+                    {
+                        mastersByGroup[groupKey] = row;
+                    }
+                }
+
+                var usePlanarDistance = MathF.Abs(targetPos.Y) < 0.001f;
+                var targetXz = new Vector2(targetPos.X, targetPos.Z);
+                Aetheryte? bestShard = null;
+                Aetheryte bestMaster = default;
+                var bestDist = float.MaxValue;
+
+                foreach (var row in aetheryteSheet)
+                {
+                    // Never filter row.Invisible here: shards such as Phantom Village (#239), Gangos (#163),
+                    // Dravanian Hinterlands (#91/#92), and Airship Landings (#93) have Invisible == true.
+                    if (row.RowId == 0 || row.IsAetheryte || row.AethernetGroup == 0 || row.Territory.RowId != territoryId)
+                    {
+                        continue;
+                    }
+
+                    if (!mastersByGroup.TryGetValue((uint)row.AethernetGroup, out var master) || master.RowId == 0)
+                    {
+                        continue;
+                    }
+
+                    var hasPos = TryGetAetherytePositionFromLevels(row, out var shardPos)
+                                 || TryGetAetherytePositionFromMapMarker(row, out shardPos);
+                    var dist = hasPos
+                        ? (usePlanarDistance || MathF.Abs(shardPos.Y) < 0.001f
+                            ? Vector2.Distance(new Vector2(shardPos.X, shardPos.Z), targetXz)
+                            : Vector3.Distance(shardPos, targetPos))
+                        : float.MaxValue;
+
+                    if (bestShard.HasValue && dist >= bestDist)
+                    {
+                        continue;
+                    }
+
+                    bestShard = row;
+                    bestMaster = master;
+                    bestDist = dist;
+                }
+
+                if (bestShard.HasValue)
+                {
+                    var shard = bestShard.Value;
+                    var shardName = ExtractAethernetShardName(shard);
+                    var masterName = ExtractAetheryteName(bestMaster);
+                    var hasMasterPos = TryGetAetherytePositionFromLevels(bestMaster, out var masterPos)
+                                       || TryGetAetherytePositionFromMapMarker(bestMaster, out masterPos);
+
+                    return new TeleportRoute(
+                        Kind: TeleportRouteKind.MasterThenAethernet,
+                        AetheryteId: 0,
+                        AetheryteName: string.Empty,
+                        MasterAetheryteId: bestMaster.RowId,
+                        MasterTerritoryId: bestMaster.Territory.RowId,
+                        MasterName: masterName,
+                        MasterPosition: hasMasterPos ? masterPos : Vector3.Zero,
+                        ShardAetheryteId: shard.RowId,
+                        ShardName: shardName,
+                        LifestreamCommand: string.Empty,
+                        Description: $"主城中转：{masterName} -> {shardName}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, $"ResolveTeleportRoute aethernet scan failed for TerritoryId={territoryId}.");
+        }
+
+        if (SpecialLifestreamRoutes.TryGetValue(territoryId, out var cmd) && !string.IsNullOrWhiteSpace(cmd))
+        {
+            return new TeleportRoute(
+                Kind: TeleportRouteKind.LifestreamCommand,
+                AetheryteId: 0,
+                AetheryteName: string.Empty,
+                MasterAetheryteId: 0,
+                MasterTerritoryId: 0,
+                MasterName: string.Empty,
+                MasterPosition: Vector3.Zero,
+                ShardAetheryteId: 0,
+                ShardName: string.Empty,
+                LifestreamCommand: cmd,
+                Description: $"Lifestream 指令：/li {cmd}");
+        }
+
+        return null;
+    }
+
     public NearestAetheryteResult? FindNearestAetheryte(uint territoryId, Vector3 targetPos)
     {
         if (territoryId == 0)
@@ -420,6 +584,24 @@ public sealed class ZoneResolver
     {
         position = default;
 
+        byte expectedDataType;
+        uint expectedDataKey;
+        if (row.IsAetheryte)
+        {
+            expectedDataType = MapMarkerAetheryteDataType;
+            expectedDataKey = row.RowId;
+        }
+        else
+        {
+            if (row.AethernetName.RowId == 0)
+            {
+                return false;
+            }
+
+            expectedDataType = MapMarkerAethernetDataType;
+            expectedDataKey = row.AethernetName.RowId;
+        }
+
         try
         {
             Lumina.Excel.Sheets.Map mapRow;
@@ -456,13 +638,13 @@ public sealed class ZoneResolver
 
             foreach (var marker in markerGroup)
             {
-                if (marker.DataType != MapMarkerAetheryteDataType)
+                if (marker.DataType != expectedDataType)
                 {
                     continue;
                 }
 
                 var dataKeyRowId = ExtractDataKeyRowId(marker.DataKey);
-                if (dataKeyRowId != row.RowId)
+                if (dataKeyRowId != expectedDataKey)
                 {
                     continue;
                 }
@@ -543,6 +725,29 @@ public sealed class ZoneResolver
         return $"Aetheryte#{row.RowId}";
     }
 
+    private static string ExtractAethernetShardName(Aetheryte row)
+    {
+        if (row.AethernetName.RowId != 0 && row.AethernetName.IsValid)
+        {
+            var aethernetName = row.AethernetName.Value.Name.ToString();
+            if (!string.IsNullOrWhiteSpace(aethernetName))
+            {
+                return aethernetName;
+            }
+        }
+
+        if (row.PlaceName.RowId != 0 && row.PlaceName.IsValid)
+        {
+            var placeName = row.PlaceName.Value.Name.ToString();
+            if (!string.IsNullOrWhiteSpace(placeName))
+            {
+                return placeName;
+            }
+        }
+
+        return $"Aethernet#{row.RowId}";
+    }
+
     private void EnsureZonesLoaded()
     {
         if (_cachedZones != null && _zoneByTerritory != null && _zoneByMapId != null)
@@ -556,15 +761,20 @@ public sealed class ZoneResolver
 
         try
         {
-            var aetheryteTerritories = new HashSet<uint>();
+            var reachableTerritories = new HashSet<uint>(SpecialLifestreamRoutes.Keys);
             var aetheryteSheet = _dataManager.GetExcelSheet<Aetheryte>();
             if (aetheryteSheet != null)
             {
                 foreach (var ae in aetheryteSheet)
                 {
-                    if (ae.RowId != 0 && ae.IsAetheryte && !ae.Invisible && ae.Territory.RowId != 0)
+                    if (ae.RowId == 0 || ae.Territory.RowId == 0)
                     {
-                        aetheryteTerritories.Add(ae.Territory.RowId);
+                        continue;
+                    }
+
+                    if ((ae.IsAetheryte && !ae.Invisible) || (!ae.IsAetheryte && ae.AethernetGroup != 0))
+                    {
+                        reachableTerritories.Add(ae.Territory.RowId);
                     }
                 }
             }
@@ -579,10 +789,10 @@ public sealed class ZoneResolver
                         continue;
                     }
 
-                    // Keep zones with an aetheryte, or public overworld / city / housing territories (intended use 0, 1, 13, 14, 15, 21, etc.).
+                    // Keep reachable teleport territories, or public overworld / city / housing territories.
                     var intendedUse = row.TerritoryIntendedUse.RowId;
-                    var hasAetheryte = aetheryteTerritories.Contains(row.RowId);
-                    if (!hasAetheryte && intendedUse is not (0 or 1 or 13 or 14 or 15 or 19 or 21 or 23 or 41 or 44 or 47))
+                    var isReachable = reachableTerritories.Contains(row.RowId);
+                    if (!isReachable && intendedUse is not (0 or 1 or 13 or 14 or 15 or 19 or 21 or 23 or 41 or 44 or 47))
                     {
                         continue;
                     }
@@ -610,12 +820,12 @@ public sealed class ZoneResolver
                 }
             }
 
-            // Sort: zones with aetherytes first, then alphabetically by name.
+            // Sort: reachable territories first, then alphabetically by name.
             zones.Sort((a, b) =>
             {
-                var aeA = aetheryteTerritories.Contains(a.TerritoryTypeId) ? 0 : 1;
-                var aeB = aetheryteTerritories.Contains(b.TerritoryTypeId) ? 0 : 1;
-                var cmp = aeA.CompareTo(aeB);
+                var reachA = reachableTerritories.Contains(a.TerritoryTypeId) ? 0 : 1;
+                var reachB = reachableTerritories.Contains(b.TerritoryTypeId) ? 0 : 1;
+                var cmp = reachA.CompareTo(reachB);
                 return cmp != 0 ? cmp : string.Compare(a.ZoneName, b.ZoneName, StringComparison.CurrentCulture);
             });
         }
