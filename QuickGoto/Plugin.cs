@@ -43,6 +43,8 @@ public sealed class Plugin : IDalamudPlugin
     public MainWindow MainWindow { get; }
     public QuickBarWindow QuickBarWindow { get; }
 
+    private DateTime _lastLotteryScanUtc = DateTime.MinValue;
+
     public Plugin(
         IDalamudPluginInterface pluginInterface,
         IFramework framework,
@@ -91,6 +93,11 @@ public sealed class Plugin : IDalamudPlugin
             {
                 MainWindow.IsOpen = true;
                 MainWindow.OpenEditForEntry(entry);
+            },
+            () =>
+            {
+                MainWindow.IsOpen = true;
+                MainWindow.OpenLotterySetupModal();
             });
         WindowSystem.AddWindow(MainWindow);
         WindowSystem.AddWindow(QuickBarWindow);
@@ -174,6 +181,19 @@ public sealed class Plugin : IDalamudPlugin
         try
         {
             Engine.Update();
+
+            var now = DateTime.UtcNow;
+            if ((now - _lastLotteryScanUtc).TotalSeconds >= 0.6)
+            {
+                _lastLotteryScanUtc = now;
+                if (Interaction.IsPlayerAvailable() &&
+                    Interaction.TryRefreshLotteryPlotFromUi(Configuration, ZoneResolver, Lifestream, out var lotteryMsg) &&
+                    !string.IsNullOrEmpty(lotteryMsg))
+                {
+                    MainWindow.ShowExternalFeedback(lotteryMsg);
+                    QuickBarWindow.ShowExternalFeedback(lotteryMsg);
+                }
+            }
         }
         catch (Exception ex)
         {

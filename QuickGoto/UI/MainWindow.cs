@@ -60,6 +60,15 @@ public sealed class MainWindow : Window
     // Edit modal, drag-drop, collapse & splitter state
     private WaypointEntry? _editingEntry;
     private bool _openEditPopupPending;
+    private bool _openLotteryPopupPending;
+    private uint _lotTerritoryId = 339;
+    private int _lotWard = 1;
+    private int _lotPlot = 1;
+    private bool _lotSubdivision;
+    private bool _lotAutoInteract = true;
+    private string _lotSizeLabel = string.Empty;
+    private string _lotTicketNumber = string.Empty;
+    private string _lotUsageLabel = string.Empty;
     private bool _splitterDragging;
     private string? _draggingEntryId;
     private bool _isCollapsed;
@@ -252,6 +261,7 @@ public sealed class MainWindow : Window
         DrawLogSplitter(maxLogH);
         DrawLogsCard(effectiveLogH);
         DrawEditModal();
+        DrawLotterySetupModal();
         DrawFeedbackBanner();
     }
 
@@ -265,6 +275,48 @@ public sealed class MainWindow : Window
     public void ShowExternalFeedback(string message, bool isError = false)
     {
         SetFeedback(message, isError);
+    }
+
+    public void OpenLotterySetupModal()
+    {
+        var lot = _config.ActiveLotteryPlot;
+        if (lot is { IsConfigured: true })
+        {
+            _lotTerritoryId = lot.TerritoryTypeId;
+            _lotWard = lot.Ward;
+            _lotPlot = lot.Plot;
+            _lotSubdivision = lot.Plot > 0 ? lot.Plot > 30 : lot.Subdivision;
+            _lotAutoInteract = lot.AutoInteractPlacard;
+            _lotSizeLabel = lot.SizeLabel;
+            _lotTicketNumber = lot.TicketNumber;
+            _lotUsageLabel = lot.UsageLabel;
+        }
+        else if (_interaction.TryReadActiveLotteryFromOpenAddons(out var parsed) && parsed != null)
+        {
+            _lotTerritoryId = parsed.TerritoryTypeId;
+            _lotWard = parsed.Ward;
+            _lotPlot = parsed.Plot;
+            _lotSubdivision = parsed.Plot > 0 ? parsed.Plot > 30 : parsed.Subdivision;
+            _lotAutoInteract = true;
+            _lotSizeLabel = parsed.SizeLabel;
+            _lotTicketNumber = parsed.TicketNumber;
+            _lotUsageLabel = parsed.UsageLabel;
+        }
+        else
+        {
+            var currTerr = _interaction.GetCurrentTerritoryId();
+            _lotTerritoryId = ZoneResolver.IsResidentialTerritory(currTerr) ? currTerr : 339;
+            var currWard = ZoneResolver.IsResidentialTerritory(currTerr) ? _interaction.GetCurrentHousingWard() : 0;
+            _lotWard = currWard > 0 ? currWard : 1;
+            _lotSubdivision = currWard > 0 && _interaction.IsInHousingSubdivision();
+            _lotPlot = _lotSubdivision ? 31 : 1;
+            _lotAutoInteract = true;
+            _lotSizeLabel = string.Empty;
+            _lotTicketNumber = string.Empty;
+            _lotUsageLabel = string.Empty;
+        }
+
+        _openLotteryPopupPending = true;
     }
 
     private static bool DrawHeaderThemeButton()
@@ -428,7 +480,17 @@ public sealed class MainWindow : Window
 
     private void DrawStatusStripCard()
     {
-        var statusCardH = ImGui.GetFrameHeight() + ImGui.GetTextLineHeightWithSpacing() + 26f;
+        var framePadX = ImGui.GetStyle().FramePadding.X;
+        var personalBtnW = ImGui.CalcTextSize("个人房屋").X + framePadX * 2f + 4f;
+        var fcBtnW = ImGui.CalcTextSize("部队房屋").X + framePadX * 2f + 4f;
+        var lotteryBtnW = ImGui.CalcTextSize("抽选房屋").X + framePadX * 2f + 4f;
+        var barBtnLabel = _config.ShowQuickBar ? "隐藏悬浮栏" : "显示悬浮栏";
+        var barBtnW = ImGui.CalcTextSize(barBtnLabel).X + framePadX * 2f + 2f;
+        var stopBtnW = MathF.Max(82f, ImGui.CalcTextSize("停止导航").X + framePadX * 2f + 6f);
+        var rightTotalW = personalBtnW + 6f + fcBtnW + 6f + lotteryBtnW + 6f + barBtnW + 6f + stopBtnW;
+        var wrapButtons = ImGui.GetContentRegionAvail().X < rightTotalW + 205f;
+        var statusCardH = ImGui.GetFrameHeight() + ImGui.GetTextLineHeightWithSpacing() + 26f +
+                          (wrapButtons ? ImGui.GetFrameHeight() + ImGui.GetStyle().ItemSpacing.Y : 0f);
         if (QgTheme.BeginCard("##QG_StatusCard", height: statusCardH))
         {
             ImGui.SetWindowFontScale(_config.UiFontScale);
@@ -475,15 +537,17 @@ public sealed class MainWindow : Window
                 withDot: true,
                 alignHeight: frameH);
 
-            var framePadX = ImGui.GetStyle().FramePadding.X;
-            var personalBtnW = ImGui.CalcTextSize("个人房屋").X + framePadX * 2f + 4f;
-            var fcBtnW = ImGui.CalcTextSize("部队房屋").X + framePadX * 2f + 4f;
-            var barBtnLabel = _config.ShowQuickBar ? "隐藏悬浮栏" : "显示悬浮栏";
-            var barBtnW = ImGui.CalcTextSize(barBtnLabel).X + framePadX * 2f + 2f;
-            var stopBtnW = MathF.Max(88f, ImGui.CalcTextSize("停止导航").X + framePadX * 2f + 6f);
-            var rightTotalW = personalBtnW + 6f + fcBtnW + 6f + barBtnW + 6f + stopBtnW;
+            if (wrapButtons)
+            {
+                ImGui.SetCursorPosX(ImGui.GetWindowContentRegionMax().X - rightTotalW > ImGui.GetCursorPosX()
+                    ? ImGui.GetWindowContentRegionMax().X - rightTotalW
+                    : ImGui.GetCursorPosX());
+            }
+            else
+            {
+                ImGui.SameLine(MathF.Max(ImGui.GetCursorPosX() + 8f, ImGui.GetWindowContentRegionMax().X - rightTotalW));
+            }
 
-            ImGui.SameLine(MathF.Max(ImGui.GetCursorPosX() + 8f, ImGui.GetWindowContentRegionMax().X - rightTotalW));
             if (QgTheme.DrawSemanticButton(
                     "个人房屋##QG_TopPersonal",
                     QgTheme.BgCardAlt,
@@ -516,6 +580,9 @@ public sealed class MainWindow : Window
             {
                 ImGui.SetTooltip("直接调用游戏自带传送前往部队房屋");
             }
+
+            ImGui.SameLine(0, 6f);
+            DrawTopLotteryButton(lotteryBtnW, frameH);
 
             ImGui.SameLine(0, 6f);
             if (ImGui.Button(barBtnLabel, new Vector2(barBtnW, frameH)))
@@ -562,6 +629,100 @@ public sealed class MainWindow : Window
         if (!string.IsNullOrEmpty(_feedbackMessage) && DateTime.UtcNow < _feedbackUntilUtc)
         {
             QgTheme.DrawFloatingToast(_feedbackMessage, _feedbackColor);
+        }
+    }
+
+    private void DrawTopLotteryButton(float btnW, float btnH)
+    {
+        var lot = _config.ActiveLotteryPlot;
+        var hasLot = lot is { IsConfigured: true };
+        var borderCol = hasLot
+            ? new Vector4(QgTheme.Amber.X, QgTheme.Amber.Y, QgTheme.Amber.Z, 0.80f)
+            : QgTheme.CyanBorder;
+        var bgCol = hasLot ? QgTheme.CyanSoft : QgTheme.BgCardAlt;
+
+        if (QgTheme.DrawSemanticButton(
+                "抽选房屋##QG_TopLottery",
+                bgCol,
+                QgTheme.CyanHover,
+                borderCol,
+                new Vector2(btnW, btnH)))
+        {
+            if (hasLot)
+            {
+                var ok = _engine.TryNavigateToLotteryPlot(out var msg);
+                SetFeedback(msg, isError: !ok);
+            }
+            else
+            {
+                OpenLotterySetupModal();
+            }
+        }
+
+        if (ImGui.BeginPopupContextItem("##QG_TopLotteryCtx"))
+        {
+            ImGui.SetWindowFontScale(_config.UiFontScale);
+            if (hasLot && ImGui.MenuItem("立刻前往"))
+            {
+                var ok = _engine.TryNavigateToLotteryPlot(out var msg);
+                SetFeedback(msg, isError: !ok);
+            }
+
+            if (ImGui.MenuItem("设置 / 编辑抽选房屋"))
+            {
+                OpenLotterySetupModal();
+            }
+
+            if (ImGui.MenuItem("从游戏抽选窗口读取"))
+            {
+                var ok = _engine.TryRefreshLotteryFromUi(out var msg);
+                SetFeedback(msg, isError: !ok);
+            }
+
+            if (hasLot)
+            {
+                ImGui.Separator();
+                ImGui.PushStyleColor(ImGuiCol.Text, QgTheme.Rose);
+                var clearClicked = ImGui.MenuItem("清除记录");
+                ImGui.PopStyleColor();
+                if (clearClicked)
+                {
+                    _config.ActiveLotteryPlot = null;
+                    _config.Save();
+                    SetFeedback("已清除抽选房屋记录。");
+                }
+            }
+
+            ImGui.EndPopup();
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.BeginTooltip();
+            ImGui.SetWindowFontScale(_config.UiFontScale);
+            if (hasLot && lot != null)
+            {
+                var divText = (lot.Plot > 0 ? lot.Plot > 30 : lot.Subdivision) ? "扩建区 (31-60号)" : "主区 (1-30号)";
+                ImGui.TextUnformatted(_resolver.FormatLotteryPlotLabel(lot));
+                QgTheme.DrawColoredText(QgTheme.Amber, divText);
+                if (!string.IsNullOrWhiteSpace(lot.TicketNumber))
+                {
+                    QgTheme.DrawColoredText(QgTheme.TextMuted, $"号码凭证：{lot.TicketNumber}");
+                }
+
+                if (!string.IsNullOrWhiteSpace(lot.UsageLabel))
+                {
+                    QgTheme.DrawColoredText(QgTheme.TextMuted, $"土地用途：{lot.UsageLabel}");
+                }
+            }
+            else
+            {
+                ImGui.TextUnformatted("未设置抽选房屋");
+                QgTheme.DrawColoredText(QgTheme.TextMuted, "打开游戏内「土地抽选状况确认」可自动读取");
+            }
+
+            QgTheme.DrawColoredText(QgTheme.TextDim, hasLot ? "左键前往 · 右键设置/编辑" : "左键打开设置 · 右键更多");
+            ImGui.EndTooltip();
         }
     }
 
@@ -2730,6 +2891,242 @@ public sealed class MainWindow : Window
         }
 
         ImGui.EndPopup();
+    }
+
+    private static readonly (uint TerritoryId, string Label)[] ResidentialDistricts =
+    [
+        (339, "海雾村"),
+        (340, "薰衣草苗圃"),
+        (341, "高脚孤丘"),
+        (641, "白银乡"),
+        (979, "穹顶皓天"),
+    ];
+
+    private void DrawLotterySetupModal()
+    {
+        if (_openLotteryPopupPending)
+        {
+            ImGui.OpenPopup("设置正在抽选的房屋###QG_LotteryModal");
+            _openLotteryPopupPending = false;
+        }
+
+        var open = true;
+        if (!ImGui.BeginPopupModal("设置正在抽选的房屋###QG_LotteryModal", ref open, ImGuiWindowFlags.AlwaysAutoResize))
+        {
+            return;
+        }
+
+        ImGui.SetWindowFontScale(_config.UiFontScale);
+
+        var currentDistLabel = ResidentialDistricts.FirstOrDefault(d => d.TerritoryId == _lotTerritoryId).Label ?? "海雾村";
+        ImGui.SetNextItemWidth(220f);
+        if (ImGui.BeginCombo("住宅区##LotDist", currentDistLabel))
+        {
+            ImGui.SetWindowFontScale(_config.UiFontScale);
+            foreach (var (terrId, label) in ResidentialDistricts)
+            {
+                if (ImGui.Selectable(label, _lotTerritoryId == terrId))
+                {
+                    _lotTerritoryId = terrId;
+                }
+            }
+
+            ImGui.EndCombo();
+        }
+
+        ImGui.SetNextItemWidth(130f);
+        if (ImGui.InputInt("小区号 (1-30)##LotWard", ref _lotWard))
+        {
+            _lotWard = Math.Clamp(_lotWard, 1, 30);
+        }
+
+        var isSub = _lotSubdivision;
+        if (QgTheme.DrawSemanticButton(
+                "主区 (1-30号)##LotMainDiv",
+                !isSub ? QgTheme.CyanBg : QgTheme.BgCardAlt,
+                QgTheme.CyanHover,
+                !isSub ? QgTheme.CyanBright : QgTheme.BorderCard,
+                new Vector2(128f, 0f)))
+        {
+            _lotSubdivision = false;
+            if (_lotPlot is >= 31 and <= 60)
+            {
+                _lotPlot -= 30;
+            }
+        }
+
+        ImGui.SameLine(0, 8f);
+        if (QgTheme.DrawSemanticButton(
+                "扩建区 (31-60号)##LotSubDiv",
+                isSub ? QgTheme.CyanBg : QgTheme.BgCardAlt,
+                QgTheme.CyanHover,
+                isSub ? QgTheme.CyanBright : QgTheme.BorderCard,
+                new Vector2(138f, 0f)))
+        {
+            _lotSubdivision = true;
+            if (_lotPlot is >= 1 and <= 30)
+            {
+                _lotPlot += 30;
+            }
+        }
+
+        ImGui.SetNextItemWidth(130f);
+        if (ImGui.InputInt("房号 (0=仅到该区水晶, 1-60)##LotPlot", ref _lotPlot))
+        {
+            _lotPlot = Math.Clamp(_lotPlot, 0, 60);
+            if (_lotPlot > 0)
+            {
+                _lotSubdivision = _lotPlot > 30;
+            }
+        }
+
+        DrawLotterySetupModalFooter();
+        ImGui.EndPopup();
+    }
+
+    private void DrawLotterySetupModalFooter()
+    {
+        ImGui.BeginDisabled(_lotPlot <= 0);
+        ImGui.Checkbox("到达后自动交互门牌##LotAutoInteract", ref _lotAutoInteract);
+        ImGui.EndDisabled();
+
+        if (ImGui.Button("从抽选弹窗自动读取##LotReadUi"))
+        {
+            if (_interaction.TryReadActiveLotteryFromOpenAddons(out var parsed) && parsed != null)
+            {
+                _lotTerritoryId = parsed.TerritoryTypeId;
+                _lotWard = parsed.Ward;
+                _lotPlot = parsed.Plot;
+                _lotSubdivision = parsed.Plot > 0 ? parsed.Plot > 30 : parsed.Subdivision;
+                _lotSizeLabel = parsed.SizeLabel;
+                _lotTicketNumber = parsed.TicketNumber;
+                _lotUsageLabel = parsed.UsageLabel;
+                SetFeedback($"已读取：{parsed.Ward}区 {(parsed.Subdivision ? "扩建区" : "主区")} {parsed.Plot}号");
+            }
+            else
+            {
+                SetFeedback("未检测到打开的「土地抽选状况确认」窗口。", isError: true);
+            }
+        }
+
+        ImGui.SameLine(0, 6f);
+        if (ImGui.Button("读取当前所在小区##LotReadCurr"))
+        {
+            var currTerr = _interaction.GetCurrentTerritoryId();
+            var currWard = ZoneResolver.IsResidentialTerritory(currTerr) ? _interaction.GetCurrentHousingWard() : 0;
+            if (currWard > 0)
+            {
+                _lotTerritoryId = currTerr;
+                _lotWard = currWard;
+                _lotSubdivision = _interaction.IsInHousingSubdivision();
+                if (_lotPlot > 0)
+                {
+                    if (_lotSubdivision && _lotPlot <= 30)
+                    {
+                        _lotPlot += 30;
+                    }
+                    else if (!_lotSubdivision && _lotPlot > 30)
+                    {
+                        _lotPlot -= 30;
+                    }
+                }
+            }
+            else
+            {
+                SetFeedback("当前不在住宅区小区内。", isError: true);
+            }
+        }
+
+        var preview = new SavedLotteryPlot
+        {
+            TerritoryTypeId = _lotTerritoryId,
+            Ward = Math.Clamp(_lotWard, 1, 30),
+            Plot = Math.Clamp(_lotPlot, 0, 60),
+            Subdivision = _lotPlot > 0 ? _lotPlot > 30 : _lotSubdivision,
+            SizeLabel = _lotSizeLabel,
+        };
+        QgTheme.DrawColoredText(QgTheme.Amber, $"预览：{_resolver.FormatLotteryPlotLabel(preview)}");
+        if (!string.IsNullOrWhiteSpace(_lotTicketNumber) || !string.IsNullOrWhiteSpace(_lotUsageLabel))
+        {
+            var extra = string.Join("  ·  ", new[]
+            {
+                string.IsNullOrWhiteSpace(_lotTicketNumber) ? null : $"号码凭证：{_lotTicketNumber}",
+                string.IsNullOrWhiteSpace(_lotUsageLabel) ? null : $"土地用途：{_lotUsageLabel}",
+            }.Where(static s => s != null));
+            QgTheme.DrawColoredText(QgTheme.TextMuted, extra);
+        }
+
+        ImGui.Separator();
+        if (QgTheme.DrawSemanticButton("保存并立即前往##LotSaveGo", QgTheme.CyanBg, QgTheme.CyanHover, QgTheme.CyanBorder, new Vector2(128f, 0f)))
+        {
+            SaveLotteryModalSelection();
+            var ok = _engine.TryNavigateToLotteryPlot(out var msg);
+            SetFeedback(msg, isError: !ok);
+            ImGui.CloseCurrentPopup();
+        }
+
+        ImGui.SameLine(0, 6f);
+        if (ImGui.Button("仅保存##LotSave", new Vector2(76f, 0f)))
+        {
+            SaveLotteryModalSelection();
+            ImGui.CloseCurrentPopup();
+        }
+
+        if (_config.ActiveLotteryPlot is { IsConfigured: true })
+        {
+            ImGui.SameLine(0, 6f);
+            if (QgTheme.DrawSemanticButton("清除记录##LotClear", QgTheme.RoseBg, QgTheme.RoseHover, QgTheme.Rose, new Vector2(84f, 0f)))
+            {
+                _config.ActiveLotteryPlot = null;
+                _config.Save();
+                SetFeedback("已清除抽选房屋记录。");
+                ImGui.CloseCurrentPopup();
+            }
+        }
+
+        ImGui.SameLine(0, 6f);
+        if (ImGui.Button("取消##LotCancel", new Vector2(70f, 0f)))
+        {
+            ImGui.CloseCurrentPopup();
+        }
+    }
+
+    private void SaveLotteryModalSelection()
+    {
+        var ward = Math.Clamp(_lotWard, 1, 30);
+        var plot = Math.Clamp(_lotPlot, 0, 60);
+        var subdivision = plot > 0 ? plot > 30 : _lotSubdivision;
+        var saved = new SavedLotteryPlot
+        {
+            TerritoryTypeId = _lotTerritoryId,
+            Ward = ward,
+            Plot = plot,
+            Subdivision = subdivision,
+            SizeLabel = _lotSizeLabel,
+            TicketNumber = _lotTicketNumber,
+            UsageLabel = _lotUsageLabel,
+            AutoInteractPlacard = _lotAutoInteract,
+        };
+
+        if (plot is >= 1 and <= 60)
+        {
+            var entrance = _lifestream.GetPlotEntrance(_lotTerritoryId, plot - 1);
+            if (entrance.HasValue)
+            {
+                var pos = entrance.Value;
+                var (mapX, mapY) = _resolver.WorldToMapCoords(_lotTerritoryId, pos.X, pos.Z);
+                saved.WorldX = pos.X;
+                saved.WorldY = pos.Y;
+                saved.WorldZ = pos.Z;
+                saved.MapX = mapX;
+                saved.MapY = mapY;
+                saved.HasWorldPosition = true;
+            }
+        }
+
+        _config.ActiveLotteryPlot = saved;
+        _config.Save();
+        SetFeedback($"已保存抽选房屋：{_resolver.FormatLotteryPlotLabel(saved)}");
     }
 
     private void RecordCurrentPositionAsEstate(EstateKind kind)

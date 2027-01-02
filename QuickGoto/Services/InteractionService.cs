@@ -1,17 +1,21 @@
 using System.Numerics;
+using System.Text.RegularExpressions;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Keys;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Memory;
 using Dalamud.Plugin.Services;
 using ECommons.DalamudServices;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Component.GUI;
 using QuickGoto.Data;
+using QuickGoto.IPC;
 using CsGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 
 namespace QuickGoto.Services;
@@ -35,6 +39,26 @@ public sealed unsafe class InteractionService
     private const uint MountRouletteGeneralActionId = 9;
     private const uint FlyingMountRouletteGeneralActionId = 24;
     private const uint DismountGeneralActionId = 23;
+
+    private static readonly Regex LotteryCnWardPlotRegex = new(
+        @"第\s*(\d{1,2})\s*区\s*(?:(?:扩建区|扩展区)\s*)?(\d{1,2})\s*号",
+        RegexOptions.Compiled);
+
+    private static readonly Regex LotteryEnWardPlotRegex = new(
+        @"Ward\s*(\d{1,2})\s*,?\s*Plot\s*(\d{1,2})",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex LotterySizeRegex = new(
+        @"[\[【]([大中小SML])[\]】]",
+        RegexOptions.Compiled);
+
+    private static readonly Regex LotteryTicketRegex = new(
+        @"号码凭证[：:]\s*(\d+号?)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex LotteryUsageRegex = new(
+        @"土地用途[：:]\s*([^\r\n\s]+)",
+        RegexOptions.Compiled);
 
     private readonly IClientState _clientState;
     private readonly IObjectTable _objectTable;
@@ -377,9 +401,16 @@ public sealed unsafe class InteractionService
                 }
                 else if (!string.IsNullOrWhiteSpace(entry.TargetObjectName))
                 {
-                    var objName = obj.Name.TextValue?.Trim();
-                    if (string.Equals(objName, entry.TargetObjectName.Trim(), StringComparison.OrdinalIgnoreCase) &&
-                        dist < bestNameDist)
+                    var objName = obj.Name.TextValue?.Trim() ?? string.Empty;
+                    var wanted = entry.TargetObjectName.Trim();
+                    var isPlacardTarget = string.Equals(wanted, "门牌", StringComparison.OrdinalIgnoreCase) ||
+                                          string.Equals(wanted, "Placard", StringComparison.OrdinalIgnoreCase);
+                    var nameMatches = string.Equals(objName, wanted, StringComparison.OrdinalIgnoreCase) ||
+                                      (isPlacardTarget &&
+                                       (string.Equals(objName, "门牌", StringComparison.OrdinalIgnoreCase) ||
+                                        string.Equals(objName, "Placard", StringComparison.OrdinalIgnoreCase) ||
+                                        objName.Contains("门牌", StringComparison.OrdinalIgnoreCase)));
+                    if (nameMatches && dist < bestNameDist)
                     {
                         bestNameDist = dist;
                         bestByName = obj;
@@ -494,5 +525,240 @@ public sealed unsafe class InteractionService
             _log.Error(ex, "Dismount failed.");
             return false;
         }
+    }
+
+    public bool TryReadActiveLotteryFromOpenAddons(out SavedLotteryPlot? parsed)
+    {
+        parsed = null;
+        try
+        {
+            var mgr = RaptureAtkUnitManager.Instance();
+            if (mgr == null)
+            {
+                return false;
+            }
+
+            var lines = new List<string>(32);
+            foreach (var ptr in mgr->AllLoadedUnitsList.Entries)
+            {
+                var addon = ptr.Value;
+                if (addon == null || !addon->IsVisible || addon->UldManager.NodeList == null)
+                {
+                    continue;
+                }
+
+                lines.Clear();
+                CollectVisibleTextNodes(&addon->UldManager, lines, depth: 0, maxDepth: 5);
+                if (lines.Count == 0)
+                {
+                    continue;
+                }
+
+                var combined = string.Join("\n", lines);
+                if (TryParseLotteryText(combined, out parsed))
+                {
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "TryReadActiveLotteryFromOpenAddons failed.");
+        }
+
+        return false;
+    }
+
+    private static void CollectVisibleTextNodes(AtkUldManager* uld, List<string> lines, int depth, int maxDepth)
+    {
+        if (uld == null || depth > maxDepth || uld->NodeList == null)
+        {
+            return;
+        }
+
+        var count = uld->NodeListCount;
+        for (var i = 0; i < count; i++)
+        {
+            var node = uld->NodeList[i];
+            if (node == null || !node->IsVisible())
+            {
+                continue;
+            }
+
+            if (node->Type == NodeType.Text)
+            {
+                var textNode = (AtkTextNode*)node;
+                var strPtr = textNode->NodeText.StringPtr.Value;
+                if (strPtr != null)
+                {
+                    var text = MemoryHelper.ReadSeStringNullTerminated((nint)strPtr).TextValue?.Trim();
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        lines.Add(text);
+                    }
+                }
+
+                continue;
+            }
+
+            if (depth < maxDepth && (int)node->Type >= 1000)
+            {
+                var compNode = (AtkComponentNode*)node;
+                if (compNode->Component != null)
+                {
+                    CollectVisibleTextNodes(&compNode->Component->UldManager, lines, depth + 1, maxDepth);
+                }
+            }
+        }
+    }
+
+    private static bool TryParseLotteryText(string combined, out SavedLotteryPlot? parsed)
+    {
+        parsed = null;
+        if (string.IsNullOrWhiteSpace(combined))
+        {
+            return false;
+        }
+
+        var isLotteryAddon = combined.Contains("土地抽选状况确认", StringComparison.Ordinal) ||
+                             combined.Contains("自身参加的抽选", StringComparison.Ordinal) ||
+                             combined.Contains("Lottery Status", StringComparison.OrdinalIgnoreCase);
+        if (!isLotteryAddon)
+        {
+            return false;
+        }
+
+        if (combined.Contains("没有参加", StringComparison.Ordinal) ||
+            combined.Contains("未参加", StringComparison.Ordinal) ||
+            combined.Contains("没有正在参加", StringComparison.Ordinal) ||
+            combined.Contains("not entered", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("have not entered", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        uint territoryId = 0;
+        if (combined.Contains("海雾村", StringComparison.Ordinal) || combined.Contains("Mist", StringComparison.OrdinalIgnoreCase))
+        {
+            territoryId = 339;
+        }
+        else if (combined.Contains("薰衣草苗圃", StringComparison.Ordinal) || combined.Contains("Lavender Beds", StringComparison.OrdinalIgnoreCase))
+        {
+            territoryId = 340;
+        }
+        else if (combined.Contains("高脚孤丘", StringComparison.Ordinal) || combined.Contains("Goblet", StringComparison.OrdinalIgnoreCase))
+        {
+            territoryId = 341;
+        }
+        else if (combined.Contains("白银乡", StringComparison.Ordinal) || combined.Contains("Shirogane", StringComparison.OrdinalIgnoreCase))
+        {
+            territoryId = 641;
+        }
+        else if (combined.Contains("穹顶皓天", StringComparison.Ordinal) || combined.Contains("Empyreum", StringComparison.OrdinalIgnoreCase))
+        {
+            territoryId = 979;
+        }
+
+        if (territoryId == 0)
+        {
+            return false;
+        }
+
+        var m = LotteryCnWardPlotRegex.Match(combined);
+        if (!m.Success)
+        {
+            m = LotteryEnWardPlotRegex.Match(combined);
+        }
+
+        if (!m.Success ||
+            !int.TryParse(m.Groups[1].ValueSpan, out var ward) ||
+            !int.TryParse(m.Groups[2].ValueSpan, out var plot) ||
+            ward is < 1 or > 30 ||
+            plot is < 1 or > 60)
+        {
+            return false;
+        }
+
+        var sizeMatch = LotterySizeRegex.Match(combined);
+        var ticketMatch = LotteryTicketRegex.Match(combined);
+        var usageMatch = LotteryUsageRegex.Match(combined);
+        parsed = new SavedLotteryPlot
+        {
+            TerritoryTypeId = territoryId,
+            Ward = ward,
+            Plot = plot,
+            Subdivision = plot > 30,
+            SizeLabel = sizeMatch.Success ? sizeMatch.Groups[1].Value.Trim() : string.Empty,
+            TicketNumber = ticketMatch.Success ? ticketMatch.Groups[1].Value.Trim() : string.Empty,
+            UsageLabel = usageMatch.Success ? usageMatch.Groups[1].Value.Trim() : string.Empty,
+            AutoInteractPlacard = true,
+        };
+        return true;
+    }
+
+    public bool TryRefreshLotteryPlotFromUi(
+        Configuration config,
+        ZoneResolver resolver,
+        LifestreamIpc lifestream,
+        out string? feedbackMessage)
+    {
+        feedbackMessage = null;
+        if (!TryReadActiveLotteryFromOpenAddons(out var parsed) || parsed == null)
+        {
+            return false;
+        }
+
+        var existing = config.ActiveLotteryPlot;
+        var autoInteract = existing?.AutoInteractPlacard ?? true;
+        var metaChanged = existing == null ||
+                          existing.TerritoryTypeId != parsed.TerritoryTypeId ||
+                          existing.Ward != parsed.Ward ||
+                          existing.Plot != parsed.Plot ||
+                          existing.Subdivision != parsed.Subdivision ||
+                          !string.Equals(existing.SizeLabel, parsed.SizeLabel, StringComparison.Ordinal) ||
+                          !string.Equals(existing.TicketNumber, parsed.TicketNumber, StringComparison.Ordinal) ||
+                          !string.Equals(existing.UsageLabel, parsed.UsageLabel, StringComparison.Ordinal);
+
+        var saved = metaChanged ? parsed.Clone() : existing!;
+        saved.AutoInteractPlacard = autoInteract;
+
+        var coordsUpdated = false;
+        if ((metaChanged || !saved.HasWorldPosition) && saved.Plot is >= 1 and <= 60)
+        {
+            var entrance = lifestream.GetPlotEntrance(saved.TerritoryTypeId, saved.Plot - 1);
+            if (entrance.HasValue)
+            {
+                var pos = entrance.Value;
+                var (mapX, mapY) = resolver.WorldToMapCoords(saved.TerritoryTypeId, pos.X, pos.Z);
+                saved.WorldX = pos.X;
+                saved.WorldY = pos.Y;
+                saved.WorldZ = pos.Z;
+                saved.MapX = mapX;
+                saved.MapY = mapY;
+                saved.HasWorldPosition = true;
+                coordsUpdated = true;
+            }
+            else if (metaChanged)
+            {
+                saved.WorldX = 0f;
+                saved.WorldY = 0f;
+                saved.WorldZ = 0f;
+                saved.MapX = 0f;
+                saved.MapY = 0f;
+                saved.HasWorldPosition = false;
+            }
+        }
+
+        if (metaChanged || coordsUpdated)
+        {
+            config.ActiveLotteryPlot = saved;
+            config.Save();
+            if (metaChanged)
+            {
+                feedbackMessage = $"已自动读取抽选房屋：{resolver.FormatLotteryPlotLabel(saved)}";
+            }
+        }
+
+        return true;
     }
 }

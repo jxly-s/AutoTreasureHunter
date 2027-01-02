@@ -17,6 +17,7 @@ public sealed class QuickBarWindow : Window
     private readonly InteractionService _interaction;
     private readonly Action _openMainWindow;
     private readonly Action<WaypointEntry> _editEntry;
+    private readonly Action _openLotterySetup;
     private string _activeGroup = AllGroupsLabel;
     private string _feedbackMessage = string.Empty;
     private Vector4 _feedbackColor = QgTheme.Emerald;
@@ -29,7 +30,8 @@ public sealed class QuickBarWindow : Window
         NavigationEngine engine,
         InteractionService interaction,
         Action openMainWindow,
-        Action<WaypointEntry> editEntry)
+        Action<WaypointEntry> editEntry,
+        Action openLotterySetup)
         : base("QuickGotoBar###QuickGotoBar")
     {
         _config = config;
@@ -38,6 +40,7 @@ public sealed class QuickBarWindow : Window
         _interaction = interaction;
         _openMainWindow = openMainWindow;
         _editEntry = editEntry;
+        _openLotterySetup = openLotterySetup;
 
         SizeConstraints = new WindowSizeConstraints
         {
@@ -265,7 +268,7 @@ public sealed class QuickBarWindow : Window
             ImGui.SetTooltip("收藏大地图插旗点");
         }
 
-        var estateBtnW = MathF.Max(56f, (avail - 4f) / 2f);
+        var estateBtnW = MathF.Max(52f, (avail - 8f) / 3f);
         var estateBtnH = MathF.Max(26f, ImGui.GetFrameHeight());
         if (QgTheme.DrawSemanticButton(
                 "个人房屋##QB_PersonalEstate",
@@ -299,6 +302,9 @@ public sealed class QuickBarWindow : Window
         {
             ImGui.SetTooltip("直接调用游戏自带传送前往部队房屋");
         }
+
+        ImGui.SameLine(0, 4f);
+        DrawLotteryShortcutButton(estateBtnW, estateBtnH);
 
         if (_config.QuickBarShowGroupTabs && _config.Groups.Count > 0)
         {
@@ -590,6 +596,102 @@ public sealed class QuickBarWindow : Window
         _config.Entries.Insert(dstIdx, item);
         _config.Save();
         return true;
+    }
+
+    public void ShowExternalFeedback(string message, bool isError = false) => SetFeedback(message, isError);
+
+    private void DrawLotteryShortcutButton(float btnW, float btnH)
+    {
+        var lot = _config.ActiveLotteryPlot;
+        var hasLot = lot is { IsConfigured: true };
+        var borderCol = hasLot
+            ? new Vector4(QgTheme.Amber.X, QgTheme.Amber.Y, QgTheme.Amber.Z, 0.80f)
+            : QgTheme.CyanBorder;
+        var bgCol = hasLot ? QgTheme.CyanSoft : QgTheme.BgCardAlt;
+
+        if (QgTheme.DrawSemanticButton(
+                "抽选房屋##QB_LotteryEstate",
+                bgCol,
+                QgTheme.CyanHover,
+                borderCol,
+                new Vector2(btnW, btnH)))
+        {
+            if (hasLot)
+            {
+                var ok = _engine.TryNavigateToLotteryPlot(out var msg);
+                SetFeedback(msg, isError: !ok);
+            }
+            else
+            {
+                _openLotterySetup();
+            }
+        }
+
+        if (ImGui.BeginPopupContextItem("##QB_LotteryCtx"))
+        {
+            ImGui.SetWindowFontScale(_config.UiFontScale);
+            if (hasLot && ImGui.MenuItem("立刻前往"))
+            {
+                var ok = _engine.TryNavigateToLotteryPlot(out var msg);
+                SetFeedback(msg, isError: !ok);
+            }
+
+            if (ImGui.MenuItem("设置 / 编辑抽选房屋"))
+            {
+                _openLotterySetup();
+            }
+
+            if (ImGui.MenuItem("从游戏抽选窗口读取"))
+            {
+                var ok = _engine.TryRefreshLotteryFromUi(out var msg);
+                SetFeedback(msg, isError: !ok);
+            }
+
+            if (hasLot)
+            {
+                ImGui.Separator();
+                ImGui.PushStyleColor(ImGuiCol.Text, QgTheme.Rose);
+                var clearClicked = ImGui.MenuItem("清除记录");
+                ImGui.PopStyleColor();
+                if (clearClicked)
+                {
+                    _config.ActiveLotteryPlot = null;
+                    _config.Save();
+                    SetFeedback("已清除抽选房屋记录。");
+                }
+            }
+
+            ImGui.EndPopup();
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.BeginTooltip();
+            ImGui.SetWindowFontScale(_config.UiFontScale);
+            if (hasLot && lot != null)
+            {
+                var divText = (lot.Plot > 0 ? lot.Plot > 30 : lot.Subdivision) ? "扩建区 (31-60号)" : "主区 (1-30号)";
+                ImGui.TextUnformatted(_resolver.FormatLotteryPlotLabel(lot));
+                QgTheme.DrawColoredText(QgTheme.Amber, divText);
+                if (!string.IsNullOrWhiteSpace(lot.TicketNumber))
+                {
+                    QgTheme.DrawColoredText(QgTheme.TextMuted, $"号码凭证：{lot.TicketNumber}");
+                }
+
+                if (!string.IsNullOrWhiteSpace(lot.UsageLabel))
+                {
+                    QgTheme.DrawColoredText(QgTheme.TextMuted, $"土地用途：{lot.UsageLabel}");
+                }
+            }
+            else
+            {
+                ImGui.TextUnformatted("未设置抽选房屋");
+                QgTheme.DrawColoredText(QgTheme.TextMuted, "打开游戏内「土地抽选状况确认」可自动读取");
+            }
+
+            QgTheme.DrawColoredText(QgTheme.TextDim, hasLot ? "左键前往 · 右键设置/编辑" : "左键打开设置 · 右键更多");
+            ImGui.EndTooltip();
+        }
     }
 
     private void SetFeedback(string message, bool isError = false)

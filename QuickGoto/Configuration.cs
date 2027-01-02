@@ -109,6 +109,8 @@ public sealed class WaypointEntry
 
     public bool HousingSubdivision { get; set; }
 
+    public int HousingPlot { get; set; }
+
     public WaypointEntry Clone() => new()
     {
         Id = Id,
@@ -132,6 +134,60 @@ public sealed class WaypointEntry
         Notes = Notes,
         HousingWard = HousingWard,
         HousingSubdivision = HousingSubdivision,
+        HousingPlot = HousingPlot,
+    };
+}
+
+public sealed class SavedLotteryPlot
+{
+    public uint TerritoryTypeId { get; set; }
+
+    public int Ward { get; set; }
+
+    public int Plot { get; set; }
+
+    public bool Subdivision { get; set; }
+
+    public string SizeLabel { get; set; } = string.Empty;
+
+    public string TicketNumber { get; set; } = string.Empty;
+
+    public string UsageLabel { get; set; } = string.Empty;
+
+    public bool AutoInteractPlacard { get; set; } = true;
+
+    public float WorldX { get; set; }
+
+    public float WorldY { get; set; }
+
+    public float WorldZ { get; set; }
+
+    public float MapX { get; set; }
+
+    public float MapY { get; set; }
+
+    public bool HasWorldPosition { get; set; }
+
+    [JsonIgnore]
+    public bool IsConfigured =>
+        ZoneResolver.IsResidentialTerritory(TerritoryTypeId) && Ward is >= 1 and <= 30;
+
+    public SavedLotteryPlot Clone() => new()
+    {
+        TerritoryTypeId = TerritoryTypeId,
+        Ward = Ward,
+        Plot = Plot,
+        Subdivision = Subdivision,
+        SizeLabel = SizeLabel,
+        TicketNumber = TicketNumber,
+        UsageLabel = UsageLabel,
+        AutoInteractPlacard = AutoInteractPlacard,
+        WorldX = WorldX,
+        WorldY = WorldY,
+        WorldZ = WorldZ,
+        MapX = MapX,
+        MapY = MapY,
+        HasWorldPosition = HasWorldPosition,
     };
 }
 
@@ -196,6 +252,8 @@ public sealed class Configuration : IPluginConfiguration
     public float EstateShortcutMaxDistance { get; set; } = 120f;
 
     public NavBackendKind NavBackend { get; set; } = NavBackendKind.Auto;
+
+    public SavedLotteryPlot? ActiveLotteryPlot { get; set; }
 
     [JsonIgnore]
     private IDalamudPluginInterface? _pluginInterface;
@@ -274,6 +332,25 @@ public sealed class Configuration : IPluginConfiguration
             entry.TargetObjectName ??= string.Empty;
             entry.Notes ??= string.Empty;
             entry.HousingWard = Math.Clamp(entry.HousingWard, 0, 30);
+            entry.HousingPlot = Math.Clamp(entry.HousingPlot, 0, 60);
+        }
+
+        if (ActiveLotteryPlot != null)
+        {
+            ActiveLotteryPlot.Ward = Math.Clamp(ActiveLotteryPlot.Ward, 0, 30);
+            ActiveLotteryPlot.Plot = Math.Clamp(ActiveLotteryPlot.Plot, 0, 60);
+            ActiveLotteryPlot.SizeLabel ??= string.Empty;
+            ActiveLotteryPlot.TicketNumber ??= string.Empty;
+            ActiveLotteryPlot.UsageLabel ??= string.Empty;
+            if (ActiveLotteryPlot.Plot > 0)
+            {
+                ActiveLotteryPlot.Subdivision = ActiveLotteryPlot.Plot > 30;
+            }
+
+            if (!ActiveLotteryPlot.IsConfigured)
+            {
+                ActiveLotteryPlot = null;
+            }
         }
 
         QuickBarColumns = Math.Clamp(QuickBarColumns, 1, 8);

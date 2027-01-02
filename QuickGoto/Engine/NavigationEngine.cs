@@ -530,7 +530,8 @@ public sealed class NavigationEngine
                         _targetWorldPos,
                         entry.HousingWard,
                         entry.HousingSubdivision,
-                        _config);
+                        _config,
+                        entry.HousingPlot);
                 }
 
                 if (resolvedRoute == null)
@@ -910,7 +911,7 @@ public sealed class NavigationEngine
                 return false;
             }
 
-            if (entry.HousingSubdivision && !_interaction.IsInHousingSubdivision())
+            if (_interaction.IsInHousingSubdivision() != entry.HousingSubdivision)
             {
                 return false;
             }
@@ -1063,6 +1064,14 @@ public sealed class NavigationEngine
             return;
         }
 
+        var entry = _activeEntry!;
+        if (IsWardOnlyResidentialEntry(entry) && IsAtDestinationTerritoryAndWard(entry))
+        {
+            var divLabel = entry.HousingSubdivision ? "扩建区" : "主区";
+            StopInternal(silent: false, $"已抵达 {entry.ZoneName} {entry.HousingWard}区 {divLabel}。");
+            return;
+        }
+
         if (!_nav.IsReady())
         {
             var progress = _nav.BuildProgress();
@@ -1086,6 +1095,14 @@ public sealed class NavigationEngine
 
         CheckMountOrNavigate();
     }
+
+    private static bool IsWardOnlyResidentialEntry(WaypointEntry entry) =>
+        ZoneResolver.IsResidentialTerritory(entry.TerritoryTypeId) &&
+        entry.HousingWard > 0 &&
+        entry.HousingPlot == 0 &&
+        !entry.HasExactWorldY &&
+        MathF.Abs(entry.WorldX) < 0.001f &&
+        MathF.Abs(entry.WorldZ) < 0.001f;
 
     private void TickResolvingFloor()
     {
@@ -1715,6 +1732,80 @@ public sealed class NavigationEngine
             message = $"调用游戏传送异常：{ex.Message}";
             return false;
         }
+    }
+
+    public bool TryRefreshLotteryFromUi(out string message)
+    {
+        if (_interaction.TryRefreshLotteryPlotFromUi(_config, _resolver, _lifestream, out var feedback))
+        {
+            var lot = _config.ActiveLotteryPlot;
+            message = !string.IsNullOrEmpty(feedback)
+                ? feedback
+                : lot != null
+                    ? $"已确认抽选房屋：{_resolver.FormatLotteryPlotLabel(lot)}"
+                    : "已读取抽选房屋。";
+            return true;
+        }
+
+        message = "未检测到打开的「土地抽选状况确认」窗口，请先在游戏中打开该窗口。";
+        return false;
+    }
+
+    public bool TryNavigateToLotteryPlot(out string message)
+    {
+        _ = _interaction.TryRefreshLotteryPlotFromUi(_config, _resolver, _lifestream, out _);
+
+        var lot = _config.ActiveLotteryPlot;
+        if (lot is not { IsConfigured: true })
+        {
+            message = "尚未设置抽选房屋（打开游戏内「土地抽选状况确认」即可自动读取，或点此手动设置）。";
+            return false;
+        }
+
+        if (!lot.HasWorldPosition && lot.Plot is >= 1 and <= 60)
+        {
+            var entrance = _lifestream.GetPlotEntrance(lot.TerritoryTypeId, lot.Plot - 1);
+            if (entrance.HasValue)
+            {
+                var pos = entrance.Value;
+                var (mapX, mapY) = _resolver.WorldToMapCoords(lot.TerritoryTypeId, pos.X, pos.Z);
+                lot.WorldX = pos.X;
+                lot.WorldY = pos.Y;
+                lot.WorldZ = pos.Z;
+                lot.MapX = mapX;
+                lot.MapY = mapY;
+                lot.HasWorldPosition = true;
+                _config.Save();
+            }
+        }
+
+        var label = _resolver.FormatLotteryPlotLabel(lot);
+        var subdivision = lot.Plot > 0 ? lot.Plot > 30 : lot.Subdivision;
+        var entry = new WaypointEntry
+        {
+            Name = $"抽选房屋 · {label}",
+            Group = _config.Groups.FirstOrDefault() ?? Configuration.DefaultGroupName,
+            TargetType = lot.Plot > 0 ? WaypointTargetType.NpcOrObject : WaypointTargetType.Coordinate,
+            TerritoryTypeId = lot.TerritoryTypeId,
+            MapId = _resolver.GetZoneByTerritory(lot.TerritoryTypeId)?.MapId ?? 0,
+            ZoneName = _resolver.GetZoneName(lot.TerritoryTypeId),
+            HousingWard = lot.Ward,
+            HousingPlot = lot.Plot,
+            HousingSubdivision = subdivision,
+            WorldX = lot.WorldX,
+            WorldY = lot.WorldY,
+            WorldZ = lot.WorldZ,
+            MapX = lot.MapX,
+            MapY = lot.MapY,
+            HasExactWorldY = lot.HasWorldPosition,
+            PreferFly = false,
+            TargetObjectName = lot.Plot > 0 ? "门牌" : string.Empty,
+            AutoInteract = lot.AutoInteractPlacard && lot.Plot > 0,
+        };
+
+        StartNavigation(entry);
+        message = $"正在前往抽选房屋：{label}";
+        return true;
     }
 
     private float GetEffectiveInteractDistance(IGameObject? target)

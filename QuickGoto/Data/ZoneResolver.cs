@@ -767,6 +767,69 @@ public sealed class ZoneResolver
         return best;
     }
 
+    public string FormatLotteryPlotLabel(SavedLotteryPlot plot)
+    {
+        ArgumentNullException.ThrowIfNull(plot);
+        var zoneName = GetZoneName(plot.TerritoryTypeId);
+        var division = (plot.Plot > 0 ? plot.Plot > 30 : plot.Subdivision) ? "扩建区" : "主区";
+        var baseText = plot.Plot > 0
+            ? $"{zoneName} {plot.Ward}区 {division} {plot.Plot}号"
+            : $"{zoneName} {plot.Ward}区 {division}";
+        return string.IsNullOrWhiteSpace(plot.SizeLabel)
+            ? baseText
+            : $"{baseText} [{plot.SizeLabel.Trim()}]";
+    }
+
+    public string? FindMainDivisionAethernetName(uint territoryId)
+    {
+        if (territoryId == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            var sheet = _dataManager.GetExcelSheet<HousingAethernet>();
+            if (sheet == null)
+            {
+                return null;
+            }
+
+            var rows = new List<HousingAethernet>();
+            foreach (var row in sheet)
+            {
+                if (row.RowId != 0 && row.TerritoryType.RowId == territoryId)
+                {
+                    rows.Add(row);
+                }
+            }
+
+            if (rows.Count == 0)
+            {
+                return null;
+            }
+
+            rows.Sort(static (a, b) => a.Order.CompareTo(b.Order));
+            foreach (var row in rows)
+            {
+                if (row.PlaceName.RowId != 0 && row.PlaceName.IsValid)
+                {
+                    var name = row.PlaceName.Value.Name.ToString();
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        return name.Trim();
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, $"FindMainDivisionAethernetName failed for TerritoryId={territoryId}.");
+        }
+
+        return null;
+    }
+
     public string? FindSubdivisionAethernetName(uint territoryId)
     {
         if (territoryId == 0)
@@ -841,7 +904,8 @@ public sealed class ZoneResolver
         Vector3 targetPos,
         int housingWard = 0,
         bool housingSubdivision = false,
-        Configuration? config = null)
+        Configuration? config = null,
+        int housingPlot = 0)
     {
         if (territoryId == 0)
         {
@@ -876,14 +940,29 @@ public sealed class ZoneResolver
             housingWard is >= 1 and <= 30 &&
             TryGetResidentialKeyword(territoryId, out var kw))
         {
-            var housingCmd = $"{kw} w{housingWard}";
-            if (housingSubdivision)
+            string housingCmd;
+            string desc;
+            if (housingPlot is >= 1 and <= 60)
+            {
+                housingCmd = $"{kw} w{housingWard} p{housingPlot}";
+                var divLabel = housingPlot > 30 ? "扩建区" : "主区";
+                desc = $"住宅区定向：{housingWard}区 {divLabel} {housingPlot}号 (/li {housingCmd})";
+            }
+            else if (housingSubdivision)
             {
                 var subShard = FindSubdivisionAethernetName(territoryId);
-                if (!string.IsNullOrWhiteSpace(subShard))
-                {
-                    housingCmd = $"{kw} w{housingWard} {subShard}";
-                }
+                housingCmd = !string.IsNullOrWhiteSpace(subShard)
+                    ? $"{kw} w{housingWard} {subShard}"
+                    : $"{kw} w{housingWard}";
+                desc = $"住宅区定向：{housingWard}区 扩建区 (/li {housingCmd})";
+            }
+            else
+            {
+                var mainShard = FindMainDivisionAethernetName(territoryId);
+                housingCmd = !string.IsNullOrWhiteSpace(mainShard)
+                    ? $"{kw} w{housingWard} {mainShard}"
+                    : $"{kw} w{housingWard}";
+                desc = $"住宅区定向：{housingWard}区 主区 (/li {housingCmd})";
             }
 
             return new TeleportRoute(
@@ -897,7 +976,7 @@ public sealed class ZoneResolver
                 ShardAetheryteId: 0,
                 ShardName: string.Empty,
                 LifestreamCommand: housingCmd,
-                Description: $"住宅区定向：{housingWard}区{(housingSubdivision ? "扩展" : string.Empty)} (/li {housingCmd})");
+                Description: desc);
         }
 
         var direct = FindNearestAetheryte(territoryId, targetPos);
