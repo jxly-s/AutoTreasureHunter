@@ -1005,7 +1005,7 @@ public sealed unsafe class InteractionService
             }
 
             var compType = comp->GetComponentType();
-            if (compType == ComponentType.List)
+            if (compType is ComponentType.List or ComponentType.TreeList)
             {
                 var list = (AtkComponentList*)comp;
                 if (list->ItemRendererList != null)
@@ -1029,7 +1029,7 @@ public sealed unsafe class InteractionService
 
                         rowExists = true;
                         rowSaysNone = IsLotteryRowNoneText(rowText);
-                        return TriggerLotteryRowClick(addon, &renderer->AtkComponentButton, idx, attempt);
+                        return TriggerLotteryListRowClick(addon, list, renderer, idx, attempt);
                     }
                 }
             }
@@ -1042,7 +1042,7 @@ public sealed unsafe class InteractionService
                 {
                     rowExists = true;
                     rowSaysNone = IsLotteryRowNoneText(btnText);
-                    return TriggerLotteryRowClick(addon, (AtkComponentButton*)comp, -1, attempt);
+                    return TriggerLotteryButtonRowClick(addon, (AtkComponentButton*)comp, attempt);
                 }
             }
 
@@ -1068,36 +1068,50 @@ public sealed unsafe class InteractionService
          text.Contains("现在没有", StringComparison.Ordinal) ||
          text.Contains("None", StringComparison.OrdinalIgnoreCase));
 
-    private static bool TriggerLotteryRowClick(AtkUnitBase* addon, AtkComponentButton* rowBtn, int rowIndex, int attempt)
+    private static bool TriggerLotteryListRowClick(
+        AtkUnitBase* addon,
+        AtkComponentList* list,
+        AtkComponentListItemRenderer* renderer,
+        int rowIndex,
+        int attempt)
     {
         if (attempt == 0)
         {
-            var childBtn = FindFirstEnabledChildButton(&rowBtn->AtkComponentBase.UldManager, depth: 0, maxDepth: 3);
-            if (childBtn != null && childBtn != rowBtn)
-            {
-                childBtn->ClickAddonButton(addon);
-                return true;
-            }
-
-            rowBtn->ClickAddonButton(addon);
+            list->SelectItem(rowIndex, true);
+            list->DispatchItemEvent(rowIndex, AtkEventType.ListItemClick);
             return true;
         }
 
         if (attempt == 1)
         {
-            rowBtn->ClickAddonButton(addon);
-            if (rowIndex >= 0)
+            list->SelectItem(rowIndex, false);
+            list->DispatchItemEvent(rowIndex, AtkEventType.ListItemDoubleClick);
+            var childBtn = FindFirstEnabledChildButton(&renderer->AtkComponentButton.AtkComponentBase.UldManager, depth: 0, maxDepth: 3);
+            if (childBtn != null && childBtn != &renderer->AtkComponentButton)
             {
-                ECommons.Automation.Callback.Fire(addon, true, 12, rowIndex);
+                childBtn->ClickAddonButton(addon);
             }
 
             return true;
         }
 
-        var nested = FindFirstEnabledChildButton(&rowBtn->AtkComponentBase.UldManager, depth: 0, maxDepth: 3);
-        if (nested != null && nested != rowBtn)
+        list->DispatchItemEvent(rowIndex, AtkEventType.ListItemClick);
+        renderer->AtkComponentButton.ClickAddonButton(addon);
+        return true;
+    }
+
+    private static bool TriggerLotteryButtonRowClick(AtkUnitBase* addon, AtkComponentButton* rowBtn, int attempt)
+    {
+        var childBtn = FindFirstEnabledChildButton(&rowBtn->AtkComponentBase.UldManager, depth: 0, maxDepth: 3);
+        if (childBtn != null && childBtn != rowBtn)
         {
-            nested->ClickAddonButton(addon);
+            childBtn->ClickAddonButton(addon);
+            if (attempt >= 2)
+            {
+                rowBtn->ClickAddonButton(addon);
+            }
+
+            return true;
         }
 
         rowBtn->ClickAddonButton(addon);
