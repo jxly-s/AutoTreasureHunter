@@ -32,6 +32,15 @@ public sealed class NavigationEngine
         WaitingLifestreamCommand,
     }
 
+    private enum LotteryProbePhase
+    {
+        Idle,
+        OpeningContentsInfo,
+        SwitchingHousingTab,
+        ClickingLotteryRow,
+        WaitingDetailPopup,
+    }
+
     private const double TickIntervalMs = 200.0;
     private const int MaxLogEntries = 100;
     private const int MaxInteractAttempts = 3;
@@ -84,6 +93,18 @@ public sealed class NavigationEngine
     private DateTime _lastManualInputUtc = DateTime.MinValue;
     private bool _forceGroundThisRun;
 
+    private LotteryProbePhase _lotteryProbePhase = LotteryProbePhase.Idle;
+    private DateTime _probeStartedUtc = DateTime.MinValue;
+    private DateTime _probeStepUtc = DateTime.MinValue;
+    private DateTime _probeDetailOpenedUtc = DateTime.MinValue;
+    private DateTime _lastProbeTickUtc = DateTime.MinValue;
+    private bool _probeOpenedContentsInfo;
+    private bool _probeAutoNavigate;
+    private int _probeTabAttempts;
+    private int _probeClickAttempts;
+    private bool _probeRowSaysNone;
+    private Action<string, bool>? _probeOnComplete;
+
     public NavigationEngine(
         Configuration config,
         IClientState clientState,
@@ -107,6 +128,8 @@ public sealed class NavigationEngine
     public WaypointEntry? ActiveEntry => _activeEntry;
 
     public bool IsBusy => State != NavState.Idle;
+
+    public bool IsLotteryProbeActive => _lotteryProbePhase != LotteryProbePhase.Idle;
 
     public string StatusText { get; private set; } = "空闲";
 
@@ -132,6 +155,7 @@ public sealed class NavigationEngine
     {
         ArgumentNullException.ThrowIfNull(entry);
 
+        AbortLotteryProbe();
         var wasExternalBusy = !IsBusy && (_nav.IsAnyMovingOrPathfinding() || _lifestream.IsBusy());
         StopInternal(silent: true);
 
@@ -194,6 +218,13 @@ public sealed class NavigationEngine
     public void Update()
     {
         var now = DateTime.UtcNow;
+
+        if (_lotteryProbePhase != LotteryProbePhase.Idle &&
+            (now - _lastProbeTickUtc).TotalMilliseconds >= 150.0)
+        {
+            _lastProbeTickUtc = now;
+            TickLotteryProbe(now);
+        }
 
         if (_interaction.IsBetweenAreas())
         {
@@ -1749,6 +1780,232 @@ public sealed class NavigationEngine
 
         message = "未检测到打开的「土地抽选状况确认」窗口，请先在游戏中打开该窗口。";
         return false;
+    }
+
+    public bool StartAutoLotteryProbe(bool autoNavigateOnFound, Action<string, bool>? onComplete = null)
+    {
+        if (!_interaction.IsPlayerAvailable())
+        {
+            onComplete?.Invoke("当前角色尚未加载完成。", true);
+            return false;
+        }
+
+        if (_interaction.IsInCombat() || _interaction.IsBetweenAreas() || _interaction.IsOccupied() || _interaction.IsCasting())
+        {
+            onComplete?.Invoke("当前处于战斗、过图或读条中，暂时无法自动读取抽选房屋。", true);
+            return false;
+        }
+
+        // If the detail popup is already open, parse immediately without flashing any window.
+        if (_interaction.TryRefreshLotteryPlotFromUi(_config, _resolver, _lifestream, out var immediateMsg) &&
+            _config.ActiveLotteryPlot is { IsConfigured: true } immediateLot)
+        {
+            var label = _resolver.FormatLotteryPlotLabel(immediateLot);
+            var msg = !string.IsNullOrEmpty(immediateMsg) ? immediateMsg : $"已自动读取抽选房屋：{label}";
+            onComplete?.Invoke(msg, false);
+            if (autoNavigateOnFound)
+            {
+                _ = TryNavigateToLotteryPlot(out _);
+            }
+
+            return true;
+        }
+
+        if (_lotteryProbePhase != LotteryProbePhase.Idle)
+        {
+            _probeAutoNavigate |= autoNavigateOnFound;
+            if (onComplete != null)
+            {
+                _probeOnComplete = onComplete;
+            }
+
+            return true;
+        }
+
+        _probeOpenedContentsInfo = !_interaction.IsContentsInfoVisible();
+        if (_probeOpenedContentsInfo && !_interaction.TryOpenContentsInfo())
+        {
+            onComplete?.Invoke("未能打开游戏内「任务情报」窗口，请手动打开或右键设置。", true);
+            return false;
+        }
+
+        var now = DateTime.UtcNow;
+        _lotteryProbePhase = LotteryProbePhase.OpeningContentsInfo;
+        _probeStartedUtc = now;
+        _probeStepUtc = now;
+        _probeDetailOpenedUtc = DateTime.MinValue;
+        _probeAutoNavigate = autoNavigateOnFound;
+        _probeTabAttempts = 0;
+        _probeClickAttempts = 0;
+        _probeRowSaysNone = false;
+        _probeOnComplete = onComplete;
+        return true;
+    }
+
+    private void AbortLotteryProbe()
+    {
+        if (_lotteryProbePhase == LotteryProbePhase.Idle)
+        {
+            return;
+        }
+
+        var closeParent = _probeOpenedContentsInfo;
+        _lotteryProbePhase = LotteryProbePhase.Idle;
+        _probeOnComplete = null;
+        _probeOpenedContentsInfo = false;
+        _interaction.CloseLotteryProbeAddons(closeParent);
+    }
+
+    private void FinishLotteryProbe(string message, bool isError, bool autoNavigate)
+    {
+        var closeParent = _probeOpenedContentsInfo;
+        var callback = _probeOnComplete;
+        _lotteryProbePhase = LotteryProbePhase.Idle;
+        _probeOnComplete = null;
+        _probeOpenedContentsInfo = false;
+        _interaction.CloseLotteryProbeAddons(closeParent);
+        callback?.Invoke(message, isError);
+        if (!isError && autoNavigate)
+        {
+            _ = TryNavigateToLotteryPlot(out _);
+        }
+    }
+
+    private void TickLotteryProbe(DateTime now)
+    {
+        if (!_interaction.IsPlayerAvailable() || _interaction.IsInCombat() || _interaction.IsBetweenAreas() || _interaction.IsOccupied())
+        {
+            AbortLotteryProbe();
+            return;
+        }
+
+        if ((now - _probeStartedUtc).TotalSeconds > 5.0)
+        {
+            FinishLotteryProbe("自动读取抽选房屋超时，可右键手动设置或打开「土地抽选状况确认」。", true, false);
+            return;
+        }
+
+        switch (_lotteryProbePhase)
+        {
+            case LotteryProbePhase.OpeningContentsInfo:
+                if (_interaction.IsContentsInfoVisible())
+                {
+                    _lotteryProbePhase = LotteryProbePhase.SwitchingHousingTab;
+                    _probeStepUtc = now;
+                }
+
+                break;
+
+            case LotteryProbePhase.SwitchingHousingTab:
+                if ((now - _probeStepUtc).TotalSeconds < 0.15)
+                {
+                    return;
+                }
+
+                if (_interaction.TrySwitchContentsInfoToHousingTab(out var alreadyOnHousing))
+                {
+                    if (alreadyOnHousing)
+                    {
+                        _lotteryProbePhase = LotteryProbePhase.ClickingLotteryRow;
+                        _probeStepUtc = now;
+                    }
+                    else
+                    {
+                        _probeTabAttempts++;
+                        _probeStepUtc = now.AddSeconds(0.25);
+                    }
+                }
+                else if (++_probeTabAttempts >= 3)
+                {
+                    _lotteryProbePhase = LotteryProbePhase.ClickingLotteryRow;
+                    _probeStepUtc = now;
+                }
+                else
+                {
+                    _probeStepUtc = now.AddSeconds(0.25);
+                }
+
+                break;
+
+            case LotteryProbePhase.ClickingLotteryRow:
+                if (_interaction.TryInspectLotteryDetailAddon(out var dOpen, out var notEntered, out var dParsed))
+                {
+                    if (dParsed != null)
+                    {
+                        _ = _interaction.TryRefreshLotteryPlotFromUi(_config, _resolver, _lifestream, out var msg);
+                        var lot = _config.ActiveLotteryPlot;
+                        FinishLotteryProbe(!string.IsNullOrEmpty(msg) ? msg : (lot != null ? $"已自动读取抽选房屋：{_resolver.FormatLotteryPlotLabel(lot)}" : "已读取抽选房屋。"), false, _probeAutoNavigate);
+                    }
+                    else if (notEntered)
+                    {
+                        FinishLotteryProbe("当前未参加任何房屋土地抽选。", true, false);
+                    }
+
+                    return;
+                }
+
+                if (dOpen)
+                {
+                    _probeDetailOpenedUtc = now;
+                    _lotteryProbePhase = LotteryProbePhase.WaitingDetailPopup;
+                    return;
+                }
+
+                if ((now - _probeStepUtc).TotalSeconds < 0.45)
+                {
+                    return;
+                }
+
+                var clicked = _interaction.TryClickLotteryEntryInContentsInfo(_probeClickAttempts, out var rowExists, out var rowSaysNone);
+                _probeRowSaysNone |= rowSaysNone;
+                _probeClickAttempts++;
+                _probeStepUtc = now;
+                if (clicked)
+                {
+                    if (_probeClickAttempts >= 2 && rowExists && _probeRowSaysNone)
+                    {
+                        FinishLotteryProbe("当前未参加任何房屋土地抽选。", true, false);
+                        return;
+                    }
+
+                    _probeDetailOpenedUtc = now;
+                    _lotteryProbePhase = LotteryProbePhase.WaitingDetailPopup;
+                }
+                else if (_probeClickAttempts >= 3)
+                {
+                    FinishLotteryProbe(rowExists && _probeRowSaysNone ? "当前未参加任何房屋土地抽选。" : "未在「任务情报」找到抽选条目，可右键手动设置。", true, false);
+                }
+
+                break;
+
+            case LotteryProbePhase.WaitingDetailPopup:
+                if (_interaction.TryInspectLotteryDetailAddon(out var openNow, out var confirmedNone, out var parsedNow))
+                {
+                    if (parsedNow != null)
+                    {
+                        _ = _interaction.TryRefreshLotteryPlotFromUi(_config, _resolver, _lifestream, out var msg);
+                        var lot = _config.ActiveLotteryPlot;
+                        FinishLotteryProbe(!string.IsNullOrEmpty(msg) ? msg : (lot != null ? $"已自动读取抽选房屋：{_resolver.FormatLotteryPlotLabel(lot)}" : "已读取抽选房屋。"), false, _probeAutoNavigate);
+                    }
+                    else if (confirmedNone)
+                    {
+                        FinishLotteryProbe("当前未参加任何房屋土地抽选。", true, false);
+                    }
+
+                    return;
+                }
+
+                if (openNow && (now - _probeDetailOpenedUtc).TotalSeconds > 1.5)
+                {
+                    FinishLotteryProbe("未能从抽选窗口解析土地信息，请右键手动设置。", true, false);
+                }
+                else if (!openNow && (now - _probeStepUtc).TotalSeconds > 0.6 && _probeClickAttempts < 3)
+                {
+                    _lotteryProbePhase = LotteryProbePhase.ClickingLotteryRow;
+                }
+
+                break;
+        }
     }
 
     public bool TryNavigateToLotteryPlot(out string message)

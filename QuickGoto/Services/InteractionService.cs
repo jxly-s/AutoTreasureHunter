@@ -8,11 +8,15 @@ using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Memory;
 using Dalamud.Plugin.Services;
+using ECommons;
+using ECommons.Automation;
+using ECommons.Automation.UIInput;
 using ECommons.DalamudServices;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using QuickGoto.Data;
 using QuickGoto.IPC;
@@ -112,6 +116,22 @@ public sealed unsafe class InteractionService
     public bool IsPlayerAvailable() => _objectTable.LocalPlayer != null && _objectTable.LocalPlayer.IsValid();
 
     public bool IsInCombat() => _condition[ConditionFlag.InCombat];
+
+    public bool IsBoundByDuty() =>
+        _condition[ConditionFlag.BoundByDuty] ||
+        _condition[ConditionFlag.BoundByDuty56] ||
+        _condition[ConditionFlag.BoundByDuty95];
+
+    public string GetLocalPlayerKey()
+    {
+        var p = _objectTable.LocalPlayer;
+        if (p == null || !p.IsValid())
+        {
+            return string.Empty;
+        }
+
+        return $"{p.Name.TextValue}@{p.HomeWorld.RowId}";
+    }
 
     public bool IsMounted() => _condition[ConditionFlag.Mounted] || _condition[ConditionFlag.RidingPillion];
 
@@ -538,11 +558,12 @@ public sealed unsafe class InteractionService
                 return false;
             }
 
+            var contentsInfo = TryGetVisibleContentsInfoAddon();
             var lines = new List<string>(32);
             foreach (var ptr in mgr->AllLoadedUnitsList.Entries)
             {
                 var addon = ptr.Value;
-                if (addon == null || !addon->IsVisible || addon->UldManager.NodeList == null)
+                if (addon == null || addon == contentsInfo || !addon->IsVisible || addon->UldManager.NodeList == null)
                 {
                     continue;
                 }
@@ -760,5 +781,437 @@ public sealed unsafe class InteractionService
         }
 
         return true;
+    }
+
+    private static AtkUnitBase* TryGetVisibleContentsInfoAddon()
+    {
+        if (GenericHelpers.TryGetAddonByName<AtkUnitBase>("ContentsInfo", out var addon) &&
+            addon != null &&
+            addon->IsVisible)
+        {
+            return addon;
+        }
+
+        return null;
+    }
+
+    public bool IsContentsInfoVisible() => TryGetVisibleContentsInfoAddon() != null;
+
+    public bool TryOpenContentsInfo()
+    {
+        try
+        {
+            var agentModule = AgentModule.Instance();
+            var agent = agentModule != null ? agentModule->GetAgentByInternalId(AgentId.ContentsTimer) : null;
+            if (agent == null)
+            {
+                return false;
+            }
+
+            agent->Show();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "TryOpenContentsInfo failed.");
+            return false;
+        }
+    }
+
+    public bool TrySwitchContentsInfoToHousingTab(out bool alreadyOnHousingTab)
+    {
+        alreadyOnHousingTab = false;
+        try
+        {
+            var addon = TryGetVisibleContentsInfoAddon();
+            if (addon == null || !GenericHelpers.IsAddonReady(addon) || addon->UldManager.NodeList == null)
+            {
+                return false;
+            }
+
+            var lines = new List<string>(24);
+            CollectVisibleTextNodes(&addon->UldManager, lines, depth: 0, maxDepth: 5);
+            var combined = string.Join("\n", lines);
+            if (combined.Contains("土地抽选状况确认", StringComparison.Ordinal) ||
+                combined.Contains("部队合建", StringComparison.Ordinal) ||
+                combined.Contains("远航探索", StringComparison.Ordinal) ||
+                combined.Contains("Estate Lottery", StringComparison.OrdinalIgnoreCase) ||
+                combined.Contains("Housing Lottery", StringComparison.OrdinalIgnoreCase))
+            {
+                alreadyOnHousingTab = true;
+                return true;
+            }
+
+            return TryClickHousingTabRecursive(addon, &addon->UldManager, depth: 0, maxDepth: 4);
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "TrySwitchContentsInfoToHousingTab failed.");
+            return false;
+        }
+    }
+
+    private static bool TryClickHousingTabRecursive(AtkUnitBase* addon, AtkUldManager* uld, int depth, int maxDepth)
+    {
+        if (uld == null || depth > maxDepth || uld->NodeList == null)
+        {
+            return false;
+        }
+
+        var count = uld->NodeListCount;
+        var lines = new List<string>(4);
+        for (var i = 0; i < count; i++)
+        {
+            var node = uld->NodeList[i];
+            if (node == null || !node->IsVisible() || (int)node->Type < 1000)
+            {
+                continue;
+            }
+
+            var compNode = (AtkComponentNode*)node;
+            var comp = compNode->Component;
+            if (comp == null)
+            {
+                continue;
+            }
+
+            var compType = comp->GetComponentType();
+            if (compType is ComponentType.RadioButton or ComponentType.Button)
+            {
+                lines.Clear();
+                CollectVisibleTextNodes(&comp->UldManager, lines, depth: 0, maxDepth: 3);
+                var label = string.Join(" ", lines).Trim();
+                if (!string.IsNullOrEmpty(label) &&
+                    !label.Contains("任务情报", StringComparison.Ordinal) &&
+                    (label.Contains("房屋", StringComparison.Ordinal) ||
+                     label.Contains("Estate", StringComparison.OrdinalIgnoreCase) ||
+                     label.Contains("Housing", StringComparison.OrdinalIgnoreCase)))
+                {
+                    if (compType == ComponentType.RadioButton)
+                    {
+                        ((AtkComponentRadioButton*)comp)->ClickRadioButton(addon);
+                    }
+                    else
+                    {
+                        ((AtkComponentButton*)comp)->ClickAddonButton(addon);
+                    }
+
+                    return true;
+                }
+            }
+
+            if (depth < maxDepth && TryClickHousingTabRecursive(addon, &comp->UldManager, depth + 1, maxDepth))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static AtkComponentButton* FindFirstEnabledChildButton(AtkUldManager* uld, int depth, int maxDepth)
+    {
+        if (uld == null || depth > maxDepth || uld->NodeList == null)
+        {
+            return null;
+        }
+
+        var count = uld->NodeListCount;
+        for (var i = 0; i < count; i++)
+        {
+            var node = uld->NodeList[i];
+            if (node == null || !node->IsVisible() || (int)node->Type < 1000)
+            {
+                continue;
+            }
+
+            var comp = ((AtkComponentNode*)node)->Component;
+            if (comp == null)
+            {
+                continue;
+            }
+
+            if (comp->GetComponentType() == ComponentType.Button)
+            {
+                var btn = (AtkComponentButton*)comp;
+                if (btn->IsEnabled)
+                {
+                    return btn;
+                }
+            }
+
+            if (depth < maxDepth)
+            {
+                var nested = FindFirstEnabledChildButton(&comp->UldManager, depth + 1, maxDepth);
+                if (nested != null)
+                {
+                    return nested;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    public bool TryClickLotteryEntryInContentsInfo(int attempt, out bool rowExists, out bool rowSaysNone)
+    {
+        rowExists = false;
+        rowSaysNone = false;
+        try
+        {
+            var addon = TryGetVisibleContentsInfoAddon();
+            if (addon == null || !GenericHelpers.IsAddonReady(addon) || addon->UldManager.NodeList == null)
+            {
+                return false;
+            }
+
+            return TryClickLotteryRowRecursive(addon, &addon->UldManager, attempt, ref rowExists, ref rowSaysNone, depth: 0, maxDepth: 4);
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "TryClickLotteryEntryInContentsInfo failed.");
+            return false;
+        }
+    }
+
+    private static bool TryClickLotteryRowRecursive(
+        AtkUnitBase* addon,
+        AtkUldManager* uld,
+        int attempt,
+        ref bool rowExists,
+        ref bool rowSaysNone,
+        int depth,
+        int maxDepth)
+    {
+        if (uld == null || depth > maxDepth || uld->NodeList == null)
+        {
+            return false;
+        }
+
+        var count = uld->NodeListCount;
+        var lines = new List<string>(8);
+        for (var i = 0; i < count; i++)
+        {
+            var node = uld->NodeList[i];
+            if (node == null || !node->IsVisible() || (int)node->Type < 1000)
+            {
+                continue;
+            }
+
+            var comp = ((AtkComponentNode*)node)->Component;
+            if (comp == null)
+            {
+                continue;
+            }
+
+            var compType = comp->GetComponentType();
+            if (compType == ComponentType.List)
+            {
+                var list = (AtkComponentList*)comp;
+                if (list->ItemRendererList != null)
+                {
+                    var len = list->ListLength;
+                    for (var idx = 0; idx < len; idx++)
+                    {
+                        var renderer = list->ItemRendererList[idx].AtkComponentListItemRenderer;
+                        if (renderer == null)
+                        {
+                            continue;
+                        }
+
+                        lines.Clear();
+                        CollectVisibleTextNodes(&renderer->AtkComponentButton.AtkComponentBase.UldManager, lines, depth: 0, maxDepth: 4);
+                        var rowText = string.Join(" ", lines);
+                        if (!IsLotteryRowLabel(rowText))
+                        {
+                            continue;
+                        }
+
+                        rowExists = true;
+                        rowSaysNone = IsLotteryRowNoneText(rowText);
+                        return TriggerLotteryRowClick(addon, &renderer->AtkComponentButton, idx, attempt);
+                    }
+                }
+            }
+            else if (compType == ComponentType.Button)
+            {
+                lines.Clear();
+                CollectVisibleTextNodes(&comp->UldManager, lines, depth: 0, maxDepth: 3);
+                var btnText = string.Join(" ", lines);
+                if (IsLotteryRowLabel(btnText))
+                {
+                    rowExists = true;
+                    rowSaysNone = IsLotteryRowNoneText(btnText);
+                    return TriggerLotteryRowClick(addon, (AtkComponentButton*)comp, -1, attempt);
+                }
+            }
+
+            if (depth < maxDepth && TryClickLotteryRowRecursive(addon, &comp->UldManager, attempt, ref rowExists, ref rowSaysNone, depth + 1, maxDepth))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsLotteryRowLabel(string text) =>
+        !string.IsNullOrWhiteSpace(text) &&
+        (text.Contains("土地抽选状况确认", StringComparison.Ordinal) ||
+         text.Contains("Estate Lottery", StringComparison.OrdinalIgnoreCase) ||
+         text.Contains("Housing Lottery", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsLotteryRowNoneText(string text) =>
+        !string.IsNullOrWhiteSpace(text) &&
+        (text.Contains("没有参加", StringComparison.Ordinal) ||
+         text.Contains("未参加", StringComparison.Ordinal) ||
+         text.Contains("现在没有", StringComparison.Ordinal) ||
+         text.Contains("None", StringComparison.OrdinalIgnoreCase));
+
+    private static bool TriggerLotteryRowClick(AtkUnitBase* addon, AtkComponentButton* rowBtn, int rowIndex, int attempt)
+    {
+        if (attempt == 0)
+        {
+            var childBtn = FindFirstEnabledChildButton(&rowBtn->AtkComponentBase.UldManager, depth: 0, maxDepth: 3);
+            if (childBtn != null && childBtn != rowBtn)
+            {
+                childBtn->ClickAddonButton(addon);
+                return true;
+            }
+
+            rowBtn->ClickAddonButton(addon);
+            return true;
+        }
+
+        if (attempt == 1)
+        {
+            rowBtn->ClickAddonButton(addon);
+            if (rowIndex >= 0)
+            {
+                ECommons.Automation.Callback.Fire(addon, true, 12, rowIndex);
+            }
+
+            return true;
+        }
+
+        var nested = FindFirstEnabledChildButton(&rowBtn->AtkComponentBase.UldManager, depth: 0, maxDepth: 3);
+        if (nested != null && nested != rowBtn)
+        {
+            nested->ClickAddonButton(addon);
+        }
+
+        rowBtn->ClickAddonButton(addon);
+        return true;
+    }
+
+    public bool TryInspectLotteryDetailAddon(out bool detailOpen, out bool confirmedNotEntered, out SavedLotteryPlot? parsed)
+    {
+        detailOpen = false;
+        confirmedNotEntered = false;
+        parsed = null;
+        try
+        {
+            var mgr = RaptureAtkUnitManager.Instance();
+            if (mgr == null)
+            {
+                return false;
+            }
+
+            var contentsInfo = TryGetVisibleContentsInfoAddon();
+            var lines = new List<string>(32);
+            foreach (var ptr in mgr->AllLoadedUnitsList.Entries)
+            {
+                var addon = ptr.Value;
+                if (addon == null || addon == contentsInfo || !addon->IsVisible || addon->UldManager.NodeList == null)
+                {
+                    continue;
+                }
+
+                lines.Clear();
+                CollectVisibleTextNodes(&addon->UldManager, lines, depth: 0, maxDepth: 5);
+                var combined = string.Join("\n", lines);
+                if (!combined.Contains("土地抽选状况确认", StringComparison.Ordinal) &&
+                    !combined.Contains("自身参加的抽选", StringComparison.Ordinal) &&
+                    !combined.Contains("Lottery Status", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                detailOpen = true;
+                if (TryParseLotteryText(combined, out parsed))
+                {
+                    return true;
+                }
+
+                if (combined.Contains("没有参加", StringComparison.Ordinal) ||
+                    combined.Contains("未参加", StringComparison.Ordinal) ||
+                    combined.Contains("没有正在参加", StringComparison.Ordinal) ||
+                    combined.Contains("not entered", StringComparison.OrdinalIgnoreCase) ||
+                    combined.Contains("have not entered", StringComparison.OrdinalIgnoreCase))
+                {
+                    confirmedNotEntered = true;
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "TryInspectLotteryDetailAddon failed.");
+        }
+
+        return false;
+    }
+
+    public void CloseLotteryProbeAddons(bool closeContentsInfo)
+    {
+        try
+        {
+            var contentsInfo = TryGetVisibleContentsInfoAddon();
+            var mgr = RaptureAtkUnitManager.Instance();
+            if (mgr != null)
+            {
+                var toClose = new List<nint>(4);
+                var lines = new List<string>(24);
+                foreach (var ptr in mgr->AllLoadedUnitsList.Entries)
+                {
+                    var addon = ptr.Value;
+                    if (addon == null || addon == contentsInfo || !addon->IsVisible || addon->UldManager.NodeList == null)
+                    {
+                        continue;
+                    }
+
+                    lines.Clear();
+                    CollectVisibleTextNodes(&addon->UldManager, lines, depth: 0, maxDepth: 5);
+                    var combined = string.Join("\n", lines);
+                    if (combined.Contains("土地抽选状况确认", StringComparison.Ordinal) ||
+                        combined.Contains("自身参加的抽选", StringComparison.Ordinal) ||
+                        combined.Contains("Lottery Status", StringComparison.OrdinalIgnoreCase))
+                    {
+                        toClose.Add((nint)addon);
+                    }
+                }
+
+                foreach (var addr in toClose)
+                {
+                    ((AtkUnitBase*)addr)->Close(true);
+                }
+            }
+
+            if (GenericHelpers.TryGetAddonByName<AtkUnitBase>("ContentsInfoDetail", out var detail) &&
+                detail != null &&
+                detail->IsVisible)
+            {
+                detail->Close(true);
+            }
+
+            if (closeContentsInfo && contentsInfo != null && contentsInfo->IsVisible)
+            {
+                contentsInfo->Close(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "CloseLotteryProbeAddons failed.");
+        }
     }
 }

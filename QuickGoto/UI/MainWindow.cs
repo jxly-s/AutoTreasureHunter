@@ -655,7 +655,8 @@ public sealed class MainWindow : Window
             }
             else
             {
-                OpenLotterySetupModal();
+                SetFeedback("正在自动读取抽选房屋...");
+                _ = _engine.StartAutoLotteryProbe(autoNavigateOnFound: true, (msg, isErr) => SetFeedback(msg, isErr));
             }
         }
 
@@ -673,10 +674,10 @@ public sealed class MainWindow : Window
                 OpenLotterySetupModal();
             }
 
-            if (ImGui.MenuItem("从游戏抽选窗口读取"))
+            if (ImGui.MenuItem("自动读取抽选房屋"))
             {
-                var ok = _engine.TryRefreshLotteryFromUi(out var msg);
-                SetFeedback(msg, isError: !ok);
+                SetFeedback("正在自动读取抽选房屋...");
+                _ = _engine.StartAutoLotteryProbe(autoNavigateOnFound: false, (msg, isErr) => SetFeedback(msg, isErr));
             }
 
             if (hasLot)
@@ -721,7 +722,7 @@ public sealed class MainWindow : Window
                 QgTheme.DrawColoredText(QgTheme.TextMuted, "打开游戏内「土地抽选状况确认」可自动读取");
             }
 
-            QgTheme.DrawColoredText(QgTheme.TextDim, hasLot ? "左键前往 · 右键设置/编辑" : "左键打开设置 · 右键更多");
+            QgTheme.DrawColoredText(QgTheme.TextDim, hasLot ? "左键前往 · 右键设置/编辑" : "左键自动读取并前往 · 右键手动设置");
             ImGui.EndTooltip();
         }
     }
@@ -2364,6 +2365,13 @@ public sealed class MainWindow : Window
                     changed = true;
                 }
 
+                var autoSyncLottery = _config.AutoSyncLotteryOnLogin;
+                if (ImGui.Checkbox("登录角色后自动同步抽选房屋", ref autoSyncLottery))
+                {
+                    _config.AutoSyncLotteryOnLogin = autoSyncLottery;
+                    changed = true;
+                }
+
                 var estateMaxDist = _config.EstateShortcutMaxDistance;
                 ImGui.SetNextItemWidth(220);
                 if (ImGui.SliderFloat("房屋直传最大距离 (m)", ref estateMaxDist, 20f, 400f, "%.0f"))
@@ -2990,23 +2998,24 @@ public sealed class MainWindow : Window
         ImGui.Checkbox("到达后自动交互门牌##LotAutoInteract", ref _lotAutoInteract);
         ImGui.EndDisabled();
 
-        if (ImGui.Button("从抽选弹窗自动读取##LotReadUi"))
+        var autoSyncLogin = _config.AutoSyncLotteryOnLogin;
+        if (ImGui.Checkbox("登录角色后自动同步抽选房屋##LotAutoSyncLogin", ref autoSyncLogin))
         {
-            if (_interaction.TryReadActiveLotteryFromOpenAddons(out var parsed) && parsed != null)
+            _config.AutoSyncLotteryOnLogin = autoSyncLogin;
+            _config.Save();
+        }
+
+        if (ImGui.Button("自动读取抽选房屋##LotReadUi"))
+        {
+            SetFeedback("正在自动读取抽选房屋...");
+            _ = _engine.StartAutoLotteryProbe(autoNavigateOnFound: false, (msg, isErr) =>
             {
-                _lotTerritoryId = parsed.TerritoryTypeId;
-                _lotWard = parsed.Ward;
-                _lotPlot = parsed.Plot;
-                _lotSubdivision = parsed.Plot > 0 ? parsed.Plot > 30 : parsed.Subdivision;
-                _lotSizeLabel = parsed.SizeLabel;
-                _lotTicketNumber = parsed.TicketNumber;
-                _lotUsageLabel = parsed.UsageLabel;
-                SetFeedback($"已读取：{parsed.Ward}区 {(parsed.Subdivision ? "扩建区" : "主区")} {parsed.Plot}号");
-            }
-            else
-            {
-                SetFeedback("未检测到打开的「土地抽选状况确认」窗口。", isError: true);
-            }
+                SetFeedback(msg, isErr);
+                if (!isErr && _config.ActiveLotteryPlot is { IsConfigured: true } updated)
+                {
+                    SyncLotteryModalFieldsFromSaved(updated);
+                }
+            });
         }
 
         ImGui.SameLine(0, 6f);
@@ -3089,6 +3098,18 @@ public sealed class MainWindow : Window
         {
             ImGui.CloseCurrentPopup();
         }
+    }
+
+    private void SyncLotteryModalFieldsFromSaved(SavedLotteryPlot lot)
+    {
+        _lotTerritoryId = lot.TerritoryTypeId;
+        _lotWard = lot.Ward;
+        _lotPlot = lot.Plot;
+        _lotSubdivision = lot.Plot > 0 ? lot.Plot > 30 : lot.Subdivision;
+        _lotAutoInteract = lot.AutoInteractPlacard;
+        _lotSizeLabel = lot.SizeLabel;
+        _lotTicketNumber = lot.TicketNumber;
+        _lotUsageLabel = lot.UsageLabel;
     }
 
     private void SaveLotteryModalSelection()

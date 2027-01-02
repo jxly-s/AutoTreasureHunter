@@ -44,6 +44,8 @@ public sealed class Plugin : IDalamudPlugin
     public QuickBarWindow QuickBarWindow { get; }
 
     private DateTime _lastLotteryScanUtc = DateTime.MinValue;
+    private string _autoSyncedPlayerKey = string.Empty;
+    private DateTime _playerReadySinceUtc = DateTime.MinValue;
 
     public Plugin(
         IDalamudPluginInterface pluginInterface,
@@ -194,11 +196,57 @@ public sealed class Plugin : IDalamudPlugin
                     QuickBarWindow.ShowExternalFeedback(lotteryMsg);
                 }
             }
+
+            TryAutoSyncLotteryOnLogin(now);
         }
         catch (Exception ex)
         {
             Log.Error(ex, "Unhandled exception in QuickGoto OnFrameworkUpdate.");
         }
+    }
+
+    private void TryAutoSyncLotteryOnLogin(DateTime now)
+    {
+        if (!Configuration.AutoSyncLotteryOnLogin ||
+            !Interaction.IsPlayerAvailable() ||
+            Interaction.IsBetweenAreas() ||
+            Interaction.IsOccupied() ||
+            Interaction.IsInCombat() ||
+            Interaction.IsBoundByDuty() ||
+            Engine.IsBusy ||
+            Engine.IsLotteryProbeActive ||
+            Interaction.IsContentsInfoVisible())
+        {
+            _playerReadySinceUtc = DateTime.MinValue;
+            return;
+        }
+
+        var playerKey = Interaction.GetLocalPlayerKey();
+        if (string.IsNullOrEmpty(playerKey) || string.Equals(playerKey, _autoSyncedPlayerKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (_playerReadySinceUtc == DateTime.MinValue)
+        {
+            _playerReadySinceUtc = now;
+            return;
+        }
+
+        if ((now - _playerReadySinceUtc).TotalSeconds < 2.0)
+        {
+            return;
+        }
+
+        _autoSyncedPlayerKey = playerKey;
+        _ = Engine.StartAutoLotteryProbe(autoNavigateOnFound: false, (msg, isErr) =>
+        {
+            if (!isErr)
+            {
+                MainWindow.ShowExternalFeedback(msg);
+                QuickBarWindow.ShowExternalFeedback(msg);
+            }
+        });
     }
 
     private void DrawUi()

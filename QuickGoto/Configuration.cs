@@ -255,6 +255,8 @@ public sealed class Configuration : IPluginConfiguration
 
     public SavedLotteryPlot? ActiveLotteryPlot { get; set; }
 
+    public bool AutoSyncLotteryOnLogin { get; set; } = true;
+
     [JsonIgnore]
     private IDalamudPluginInterface? _pluginInterface;
 

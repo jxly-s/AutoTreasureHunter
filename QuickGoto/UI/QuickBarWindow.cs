@@ -623,7 +623,8 @@ public sealed class QuickBarWindow : Window
             }
             else
             {
-                _openLotterySetup();
+                SetFeedback("正在自动读取抽选房屋...");
+                _ = _engine.StartAutoLotteryProbe(autoNavigateOnFound: true, (msg, isErr) => SetFeedback(msg, isErr));
             }
         }
 
@@ -641,10 +642,10 @@ public sealed class QuickBarWindow : Window
                 _openLotterySetup();
             }
 
-            if (ImGui.MenuItem("从游戏抽选窗口读取"))
+            if (ImGui.MenuItem("自动读取抽选房屋"))
             {
-                var ok = _engine.TryRefreshLotteryFromUi(out var msg);
-                SetFeedback(msg, isError: !ok);
+                SetFeedback("正在自动读取抽选房屋...");
+                _ = _engine.StartAutoLotteryProbe(autoNavigateOnFound: false, (msg, isErr) => SetFeedback(msg, isErr));
             }
 
             if (hasLot)
@@ -689,7 +690,7 @@ public sealed class QuickBarWindow : Window
                 QgTheme.DrawColoredText(QgTheme.TextMuted, "打开游戏内「土地抽选状况确认」可自动读取");
             }
 
-            QgTheme.DrawColoredText(QgTheme.TextDim, hasLot ? "左键前往 · 右键设置/编辑" : "左键打开设置 · 右键更多");
+            QgTheme.DrawColoredText(QgTheme.TextDim, hasLot ? "左键前往 · 右键设置/编辑" : "左键自动读取并前往 · 右键手动设置");
             ImGui.EndTooltip();
         }
     }
